@@ -33,6 +33,26 @@ async function boundedJson(response) {
   } finally { await reader.cancel().catch(() => {}); }
 }
 
+// The host effect is serialized, so its request cannot carry an AbortSignal.
+async function raceDispatchWithAbort(signal, dispatch) {
+  signal.throwIfAborted();
+  let onAbort;
+  const stopped = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    // This bounds the local observation only; the host may still finish later.
+    const reply = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return dispatch();
+    });
+    return await Promise.race([stopped, reply]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 // HTTPS GET only. Keep the API key inside the host's secret callback and refuse
 // redirects or pagination outside the exact documented resource.
 async function listDomains(bytes, request) {
@@ -112,7 +132,9 @@ export function ngrokSetup({ definition, authAction, domainAction, sdkAvailable,
 
   // The test harness must never fall through to the real provider network.
   const read = (ctx, bytes) => listDomains(bytes, ctx.dispatchEffect ? async (url, request) => {
-    const reply = await ctx.dispatchEffect({ kind: 'network', operation: 'fetch', input: { url, method: request.method, headers: request.headers } });
+    const reply = await raceDispatchWithAbort(request.signal, () => ctx.dispatchEffect({
+      kind: 'network', operation: 'fetch', input: { url, method: request.method, headers: request.headers },
+    }));
     if (reply?.status !== 200) return new Response(null, { status: reply?.status });
     const chunks = reply.chunks ?? [];
     if (!Array.isArray(chunks) || chunks.some(chunk => typeof chunk?.data !== 'string') ||

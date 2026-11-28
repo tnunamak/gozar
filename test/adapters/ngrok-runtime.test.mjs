@@ -109,14 +109,17 @@ test('a requested origin other than the reserved domain needs setup, not a guess
   assert.equal((await adapter.plan(context(), request({ origin: ORIGIN }))).origin, ORIGIN);
 });
 
-test('red: denied setup gives setup_required, and a missing configuration blocks plan and create', async () => {
+test('denied setup and missing settings require setup; unreadable settings remain unavailable', async () => {
   const adapter = adapterWith(stubSdk());
   await rejects(adapter.setup(context({ withSecret: async () => { throw new Error(`denied ${TOKEN}`); } }), 'auth', 'secret-handle'), 'setup_required');
   await assert.rejects(adapter.setup(context({ withSecret: async () => { throw new Error(`denied ${TOKEN}`); } }), 'auth', 'secret-handle'), error => !error.message.includes(TOKEN));
   await rejects(adapter.plan(context({ configuration: async () => null }), request()), 'setup_required');
-  await rejects(adapter.plan(context({ configuration: async () => { throw new Error('store locked'); } }), request()), 'setup_required');
+  const unavailable = context({ configuration: async () => { throw new Error('private store detail'); } });
+  const readFailure = { code: 'provider_unavailable', message: 'Could not read the saved ngrok settings' };
+  await assert.rejects(adapter.plan(unavailable, request()), readFailure);
   const plan = await adapter.plan(context(), request());
   await rejects(adapter.create(context({ configuration: async () => null }), plan), 'setup_required');
+  await assert.rejects(adapter.create(unavailable, plan), readFailure);
 });
 
 test('setup validates the stored value without keeping it', async () => {

@@ -98,7 +98,10 @@ function send(where, path, { method = 'GET', headers = {}, body = null } = {}) {
       res.on('error', () => reject(unavailable()));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8'), app: !where.socket }));
     });
-    req.on('timeout', () => req.destroy(typed('ETIMEDOUT', 'timeout', 'retry')));
+    req.once('timeout', () => {
+      reject(typed('provider_unavailable', 'Tailscale LocalAPI timed out: retry the request', 'retry'));
+      req.destroy();
+    });
     req.on('error', error => reject(['EACCES', 'EPERM'].includes(error.code) ? denied()
       : ['ECONNREFUSED', 'ENOENT'].includes(error.code) ? Object.assign(unavailable(), { refused: true }) : unavailable()));
     req.end(payload ?? undefined);

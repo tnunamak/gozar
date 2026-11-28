@@ -86,7 +86,11 @@ export function createNgrokStreamAdapter(definitionUrl, { loadSdk = () => import
             if(transport==='tls'&&!parsed.port)value=`${parsed.protocol}//${parsed.hostname}:443`;
             return streamAddress(value,transport)?.origin??null;
           }});ownedSessions.set(receipt.identity.runtimeId,entry);return receipt;
-        }catch(error){if(error.cleanupReceipt)ownedSessions.set(error.cleanupReceipt.identity.runtimeId,entry);await session.close();throw error;}
+        } catch (error) {
+          if (error.cleanupReceipt) ownedSessions.set(error.cleanupReceipt.identity.runtimeId, entry);
+          try { await session.close(); } catch { /* Preserve the startup failure and its cleanup receipt. */ }
+          throw error;
+        }
       },
       async observe(ctx, request) {
         const resourceKey=keyFor(await read(ctx,request.configurationRef),request);
