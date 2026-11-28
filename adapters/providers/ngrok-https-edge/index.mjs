@@ -59,6 +59,12 @@ export function createNgrokAdapter({ loadSdk = () => import('@ngrok/ngrok'), fet
   const sdkLoader = sdkLoaderFor(loadSdk);
   const lifecycle=createListenerLifecycle({adapterId:'ngrok-https-edge'});
   const keyFor = domain => `ngrok-https-edge:${domain}`;
+  async function savedSettings(ctx, ref) {
+    let config;
+    try { config = await ctx.configuration(ref); }
+    catch { throw effectError('provider_unavailable', 'Could not read the saved ngrok settings'); }
+    return settings(config);
+  }
 
   return recipeAdapter({
     definition: new URL('./definition.json', import.meta.url),
@@ -138,7 +144,7 @@ export function createNgrokAdapter({ loadSdk = () => import('@ngrok/ngrok'), fet
         async plan(ctx, request) {
           if (!supportedPlatform(platformOf(ctx))) throw unsupported('this platform');
           if (request?.usage?.kind !== 'attached') throw unsupported(`the ${request?.usage?.kind} kind`);
-          const config = settings(await ctx.configuration(request.configurationRef ?? null).catch(() => null));
+          const config = await savedSettings(ctx, request.configurationRef ?? null);
           if (!config) throw effectError('setup_required', 'Set up the ngrok agent authtoken and assigned development or reserved domain first');
           const origin = `https://${config.reservedDomain}`;
           if (request.origin && request.origin !== origin) throw effectError('setup_required', 'The requested origin differs from the configured account domain');
@@ -153,7 +159,7 @@ export function createNgrokAdapter({ loadSdk = () => import('@ngrok/ngrok'), fet
           if (plan?.readback?.kind !== 'attached' || effect?.kind !== 'sdk-listener') throw unsupported('this kind');
           await ctx.assertGeneration();
           if (!Number.isSafeInteger(ctx.generation)) throw effectError('provider_unavailable', 'The context carries no generation');
-          const config = settings(await ctx.configuration(effect.configurationRef).catch(() => null));
+          const config = await savedSettings(ctx, effect.configurationRef);
           if (!config || `https://${config.reservedDomain}` !== effect.origin) throw effectError('setup_required', 'Set up the ngrok agent authtoken and assigned development or reserved domain first');
           const sdk = await listenerSdk(ctx, sdkLoader(ctx));
           // SDK 1.7.0 exposes this exact lookup for listeners in the current host.
