@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
-import { portHolders, reserveSession } from '../../packages/gozar-node/durable-route.mjs';
+import { portHolders, reserveSession, targetCheck } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
 import { assertShape } from './route-schema-check.mjs';
@@ -994,6 +994,33 @@ test('29. during hand-back ensure and adopt return handing_back; gozar stop stil
 });
 
 // Owner-run exposure
+
+test('durable target status distinguishes a local deadline from a failed nonce check', async () => {
+  const record = { target: '127.0.0.1:8123', origin: 'https://fixture.example' };
+  let expire, started, signal;
+  const entered = new Promise(resolve => { started = resolve; });
+  const cleared = [];
+  const deps = {
+    listening: async port => { assert.equal(port, 8123); return true; },
+    challenge: async (_url, _authority, _port, _nonce, proofSignal) => new Promise((_, reject) => {
+      signal = proofSignal;
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started();
+    }),
+    arm: (callback, ms) => { assert.equal(ms, 3000); expire = callback; return 'fixture-timer'; },
+    disarm: timer => cleared.push(timer),
+  };
+  const check = targetCheck(record, deps);
+  await entered;
+  assert.equal(signal.aborted, false);
+  expire();
+  assert.equal(await check, 'target identity unknown');
+  assert.deepEqual(cleared, ['fixture-timer']);
+  assert.equal(await targetCheck(record, {
+    ...deps, challenge: async () => { throw new Error('nonce mismatch'); },
+  }), 'another program is listening');
+  assert.deepEqual(cleared, ['fixture-timer', 'fixture-timer']);
+});
 
 test('30. another program on the target still receives forwarded traffic, and status says so with gozar stop as the next action', async t => {
   const w = await world(t);

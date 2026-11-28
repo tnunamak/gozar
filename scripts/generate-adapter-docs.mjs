@@ -39,6 +39,11 @@ for (const provider of manifest.providers) {
     console.error(`${provider.id}: invalid definition ${provider.definition}`);
     process.exit(1);
   }
+  if (c.proof != null && (!isRecord(c.proof) || !Array.isArray(c.proof.checks) ||
+      !c.proof.checks.every(check => typeof check === 'string'))) {
+    console.error(`${provider.id}: proof checks must be an array of strings (${provider.definition})`);
+    process.exit(1);
+  }
   const list = value => (value?.length ? value.join(', ') : 'provider assigns');
   // A usage kind with its own ports or needs (adapter.byUsage) follows the default, after its kind's name.
   const byKind = (field, shown) => Object.entries(adapter.byUsage ?? {}).filter(([, facts]) => Object.hasOwn(facts, field)).map(([kind, facts]) => `${kind}: ${shown(facts[field])}`);

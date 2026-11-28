@@ -40,6 +40,7 @@ export default recipeAdapter({
     const localInput = ({ step, digest, ...body }) => ({ ...body, digest: sha(body) });
     const unknown = reason => ({ known: false, reason });
 
+    const inventoryUnavailable = 'Connect this computer to the intended LAN and grant the app permission to inspect network interfaces if the OS asks. Recheck the Gozar interface list.';
     const configUnavailable = 'Saved LAN settings could not be read. Restore access to the saved settings, then recheck the LAN route.';
     const choice = async ctx => {
       let configured;
@@ -130,7 +131,7 @@ export default recipeAdapter({
         catch {
           return { state: 'blocked', evidence: unknown('interface-inventory-unavailable'),
             nextAction: guidance('observe-interface', 'Check this computer’s network interfaces', 'owner', 'host', 'reconcile',
-              'Connect this computer to the intended LAN and grant the app permission to inspect network interfaces if the OS asks. Recheck the Gozar interface list.') };
+              inventoryUnavailable) };
         }
         const pending = review(chosen, seen);
         if (pending.needs.includes('interface')) {
@@ -202,7 +203,11 @@ export default recipeAdapter({
       async plan(ctx, request) {
         platformOf(ctx);
         if (!definition.supportedKinds.includes(request?.usage?.kind)) return base.plan(ctx, request); // an undeclared kind is unsupported before any setup is asked for
-        const chosen = await choice(ctx), pending = review(chosen, await inventory(ctx));
+        const chosen = await choice(ctx);
+        let seen;
+        try { seen = await inventory(ctx); }
+        catch { throw effectError('provider_unavailable', inventoryUnavailable); }
+        const pending = review(chosen, seen);
         if (pending.needs.length) throw effectError('setup_required', `${pending.why} Provide the ${pending.needs[0]} input, then ask the catalog again.`);
         const planned = await base.plan(ctx, request);
         // The exact choice is part of what is approved: another interface or confirmation is another plan.

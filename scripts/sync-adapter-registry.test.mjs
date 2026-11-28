@@ -32,6 +32,30 @@ function wrappedProvider(f) {
   }));
 }
 
+test('registry rejects malformed wrapped port candidates without writing output', t => {
+  const f = fixture(t, [provider('alpha')], ['alpha.definition.json']);
+  wrappedProvider(f);
+  const definition = f.file('alpha.definition.json');
+  const plan = f.file('alpha.plan.json');
+  const data = JSON.parse(readFileSync(definition, 'utf8'));
+  data.adapter.ownership = 'gozar-owned';
+  data.adapter.capabilities.address.ports = null;
+  data.adapter.capabilities.proof = { vantage: 'none', checks: [] };
+  writeFileSync(definition, json(data));
+  for (const port of [{}, { candidates: [] }]) {
+    writeFileSync(plan, json({ definition: { bindings: { port } } }));
+    assert.equal(f.run('--check').status, 0);
+  }
+  writeFileSync(plan, json({ definition: { bindings: { port: { candidates: '443' } } } }));
+  const before = [definition, f.manifest].map(path => readFileSync(path));
+  for (const args of [['--check'], []]) {
+    const result = f.run(...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /alpha: wrapped bindings\.port\.candidates must be an array of integers/);
+    assert.deepEqual([definition, f.manifest].map(path => readFileSync(path)), before);
+  }
+});
+
 test('check reports a present malformed definition without echoing its contents', t => {
   const f = fixture(t, [provider('alpha')], ['alpha.definition.json']);
   writeFileSync(f.file('alpha.mjs'), 'export {};\n');
@@ -132,6 +156,9 @@ test('docs generator handles malformed manifest and definition without changing 
     ['object providers', {}, {}, /adapters\/manifest\.json providers must be an array/],
     ['missing adapter', [provider('alpha')], {}, /alpha: invalid definition alpha\.definition\.json/],
     ['missing capabilities', [provider('alpha')], { adapter: {} }, /alpha: invalid definition alpha\.definition\.json/],
+    ['missing proof checks', [provider('alpha')], { adapter: { supportedKinds: [], capabilities: {
+      address: {}, traffic: {}, protocols: {}, cost: {}, proof: { vantage: 'lan' },
+    } } }, /alpha: proof checks must be an array of strings/],
     ['unreadable definition', [provider('alpha')], null, /alpha: definition alpha\.definition\.json is unreadable/],
   ]) await t.test(name, () => {
     const root = mkdtempSync(join(tmpdir(), 'gozar-docs-'));

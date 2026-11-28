@@ -64,6 +64,23 @@ test('named provider setup actions identify the invalid field independently', as
     assert.deepEqual(cloudflareNamed.setupActions(facts).map(action => action.id), expected);
   }
 });
+test('named provider distinguishes a failed binary observation from a missing binary', async () => {
+  const values = { token: 'synthetic-placeholder', origin: 'https://fixture.example', 'gate-port': '45443' };
+  const ctx = context({ values });
+  for (const program of ['cloudflared', 'bash']) {
+    const unknown = await cloudflareNamed.detect({ ...ctx, dispatchEffect: async effect => {
+      if (effect.input.program === program) throw new Error('fixture observation unavailable');
+      return { available: true };
+    } });
+    assert.equal(unknown.state, 'unknown');
+    assert.deepEqual(cloudflareNamed.setupActions(unknown.facts), []);
+  }
+  const missing = await cloudflareNamed.detect({ ...ctx, dispatchEffect: async effect => ({ available: effect.input.program !== 'cloudflared' }) });
+  assert.equal(missing.state, 'action-required');
+  assert.equal(missing.facts.detected, false);
+  assert.deepEqual(cloudflareNamed.setupActions(missing.facts).map(action => action.id), ['install-connector']);
+});
+
 test('LAN does not treat an unavailable interface observation as an empty inventory', async () => {
   const unknown = await lan.detect({ ...context(), observeInterfaces: async () => { throw new Error('fixture observation unavailable'); } });
   assert.equal(unknown.state, 'unknown');

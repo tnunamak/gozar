@@ -59,16 +59,30 @@ export function createNamedAdapter({ detectBinary = async () => findOnPath('clou
       configurationActions: () => [initial(), ...inputs],
       async detect(ctx) {
         if(!supportedPlatform(ctx.platform))return {state:'unsupported',facts:{platform:ctx.platform}};
-        const config=await ctx.configuration(null),binary=ctx.dispatchEffect?(await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'cloudflared'}})).available===true:await detectBinary();
-        const supervisor=ctx.dispatchEffect?(await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'bash'}})).available===true:findOnPath('bash',process.env.PATH)!==null;
+        const config = await ctx.configuration(null);
+        let binary, supervisor;
+        try {
+          binary = ctx.dispatchEffect?(await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'cloudflared'}})).available===true:await detectBinary();
+          supervisor = ctx.dispatchEffect?(await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'bash'}})).available===true:findOnPath('bash',process.env.PATH)!==null;
+        } catch { return { state: 'unknown', facts: { observationUnavailable: true } }; }
         const { token, origin, port } = settingFields(config);
         return { state: binary && supervisor && token && origin && port !== null ? 'ready' : 'action-required', facts: { detected: binary,supervisor,
           authSet: Boolean(token), originSet: Boolean(origin), portSet: port !== null } };
       },
-      setupActions: facts => facts?.platform && !supportedPlatform(facts.platform) ? [] : [...(!facts?.authSet ? [initial()] : []),...(facts?.detected ? [] : [install]),...(facts?.supervisor?[]:[supervisorAction]), ...(facts?.authSet ? [] : [inputs[0]]), ...(facts?.originSet ? [] : [inputs[1]]), ...(facts?.portSet ? [] : [inputs[2]])],
+      setupActions: facts => facts?.observationUnavailable ? [] : facts?.platform && !supportedPlatform(facts.platform) ? [] : [...(!facts?.authSet ? [initial()] : []),...(facts?.detected ? [] : [install]),...(facts?.supervisor?[]:[supervisorAction]), ...(facts?.authSet ? [] : [inputs[0]]), ...(facts?.originSet ? [] : [inputs[1]]), ...(facts?.portSet ? [] : [inputs[2]])],
       async setup(ctx, id, handle) {
         if (id !== 'token') throw effectError('unsupported', 'This input is not a secret');
-        const valid = await ctx.withSecret(handle, async bytes => bytes.length <= 65536 && new TextDecoder().decode(bytes).trim().length>0);
+        let valid, callbackFailure;
+        try {
+          valid = await ctx.withSecret(handle, async bytes => {
+            try { return bytes.length <= 65536 && new TextDecoder().decode(bytes).trim().length > 0; }
+            catch (error) { callbackFailure = { error }; throw error; }
+          });
+        } catch (error) {
+          if (callbackFailure) throw callbackFailure.error;
+          if (error?.code === 'permission_denied') throw effectError(error.code, 'Access to the tunnel token was denied.');
+          throw effectError('setup_required', 'Could not read the tunnel token from private storage. Provide the tunnel token again and retry.');
+        }
         return { state: valid ? 'complete' : 'blocked', nextAction: valid ? null : inputs[0] };
       },
       async plan(ctx, request) {

@@ -39,10 +39,16 @@ async function inventory(directory) {
   return nested.flat();
 }
 
+async function readCandidateJSON(path) {
+  const bytes = await readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+  try { return JSON.parse(bytes); }
+  catch { throw new Error(`Invalid JSON in ${path}. Repair the file and rerun the package check.`); }
+}
+
 async function checkPackage() {
   const { loadCore } = await import('../packages/gozar-node/core.mjs');
   // Pack must fail before it can produce an archive with missing generated artifacts.
-  const metadata = JSON.parse(await readFile(new URL('../packages/gozar-core/generated/package.json', import.meta.url)));
+  const metadata = await readCandidateJSON('packages/gozar-core/generated/package.json');
   if (metadata.type !== 'commonjs') throw new Error('Generated Node WASM glue requires CommonJS metadata');
   if (metadata.license !== 'Apache-2.0') throw new Error('Generated package metadata must declare Apache-2.0');
   const wasm = await readFile(new URL('../packages/gozar-core/generated/gozar_core_bg.wasm', import.meta.url));
@@ -57,8 +63,8 @@ async function checkPackage() {
   if (packed.status !== 0) throw new Error(`npm pack failed: ${packed.stderr}`);
   const output = JSON.parse(packed.stdout);
   const files = new Set((Array.isArray(output) ? output[0] : Object.values(output)[0]).files.map(file => file.path));
-  const manifest = JSON.parse(await readFile(new URL('../adapters/manifest.json', import.meta.url), 'utf8'));
-  const notices = JSON.parse(await readFile(new URL('../third-party/manifest.json', import.meta.url), 'utf8'));
+  const manifest = await readCandidateJSON('adapters/manifest.json');
+  const notices = await readCandidateJSON('third-party/manifest.json');
   const lockHash = createHash('sha256').update(await readFile(new URL('../Cargo.lock', import.meta.url))).digest('hex');
   if (notices.cargoLockSha256 !== lockHash) throw new Error('Third-party notices must be regenerated for Cargo.lock');
   for (const pkg of notices.packages) for (const license of pkg.files) {
@@ -68,7 +74,7 @@ async function checkPackage() {
   }
   
   // Every subpath export must point at a file that is in the archive.
-  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const pkg = await readCandidateJSON('package.json');
   const artifacts = [
     ...(await inventory('adapters')).filter(path => path.endsWith('.json') || path.startsWith('adapters/providers/')),
     ...(await inventory('packages/gozar-core/generated')).filter(path => /\.(?:js|mjs|cjs|ts|wasm|json)$/.test(path)),

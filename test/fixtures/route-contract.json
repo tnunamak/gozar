@@ -10228,11 +10228,6 @@
       "source": "tailscale-localapi.mjs",
       "rule": "owner decision"
     },
-    "ETIMEDOUT": {
-      "target": "provider_unavailable",
-      "source": "tailscale-localapi.mjs",
-      "rule": "owner decision"
-    },
     "provider_create_failed": {
       "target": "provider_unavailable",
       "source": "durable-route.mjs",

@@ -102,6 +102,11 @@ async function sync() {
       hardProblems.push(`${provider.id}: declared wrapped definition has an invalid shape`); continue;
     }
     const wrapped = wrappedDocument.definition;
+    const candidates = wrapped.bindings?.port?.candidates;
+    if (candidates !== undefined && (!Array.isArray(candidates) || !candidates.every(Number.isInteger))) {
+      hardProblems.push(`${provider.id}: wrapped bindings.port.candidates must be an array of integers`);
+      continue;
+    }
     const capabilities = data.adapter?.capabilities;
     if (!capabilities?.address) continue;
     const ports = derivePorts(wrapped), proof = deriveProof(wrapped, capabilities.transport), ownership = deriveOwnership(wrapped);
