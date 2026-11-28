@@ -6,10 +6,12 @@ import {once} from 'node:events';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {mkdir,mkdtemp,lstat,readdir,readFile,rm,realpath} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {join,relative,isAbsolute} from 'node:path';
+import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createGozar} from '@tnunamak/gozar';
 import {fakeRegistry} from '@tnunamak/gozar/testing';
+import {processIdentity} from '../../packages/gozar-node/journal.mjs';
+import {resolveRuntimeSocket} from '../../packages/gozar-node/runtime-sockets.mjs';
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const approval=candidate=>({...Object.fromEntries(Object.entries(candidate).filter(([key])=>
@@ -104,9 +106,8 @@ async function echoApp() {
     for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));
   }};
 }
-async function scanOwnTree(root,canary,home) {
-  const canonical=await realpath(root),ownerHome=await realpath(home);
-  let sockets=0;
+async function scanOwnTree(root,canary) {
+  const canonical=await realpath(root);
   async function walk(path) {
     const info=await lstat(path);
     assert.equal(info.isSymbolicLink(),false,'owned scratch has no symlink escape');
@@ -115,13 +116,22 @@ async function scanOwnTree(root,canary,home) {
     }else if(info.isFile()){
       assert.equal((await readFile(path)).includes(canary),false,'canary never persisted');
     }else if(info.isSocket()){
-      sockets++;
-      const rel=relative(ownerHome,path);
-      assert.ok(rel&&!rel.startsWith('..')&&!isAbsolute(rel),'control sockets stay inside canonical owner home');
       assert.equal(info.mode&0o077,0,'control socket private to owner');
     }
   }
-  await walk(canonical);return sockets;
+  await walk(canonical);
+}
+async function ownedControlEndpoint(home,route) {
+  assert.equal(route.handle.kind,'attached');
+  // Inspect only this fixture route's retained descriptor, never a guessed
+  // socket path. Its nonce and record are not printed or sent anywhere.
+  const control=JSON.parse(await readFile(join(home,'attached',route.handle.id,'control.json'),'utf8'));
+  assert.ok(Number.isInteger(control.pid)&&control.pid>0,'controller has a recorded PID');
+  assert.ok(typeof control.startIdentity==='string'&&control.startIdentity.length>0,'controller has a recorded start identity');
+  assert.ok(await processIdentity(control.pid)===control.startIdentity,'live controller matches its recorded process identity');
+  const endpoint=await resolveRuntimeSocket(control);
+  assert.equal(endpoint.kind,'bound','current controller has an owner-private runtime socket');
+  return endpoint.path;
 }
 async function ledgerEvents(registry,providerId) {
   // Explicitly test-owned provider ledger, never a Gozar journal.
@@ -246,7 +256,9 @@ if(process.argv.includes('--fixture-host-child')){
       assert.equal(configuration.credentials[credentialInputId]?.known,true,'saved input presence remains known');
       assert.equal(configuration.credentials[credentialInputId]?.value,true,'saved input remains configured');
     };
-    assert.ok(await scanOwnTree(root,canary,home)>0,'live private control sockets exist');
+    await scanOwnTree(root,canary);
+    const controlEndpoints=await Promise.all(routes.map(route=>ownedControlEndpoint(home,route)));
+    assert.equal(new Set(controlEndpoints).size,routes.length,'each live controller owns a distinct private endpoint');
     const before=await ledgerEvents(registry,providerId);
     assert.equal(before.filter(row=>row.event==='start').length,2);
     const proofsBefore=before.filter(row=>row.event==='proof').length;
@@ -380,6 +392,6 @@ if(process.argv.includes('--fixture-host-child')){
     await assertSavedCredentials(); // Deliberate presence reads are outside replay/effect measurements.
     assert.equal(Buffer.from(JSON.stringify({projections,errors,after,finalEffects})).includes(canary),false);
     assert.equal(stderr.includes(canary),false);
-    await scanOwnTree(root,canary,home); // Bytes only: no private journal fields parsed.
+    await scanOwnTree(root,canary); // Scan bytes without interpreting other journal records.
   });
 }

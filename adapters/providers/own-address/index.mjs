@@ -88,7 +88,13 @@ export default recipeAdapter({
           'The proxy must preserve the request method, path and query and forward the Gozar challenge to the application. Allow streaming without buffering if the app requires it. From the intended client network, open the exact HTTPS origin and check the actual application. Gozar checks the application challenge and TLS from its observed vantage. ' + retained });
     };
     const unknown = reason => ({ known: false, reason });
-    const given = async ctx => ctx.origin == null ? parseOrigin((await ctx.configuration().catch(() => null))?.origin) : parseOrigin(ctx.origin);
+    const given = async ctx => {
+      if (ctx.origin != null) return parseOrigin(ctx.origin);
+      let saved;
+      try { saved = await ctx.configuration(); }
+      catch { throw effectError('provider_unavailable', 'Could not read the saved HTTPS address'); }
+      return parseOrigin(saved?.origin);
+    };
 
     return {
       async detect(ctx) {
@@ -96,7 +102,9 @@ export default recipeAdapter({
         if (result.state !== 'ready') return result;
         // An origin the app named that is not a credential-free https origin cannot be fixed by the owner's action.
         if (ctx.origin != null && parseOrigin(ctx.origin) === null) return { state: 'unsupported', facts: { ...result.facts, setupNeeded: false, origin: null, reach: 'unknown', invalidOrigin: rejectedOrigin(ctx.origin) } };
-        const origin = await given(ctx);
+        let origin;
+        try { origin = await given(ctx); }
+        catch { return { state: 'unknown', facts: { ...result.facts, setupNeeded: false, origin: null, reach: 'unknown' } }; }
         return origin
           ? { state: 'ready', facts: { ...result.facts, setupNeeded: false, origin, reach: reachOf(origin) } }
           : { state: 'action-required', facts: { ...result.facts, setupNeeded: true, origin: null, reach: 'unknown' } };
@@ -119,7 +127,9 @@ export default recipeAdapter({
           state: 'blocked', nextAction: null, evidence: unknown('app-fixed-https-origin-invalid'),
         };
         if (operation.lastActionId === null) return { state: 'authorization-required', nextAction: entry };
-        const origin = await given(ctx);
+        let origin;
+        try { origin = await given(ctx); }
+        catch { return { state: 'blocked', nextAction: null, evidence: unknown('configuration-unavailable') }; }
         if (!origin) return {
           state: 'authorization-required',
           nextAction: structuredClone(originAction), evidence: unknown('owner-https-origin-required'),

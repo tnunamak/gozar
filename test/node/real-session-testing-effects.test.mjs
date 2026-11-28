@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {readdir,readFile} from 'node:fs/promises';
+import {lstat,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import net from 'node:net';
 import {createTestingGozar,fakeRegistry} from '@tnunamak/gozar/testing';
@@ -35,29 +35,51 @@ async function sessionFixture(t, {refuseRemoval=false}={}){
  return {harness,api,home,route,request,q,resources,serial:()=>serial};
 }
 
+// Capture the actual socket bound while this fixture starts, not a filename
+// inferred from the fixture home or a scan of process-wide handles.
+async function withBrokerEndpoint(t, start){
+ const sockets=new Map();
+ const listen=net.Server.prototype.listen;
+ const capture=t.mock.method(net.Server.prototype,'listen',function(...args){
+  this.once('listening',()=>{
+   const path=this.address();
+   if(typeof path==='string')sockets.set(this,path);
+  });
+  return Reflect.apply(listen,this,args);
+ });
+ try {
+  const fixture=await start();
+  assert.equal(sockets.size,1,'this fixture must bind exactly one broker socket');
+  const [server,path]=sockets.entries().next().value;
+  assert.equal(server.listening,true);
+  assert.equal((await lstat(path)).isSocket(),true);
+  return {fixture,broker:{server,path}};
+ } finally {
+  capture.mock.restore();
+ }
+}
+
 test('harness close disposes only its broker when owned provider removal is unconfirmed',async t=>{
- const other=await sessionFixture(t), home=await scratch(t);
+ const {fixture:other,broker:otherBroker}=await withBrokerEndpoint(t,()=>sessionFixture(t));
+ const home=await scratch(t), controlPath=join(home,'port-18765','control.json');
+ const ownedResources=new Set(), refusedClosures=new Set();
  const registry=await fakeRegistry({dir:join(home,'registry'),id:'broker-debt',kinds:['attached','session'],reach:'this-device',transport:'http',protocols:[]});
  const harness=await createTestingGozar({manifest:registry.manifest,root:registry.root,
   identity:{instanceId:'debt-fixture-instance',bootId:'debt-fixture-boot'},
   hostCapabilities:{'runtime.attached':{known:true,value:true},'runtime.durable':{known:true,value:true}},effects:[
-  {kind:'process-runtime',operation:'open',handle:async()=>({handle:'owned-debt-transport'})},
-  {kind:'process-runtime',operation:'read',handle:async()=>({present:true})},
-  {kind:'process-runtime',operation:'close',handle:async()=>({closed:false})},
+  {kind:'process-runtime',operation:'open',handle:async()=>{const handle='owned-debt-transport';ownedResources.add(handle);return {handle};}},
+  {kind:'process-runtime',operation:'read',handle:async({handle})=>({present:ownedResources.has(handle)})},
+  {kind:'process-runtime',operation:'close',handle:async({handle})=>{refusedClosures.add(handle);return {closed:false};}},
  ]});
+ try {
  const q=query({home,target:'127.0.0.1:18765',providerId:'broker-debt',usage:{kind:'session',lifetimeMs:60000},requirements:{reach:'this-device',transport:'any',payloadAccess:'allow-provider',address:'any',setup:'allow',protocols:[]}});
  const choice=(await harness.gozar.catalogRoutes(q)).candidates[0];
  assert.equal(choice.eligible,true,JSON.stringify(choice,(key,value)=>/token|digest/i.test(key)?undefined:value));
- const failure=await harness.gozar.expose({...q,wait:'verified',approval:{kind:'route',candidateToken:choice.candidateToken,disclosureRevision:choice.disclosure.revision,consentFactsDigest:choice.consentFactsDigest}}).catch(error=>error);
+ const {fixture:failure,broker:debtBroker}=await withBrokerEndpoint(t,()=>harness.gozar.expose({...q,wait:'verified',approval:{kind:'route',candidateToken:choice.candidateToken,disclosureRevision:choice.disclosure.revision,consentFactsDigest:choice.consentFactsDigest}}).catch(error=>error));
  const debt={home,harness,route:failure.route};
  assert.equal(debt.route?.cleanup.state,'unconfirmed',`the declared transport refuses removal: ${failure.code} ${failure.message}`);
- try {
- const brokers=async home=>(await readdir(home)).filter(name=>name.startsWith('resolver-')&&name.endsWith('.sock'));
- assert.equal((await brokers(debt.home)).length,1);
- const otherBrokers=await brokers(other.home);assert.equal(otherBrokers.length,1);
- const serverFor=home=>process._getActiveHandles().find(handle=>handle instanceof net.Server&&typeof handle.address()==='string'&&handle.address().startsWith(home+'/resolver-'));
- const debtServer=serverFor(debt.home),otherServer=serverFor(other.home);
- assert.ok(debtServer?.listening);assert.ok(otherServer?.listening);
+ assert.notEqual(debtBroker.path,otherBroker.path);
+ assert.equal((await lstat(controlPath)).isFile(),true,'controller evidence exists before disposal');
  const closing=debt.harness.close();
  await assert.rejects(closing,error=>{
    assert.deepEqual(error.route?.handle,debt.route.handle);
@@ -65,14 +87,17 @@ test('harness close disposes only its broker when owned provider removal is unco
    return true;
  });
  assert.equal(debt.harness.close(),closing);
- assert.deepEqual(await brokers(debt.home),[]);
- assert.equal(debtServer.listening,false,'disposal closes the listening handle, not only its pathname');
- assert.equal(otherServer.listening,true,'a different harness still owns its broker');
- assert.deepEqual(await brokers(other.home),otherBrokers);
+ await assert.rejects(lstat(debtBroker.path),{code:'ENOENT'});
+ assert.equal(debtBroker.server.listening,false,'disposal closes the listening handle, not only its pathname');
+ assert.equal(otherBroker.server.listening,true,'a different harness still owns its broker');
+ assert.equal((await lstat(otherBroker.path)).isSocket(),true);
+ assert.equal((await lstat(controlPath)).isFile(),true,'unconfirmed removal preserves controller evidence');
+ assert.ok(refusedClosures.has('owned-debt-transport'),'the exact owned resource was asked to close');
+ assert.ok(ownedResources.has('owned-debt-transport'),'unconfirmed removal leaves the fixture resource present');
  assert.equal((await other.api.closeRoute({home:other.home,handle:other.route.handle,mode:'remove'})).cleanup.state,'confirmed');
  } finally {
   await harness.close().catch(()=>{});
-  const control=JSON.parse(await readFile(join(home,'port-18765','control.json'),'utf8').catch(()=>'null'));
+  const control=JSON.parse(await readFile(controlPath,'utf8').catch(()=>'null'));
   if(control)assert.notEqual((await stopController(control)).state,'unconfirmed');
   await registry.cleanup();
  }

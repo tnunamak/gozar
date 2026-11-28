@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import lan from '../../adapters/providers/lan/index.mjs';
 import localhost from '../../adapters/providers/localhost-run/index.mjs';
 import ownAddress from '../../adapters/providers/own-address/index.mjs';
+import { createNgrokAdapter } from '../../adapters/providers/ngrok-https-edge/index.mjs';
 import tunnl from '../../adapters/providers/tunnl-gg/index.mjs';
 import cloudflareNamed from '../../adapters/providers/cloudflare-named/index.mjs';
 
@@ -196,6 +197,46 @@ test('own-address separates app-fixed input from owner setup', async () => {
   const unresolved = await ownAddress.observeSetup(context(), operation);
   assert.equal(unresolved.state, 'authorization-required');
   assert.equal(unresolved.nextAction.id, 'origin');
+});
+
+test('own-address distinguishes an unavailable saved address from missing input', async () => {
+  let reads = 0;
+  const unavailable = { ...context(), configuration: async () => { reads++; throw new Error('synthetic private detail'); } };
+  const detected = await ownAddress.detect(unavailable);
+  assert.equal(detected.state, 'unknown');
+  assert.deepEqual(ownAddress.setupActions(detected.facts), []);
+  const setup = await ownAddress.observeSetup(unavailable, { ...operation, lastActionId: 'origin' });
+  assert.equal(setup.state, 'blocked');
+  assert.equal(setup.nextAction, null);
+  assert.equal(setup.evidence.reason, 'configuration-unavailable');
+  const request = { target, usage: { kind: 'durable', routeId: 'fixture' } };
+  await assert.rejects(ownAddress.plan(unavailable, request), {
+    code: 'provider_unavailable', message: 'Could not read the saved HTTPS address',
+  });
+  const beforeFixed = reads;
+  const fixed = { ...unavailable, origin: 'https://fixed.example' };
+  assert.equal((await ownAddress.detect(fixed)).state, 'ready');
+  assert.equal((await ownAddress.plan(fixed, request)).origin, 'https://fixed.example');
+  assert.equal(reads, beforeFixed);
+  const missing = await ownAddress.detect(context());
+  assert.equal(missing.state, 'action-required');
+  assert.equal(ownAddress.setupActions(missing.facts)[0]?.id, 'origin');
+  await assert.rejects(ownAddress.plan(context(), request), { code: 'setup_required' });
+});
+
+test('ngrok refuses unreadable saved settings before loading the SDK', async () => {
+  let sdkLoads = 0;
+  const adapter = createNgrokAdapter({ loadSdk: async () => { sdkLoads++; throw new Error('unexpected SDK load'); } });
+  const available = { ...context({ values: { auth: 'synthetic-fixture', 'reserved-domain': 'fixture.ngrok.app' } }),
+    generation: 1, assertGeneration: async () => {} };
+  const request = { target, usage: { kind: 'attached' } };
+  const plan = await adapter.plan(available, request);
+  const unavailable = { ...available, configuration: async () => { throw new Error('synthetic private detail'); } };
+  const refused = { code: 'provider_unavailable', message: 'Could not read the saved ngrok settings' };
+  await assert.rejects(adapter.plan(unavailable, request), refused);
+  await assert.rejects(adapter.create(unavailable, plan), refused);
+  await assert.rejects(adapter.plan(context(), request), { code: 'setup_required' });
+  assert.equal(sdkLoads, 0);
 });
 
 test('own-address completes configured setup, then waits for exact route mapping and proof', async () => {
