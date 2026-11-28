@@ -162,9 +162,8 @@ export function inspectionOf(adapter, detection, platform) {
   const { state, facts, failure } = detection;
   if (state === 'unknown' && facts === null && failure)
     return { ...base, state, facts, missingActions: [], probed: true, failure };
-  let properties = base.properties;
-  try { properties = adapter.properties(facts); } catch { /* keep the declared capabilities */ }
   try {
+    const properties = adapter.properties(facts);
     const missingActions = checkedActions(adapter.setupActions(facts));
     const displayActions = state === 'unsupported' ? [] : checkedActions(adapter.configurationActions
       ? adapter.configurationActions() : adapter.setupActions({ ...facts, setupNeeded: true }));

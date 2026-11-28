@@ -175,6 +175,23 @@ test('a throwing detect is an unknown state, not a thrown catalog error', async 
   assert.doesNotMatch(JSON.stringify(catalog), /secret-looking-value/);
 });
 
+test('throwing effective properties leaves a ready provider unknown without a plan', async t => {
+  const q = await withHome(t);
+  const broken = stubAdapter('broken');
+  broken.properties = () => { throw new Error('properties-canary-do-not-display'); };
+  const d = deps([broken]);
+  const catalog = await catalogRoutes(q, d);
+  assertShape('Catalog', catalog);
+  const [candidate] = catalog.candidates;
+  assert.equal(candidate.setup.state, 'unknown');
+  assert.equal(candidate.eligible, false);
+  assert.equal(candidate.candidateToken, null);
+  assert.equal(broken.calls.plan, 0);
+  assert.equal(d.tokens.live.size, 0);
+  assert.ok(candidate.facts.some(fact => fact.id === 'catalog-observation' && fact.reason === 'observation_unavailable'));
+  assert.doesNotMatch(JSON.stringify(catalog), /properties-canary-do-not-display/);
+});
+
 test('a malformed adapter cannot hide a healthy alternative or obtain a candidate token', async t => {
   const q = await withHome(t);
   const cases = [

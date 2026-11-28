@@ -155,7 +155,9 @@ export function projectControllerObservation(view, {
 const EARLIER_VERSION_SESSION = 'This session was started by an earlier Gozar version; this version does not run its controller. Close the handle to recover what its journal records.';
 export function recoveryHistory(last, message) {
   return { ...last, state: 'uncertain', routeState: 'cleanup-unconfirmed', published: null, ingress: null,
-    verification: { ...last.verification, status: 'unverified', checks: [] },
+    verification: { ...last.verification, status: 'unverified', checks: [],
+      results: (last.verification.results ?? []).map(check => ({ ...check, status: 'unknown' })),
+      validUntil: { known: false, reason: 'not_observed' } },
     cleanup: cleanupRecovery({ state: 'unconfirmed', message }, last.handle) };
 }
 

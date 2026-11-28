@@ -4,9 +4,22 @@ import { spawnSync } from 'node:child_process';
 import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, posix, join } from 'node:path';
+import { assertReleaseClosure } from '../../scripts/check-package.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const cli = fileURLToPath(new URL('../../bin/gozar.mjs', import.meta.url));
+
+test('release closure helper enforces the fixed route catalog schema', () => {
+  const complete = new Set(['LICENSE', 'THIRD-PARTY-NOTICES.md', 'third-party/manifest.json', 'examples/provider-lifecycle-fixture.mjs', 'examples/remote-access-screen.mjs', 'adapters/manifest.json', 'packages/gozar-node/route-contract.d.ts', 'packages/gozar-node/adapter-contract.d.ts',
+    'packages/gozar-node/testing.mjs', 'runtime/route-catalog.schema.json', 'runtime/adapter.schema.json', 'runtime/error-normalization.json', 'runtime/plain-copy.json', 'runtime/plain-copy.schema.json',
+    'packages/gozar-node/plain-copy.mjs',
+    'docs/design/durable-routes.md', 'docs/architecture.md', 'adapters/INTEGRATION.md', 'harness/README.md']);
+  const pkg = {}, manifest = { providers: [] }, notices = { packages: [] };
+  assert.doesNotThrow(() => assertReleaseClosure(complete, pkg, manifest, notices));
+  complete.delete('runtime/route-catalog.schema.json');
+  assert.throws(() => assertReleaseClosure(complete, pkg, manifest, notices),
+    { message: 'The package archive is missing: runtime/route-catalog.schema.json' });
+});
 
 test('npm archive contains generated core, catalog and every relative runtime import', async () => {
   const packed = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 30000 });

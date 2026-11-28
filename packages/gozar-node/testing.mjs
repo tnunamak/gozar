@@ -46,7 +46,17 @@ export async function createTestingGozar({effects,...options}={}){
   gozar.catalogRoutes=async request=>{const result=await api.catalogRoutes(request);return {...result,candidates:result.candidates.map(mark)};};
   gozar.listProviders=async request=>{const result=await api.listProviders(request);return {...result,providers:result.providers.map(mark)};};
   const keyOf=(home,handle)=>JSON.stringify([home,handle.kind,handle.id,handle.generation]);
-  const track=(home,route)=>{for(const[key,prior]of active)if(prior.home===home&&prior.handle.kind===route.handle.kind&&prior.handle.id===route.handle.id&&prior.handle.generation<=route.handle.generation)active.delete(key);if(route.cleanup.state!=='confirmed')active.set(keyOf(home,route.handle),{home,handle:route.handle,mode:'remove'});};
+  const track=(home,route)=>{
+    const superseded=[];
+    for(const [key,prior] of active){
+      if(prior.home!==home||prior.handle.kind!==route.handle.kind||prior.handle.id!==route.handle.id)continue;
+      // An older completion cannot acquire custody beside a newer active handle.
+      if(prior.handle.generation>route.handle.generation)return;
+      superseded.push(key);
+    }
+    for(const key of superseded)active.delete(key);
+    if(route.cleanup.state!=='confirmed')active.set(keyOf(home,route.handle),{home,handle:route.handle,mode:'remove'});
+  };
   for(const method of ['expose','ensureRoute','adoptRoute'])gozar[method]=async request=>{
     if(closing)throw gozarError('unsupported','This testing harness is disposed');
     const start=(async()=>{

@@ -16,6 +16,11 @@ function credential(bytes) {
   return /^[!-~]+$/.test(value) ? value : null;
 }
 
+// Initiate stream cleanup without making a bounded result wait on its source.
+function cancelInventoryBody(body) {
+  try { void Promise.resolve(body?.cancel()).catch(() => {}); } catch { /* Cleanup is best effort. */ }
+}
+
 async function boundedJson(response) {
   if (!response.body) throw new Error('missing response');
   const reader = response.body.getReader();
@@ -30,7 +35,10 @@ async function boundedJson(response) {
       chunks.push(Buffer.from(chunk.value));
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } finally { await reader.cancel().catch(() => {}); }
+  } finally {
+    cancelInventoryBody(reader);
+    reader.releaseLock();
+  }
 }
 
 // The host effect is serialized, so its request cannot carry an AbortSignal.
@@ -70,7 +78,7 @@ async function listDomains(bytes, request) {
         method: 'GET', headers: { Authorization: 'Bearer ' + key, 'Ngrok-Version': '2' }, redirect: 'error', signal,
       });
       if (response.status !== 200) {
-        await response.body?.cancel().catch(() => {});
+        cancelInventoryBody(response.body);
         return { state: [401, 403].includes(response.status) ? 'denied' : 'unavailable' };
       }
       const data = await boundedJson(response);

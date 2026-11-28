@@ -9,10 +9,15 @@ function exportTargets(entry) {
   return Object.values(entry).flatMap(exportTargets);
 }
 
+const FIXED_RELEASE_MEMBERS = ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'third-party/manifest.json', 'examples/provider-lifecycle-fixture.mjs', 'examples/remote-access-screen.mjs', 'adapters/manifest.json', 'packages/gozar-node/route-contract.d.ts', 'packages/gozar-node/adapter-contract.d.ts',
+    'packages/gozar-node/testing.mjs', 'runtime/route-catalog.schema.json', 'runtime/adapter.schema.json', 'runtime/error-normalization.json', 'runtime/plain-copy.json', 'runtime/plain-copy.schema.json',
+    'packages/gozar-node/plain-copy.mjs',
+    'docs/design/durable-routes.md', 'docs/architecture.md', 'adapters/INTEGRATION.md', 'harness/README.md'];
+
 // Validate actual pack member names, not package.json globs.
 export function assertReleaseClosure(files, pkg, manifest, notices, artifacts = []) {
   const required = [
-    'LICENSE', 'THIRD-PARTY-NOTICES.md', 'third-party/manifest.json', 'adapters/manifest.json',
+    ...FIXED_RELEASE_MEMBERS,
     ...exportTargets(pkg.exports), ...exportTargets(pkg.bin), ...exportTargets(pkg.types),
     ...(pkg.files ?? []).filter(path => path.startsWith('docs/') && !/[*?]/.test(path)),
     ...manifest.providers.flatMap(provider => [
@@ -53,13 +58,6 @@ async function checkPackage() {
   const output = JSON.parse(packed.stdout);
   const files = new Set((Array.isArray(output) ? output[0] : Object.values(output)[0]).files.map(file => file.path));
   const manifest = JSON.parse(await readFile(new URL('../adapters/manifest.json', import.meta.url), 'utf8'));
-  const required = ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'third-party/manifest.json', 'examples/provider-lifecycle-fixture.mjs', 'examples/remote-access-screen.mjs', 'adapters/manifest.json', 'packages/gozar-node/route-contract.d.ts', 'packages/gozar-node/adapter-contract.d.ts',
-    'packages/gozar-node/testing.mjs', 'runtime/route-catalog.schema.json', 'runtime/adapter.schema.json', 'runtime/error-normalization.json', 'runtime/plain-copy.json', 'runtime/plain-copy.schema.json',
-    'packages/gozar-node/plain-copy.mjs',
-    'docs/design/durable-routes.md', 'docs/architecture.md', 'adapters/INTEGRATION.md', 'harness/README.md',
-    ...manifest.providers.flatMap(provider => [`adapters/${provider.module}`, `adapters/${provider.definition}`, `adapters/${provider.id}.definition.json`])];
-  const missing = required.filter(path => !files.has(path));
-  if (missing.length) throw new Error(`The package archive is missing: ${missing.join(', ')}`);
   const notices = JSON.parse(await readFile(new URL('../third-party/manifest.json', import.meta.url), 'utf8'));
   const lockHash = createHash('sha256').update(await readFile(new URL('../Cargo.lock', import.meta.url))).digest('hex');
   if (notices.cargoLockSha256 !== lockHash) throw new Error('Third-party notices must be regenerated for Cargo.lock');

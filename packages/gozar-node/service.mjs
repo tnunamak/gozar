@@ -136,7 +136,8 @@ async function statusServicesUnguarded({ origin, home = defaultHome(), ownerKept
   const routes = [];
   for (const name of names.sort()) {
     if (!name.endsWith('.json') || (normalized && name !== filename(normalized))) continue;
-    routes.push(await stored(join(directory(home), name), name));
+    try { routes.push(await stored(join(directory(home), name), name)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   // One place to ask which long-lived routes exist: owner-managed and Gozar-owned durable routes. A caller that wants only
   // the owner-kept record (the route handle's own status read) must not re-prove every durable route of the home.
