@@ -281,7 +281,9 @@ export async function openAttachedRoute(request, deps = {}) {
         await privateDirectory(directory);
         const prior=await readJson(join(directory,'bootstrap.json'));
         if(prior) {
-          const state=await readJson(join(directory,'state.json')),control=await readJson(join(directory,'control.json'));
+          const state=await readJson(join(directory,'state.json'));
+          if(state && state.schemaVersion !== 1) throw gozarError('unsupported','This session was saved by a Gozar version that this build cannot reopen');
+          const control=await readJson(join(directory,'control.json'));
           const live=control?.startIdentity&&await processIdentity(control.pid)===control.startIdentity;
           if(prior.execution!=='generic-session-v1'||state?.handle?.id!==prior.handle?.id||state?.handle?.generation!==prior.handle?.generation||state?.lastView?.cleanup?.state!=='confirmed'||live){
             const refusal=gozarError('route_conflict','A retained session already owns this directory');
