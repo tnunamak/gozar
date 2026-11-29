@@ -888,7 +888,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     if (record.state === 'handing-back') throw refuse('handing_back', 'Confirm or cancel the hand-back before suspending');
     if (record.state === 'releasing') throw refuse('route_releasing', 'Route is releasing; finish releasing it first');
     const { facet } = durableEntry(adapters, record.adapterId);
-    const observed = await facet.observe(ctx);
+    const observed = await observeDurableFacet(facet, ctx);
     const current = await reconcile(record, facet, observed, { verify: false });
     if (['uncertain', 'address_changed'].includes(current.state)) throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
     if (facet.slots(observed.snapshot, { target: record.target }).find(item => item.slot === record.intent.port)?.adoptOnly)
