@@ -52,6 +52,30 @@ const scopedRuntime = new AsyncLocalStorage();
 const heldReservation=new AsyncLocalStorage();
 export const withRuntimeContext=(runtime,action)=>scopedRuntime.run(runtime,action);
 const runVerifier = check => (scopedVerifier.getStore() ?? verifier.run)(check);
+// An observation cannot own provider mutation. If it is being done under the
+// home reservation, bound the wait and never let a late result feed a write.
+async function observeDurableFacet(facet, ctx) {
+  if (!heldReservation.getStore()) return facet.observe(ctx);
+  const configured = scopedRuntime.getStore()?.observeDeadlineMs;
+  const deadlineMs = Number.isSafeInteger(configured) && configured > 0 ? configured : 10_000;
+  const controller = new AbortController();
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = refuse('provider_observation_timeout', 'The provider did not answer the route status check in time; retry.');
+        reject(error);
+        controller.abort(error);
+      }, deadlineMs);
+    });
+    return await Promise.race([
+      deadline,
+      Promise.resolve().then(() => facet.observe({ ...ctx, signal: controller.signal })),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 /** Runs `action` with `verify({ origin, target })` as the challenge verifier. */
 export const withVerifier = (verify, action) => scopedVerifier.run(verify, action);
 
@@ -168,7 +192,7 @@ export async function approveDurableConsent({home,handle,approvalToken,consentFa
   await runtime.embeddingServices.registerConfigurationUse({...use,revision:current.configuration.revision});
   record={...record,consentReview:current.review,configurationRevision:current.configuration.revision,state:'unverified'};delete record.consentChange;await save(dir,record);
   if(previousRegistry!==runtime.registryId)await releaseRecordedConfigurationUse({...use,registryId:previousRegistry},runtime);
-  const observed=await entry.facet.observe(durableContext(home,record.owner));
+  const observed=await observeDurableFacet(entry.facet, durableContext(home,record.owner));
   const checked=await reconcile(record,entry.facet,observed);
   if(checked.state!=='usable'){record.state='unverified';record.consentChange={reason:'fresh-proof-failed',nextAction:reviewAction()};await save(dir,record);throw refuse('verification_failed','The existing route did not pass fresh proof');}
   const published=await publish(dir,record,checked.verification);return view(published.record,{verification:published.verification});
@@ -223,7 +247,7 @@ async function observeStores(adapters, ctx, { tolerant = false } = {}) {
   const stores = new Map(), entries = [], errors = [];
   for (const adapter of adapters) {
     const key = durableCapability(adapter.durable.definition).providerResource;
-    if (!stores.has(key)) stores.set(key, adapter.durable.observe(ctx).then(observed => ({ observed }), error => ({ error })));
+    if (!stores.has(key)) stores.set(key, observeDurableFacet(adapter.durable, ctx).then(observed => ({ observed }), error => ({ error })));
     const { observed, error } = await stores.get(key);
     if (error) { errors.push(error); if (!tolerant) throw error; continue; }
     entries.push({ adapterId: adapter.id, adapter, durable: adapter.durable, ...observed });
@@ -282,7 +306,7 @@ export async function durablePlanFacts({ home = defaultHome(), adapterId, target
   target = loopbackTarget(target);
   if (origin !== null && typeof origin !== 'string') throw refuse('invalid_input', 'origin must be a string or null');
   const { facet, capability } = durableEntry(await adaptersOf({ adapters }), adapterId, true);
-  const observed = await facet.observe(durableContext(home));
+  const observed = await observeDurableFacet(facet, durableContext(home));
   const facts = planFactsFromObservation(observed, { adapterId, facet, capability, target, origin, table: await observedReservations(home) });
   return { planDigest: facts.planDigest, observedResource: facts.observedResource, origin: facts.origin,
     creatableOrigin: origin === null || facet.slots(observed.snapshot, { target }).some(item => !item.adoptOnly && item.permitted && item.origin === origin) };
@@ -531,7 +555,7 @@ function view(record, current = {}, extra = {}) {
 async function compareAndSet(facet, ctx, decide) {
   for (let attempt = 0; attempt < casAttempts; attempt++) {
     if (attempt) await pause(casBackoffMs * attempt * (0.5 + Math.random()));
-    const observed = await facet.observe(ctx);
+    const observed = await observeDurableFacet(facet, ctx);
     const decision = await decide(observed);
     if (!decision.write) return { observed, decision, written: false };
     const { op, slot, rule, identity } = decision.write;
@@ -607,7 +631,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
       : 'The pinned port is occupied by another rule; it was left untouched');
   }
   const { dnsName, port, rule } = record.intent;
-  const readback = await facet.observe(ctx);
+  const readback = await observeDurableFacet(facet, ctx);
   if (readback.identity !== dnsName) {
     await save(dir, { ...record, state: 'address_changed' });
     throw refuse('address_changed', 'Provider identity changed during readback; nothing was published');
@@ -749,7 +773,7 @@ export async function ensureRoute(request, deps) {
         await removeListener(dir, record, adapters, ctx, { suspend: true });
         record = await load(dir, routeId);
       }
-      const observed = await entry.facet.observe(ctx);
+      const observed = await observeDurableFacet(entry.facet, ctx);
       const current = await reconcile(record, entry.facet, observed);
       if (current.state === 'creating' && !record.receipt) {
         const pin = record.intent;
@@ -790,7 +814,7 @@ export async function ensureRoute(request, deps) {
     const entry = durableEntry(adapters, grant.adapterId);
     const { facet, capability } = entry;
     const table = await reservationTable(await canonicalHome(home), dir);
-    const facts = planFactsFromObservation(await facet.observe(ctx), { adapterId: grant.adapterId, facet, capability, target, origin, table, routeId });
+    const facts = planFactsFromObservation(await observeDurableFacet(facet, ctx), { adapterId: grant.adapterId, facet, capability, target, origin, table, routeId });
     if (facts.planDigest !== grant.planDigest || facts.observedResource !== grant.observedResource) throw stale();
     let fresh = { schemaVersion: 1, routeId, owner, adapterId: grant.adapterId, target, origin: null, createdAt: new Date().toISOString(),
       ownership: 'gozar-owned', provenance: 'created', lifetime: capability.lifetime, idleTimeoutMs: capability.idleTimeoutMs,
@@ -845,7 +869,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
     if (decision.result === 'absent') return complete(false);
     return keep(decision.result);
   }
-  const after = await facet.observe(ctx);
+  const after = await observeDurableFacet(facet, ctx);
   if (facet.read(after.snapshot, pin.port, pin.dnsName) !== null) return keep('post-removal-mismatch', true);
   return complete(true);
 }
@@ -1076,7 +1100,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   const observations = new Map();
   const observeFor = (entry,record) => {
     const key = JSON.stringify([entry.capability.providerResource,record.owner]);
-    if (!observations.has(key)) observations.set(key, entry.facet.observe(durableContext(home,record.owner)).then(observed => ({ observed }), cause => ({ error: { code: cause.code ?? null, message: cause.message } })));
+    if (!observations.has(key)) observations.set(key, observeDurableFacet(entry.facet, durableContext(home,record.owner)).then(observed => ({ observed }), cause => ({ error: { code: cause.code ?? null, message: cause.message } })));
     return observations.get(key);
   };
   const routes = [];
