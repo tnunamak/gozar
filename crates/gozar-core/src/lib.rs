@@ -252,7 +252,7 @@ fn emit(
     let mut fields = recipe.fields;
     let parser = fields
         .remove("parser")
-        .unwrap_or(json!({"kind":"exit-code"}));
+        .unwrap_or(json!({"kind":""}));
     // Scope fields always come from the machine, never from an adapter recipe.
     for key in [
         "id",
@@ -527,7 +527,9 @@ fn parse(p: &Value, result: &Value) -> Option<String> {
         .pointer(str_field(p, "pointer"))?
         .as_str()
         .map(str::to_owned),
-        "exit-code" | "" => (result.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0)
+        "exit-code" => (result.get("exitCode").and_then(Value::as_i64) == Some(0))
+            .then(|| "present".into()),
+        "" => (result.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0)
             .then(|| "present".into()),
         _ => None,
     }
@@ -571,6 +573,13 @@ fn probe(out: &mut Output, adapter: &str, url: String) {
     out.state.candidate = Some(url.clone());
     out.state.phase = "validating".into();
     emit(out, adapter, "probe", recipe, None, None, Some(url));
+    let issued = out.state.host.now_ms;
+    if let Some(effect) = out.effects.last() {
+        if let Some(pending) = out.state.pending.get_mut(&effect.id) {
+            pending.effect.fields.insert("issuedAtMs".into(), json!(issued));
+            pending.effect.fields.insert("deadlineMs".into(), json!(issued.saturating_add(5000)));
+        }
+    }
 }
 fn cleanup(out: &mut Output) {
     operational::cancel_readonly(out);
@@ -674,6 +683,25 @@ pub fn transition(input: &str) -> Result<Output, String> {
         .is_some_and(|expires| expires <= out.state.host.now_ms)
     {
         operational::expire(&mut out);
+    }
+    // The startup probe only observes. In contrast, never retire an uncertain
+    // create/remove effect based on elapsed time alone.
+    let now = out.state.host.now_ms;
+    let mut startup_probe_timed_out = false;
+    let generation = out.state.generation;
+    let validating = out.state.phase == "validating";
+    out.state.pending.retain(|_, pending| {
+        let expired = pending.effect.operation == "probe"
+            && pending.plan_ticket.is_none()
+            && pending.effect.fields.get("deadlineMs").and_then(Value::as_u64)
+                .is_some_and(|deadline| now >= deadline);
+        startup_probe_timed_out |= expired && validating && pending.effect.generation == generation;
+        !expired
+    });
+    if startup_probe_timed_out {
+        out.state.phase = "failed".into();
+        limit(&mut out, "Startup probe timed out before route verification");
+        event(&mut out, "startup-probe-timeout");
     }
     let cmd = input.command;
     if out.state.sequence == 0 {
