@@ -51,7 +51,7 @@ function externalOwnerId() {
   throw refuse('internal_error', 'The registry has no adapter for an owner-kept route');
 }
 function config({ origin, target, verifyCmd = null,embedding,generation }) {
-  if(generation!==undefined&&generation!==0&&generation!==1)throw refuse('invalid_input','Invalid external tracking generation');
+  if(generation!==undefined&&(!Number.isSafeInteger(generation)||generation<0))throw refuse('invalid_input','Invalid external tracking generation');
   if (verifyCmd !== null && (typeof verifyCmd !== 'string' || !verifyCmd.trim() || verifyCmd.includes('\0')))
     throw refuse('invalid_input', 'Invalid verification command');
   const route = { schemaVersion: 1, origin: originValue(origin), target: targetValue(target),
@@ -62,6 +62,37 @@ function config({ origin, target, verifyCmd = null,embedding,generation }) {
 const hash = origin => createHash('sha256').update(origin).digest('hex');
 const directory = home => join(home, 'services');
 const filename = origin => hash(origin) + '.json';
+const generationFilename = origin => `.${hash(origin)}.generation`;
+async function nextGeneration(dir, origin) {
+  let previous;
+  try {
+    const value = await readRecord(join(dir, generationFilename(origin)));
+    if (value.version !== 1 || !Number.isSafeInteger(value.generation) || value.generation < 0)
+      throw new Error('Invalid external tracking generation record');
+    previous = value.generation;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const generation = previous === undefined
+    ? randomBytes(6).readUIntBE(0, 6) + 2
+    : previous + 1;
+  if (!Number.isSafeInteger(generation)) throw refuse('route_conflict', 'External tracking generations are exhausted');
+  await atomicWrite(join(dir, generationFilename(origin)), { version: 1, generation });
+  return generation;
+}
+async function rememberGeneration(dir, origin, generation) {
+  const path = join(dir, generationFilename(origin));
+  let previous = -1;
+  try {
+    const value = await readRecord(path);
+    if (value.version !== 1 || !Number.isSafeInteger(value.generation) || value.generation < 0)
+      throw new Error('Invalid external tracking generation record');
+    previous = value.generation;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (generation > previous) await atomicWrite(path, { version: 1, generation });
+}
 async function stored(path, name) {
   const value = await readRecord(path);
   const checked = config(value);
@@ -102,14 +133,18 @@ async function present(route) {
  return {...route,verification:checked,...(consentChanged?{consentChange:{oldDigest:route.embedding.consentReview.consentFactsDigest,newDigest:current.review.consentFactsDigest,reason:'consent-or-proof-changed',nextAction:instructionAction('review-route-consent','Review changed route consent','Call reviewRouteConsent for this handle and show its current snapshot before approval.')}}:{})};
 }
 async function addServiceUnguarded({ origin, target, verifyCmd = null, home = defaultHome(),embedding }) {
-  const route = config({ origin, target, verifyCmd,embedding,generation:1 });
+  const route = config({ origin, target, verifyCmd,embedding });
   await mutate(home, route.origin, async dir => {
     const name = filename(route.origin), path = join(dir, name);
     try {
       const existing = await stored(path, name);
-      if (JSON.stringify(existing) !== JSON.stringify(route)) throw refuse('route_conflict', 'Service ownership conflict');
+      const { generation: _existingGeneration, ...existingConfig } = existing;
+      const { generation: _requestedGeneration, ...requestedConfig } = route;
+      if (JSON.stringify(existingConfig) !== JSON.stringify(requestedConfig)) throw refuse('route_conflict', 'Service ownership conflict');
+      route.generation = existing.generation ?? 0;
       return;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    route.generation = await nextGeneration(dir, route.origin);
     const staging = join(dir, hash(route.origin) + '.' + randomUUID() + '.pending');
     try {
       await atomicWrite(staging, route);
@@ -153,6 +188,7 @@ async function removeServiceUnguarded({ origin, home = defaultHome(),expectedGen
     let record;try { record=await stored(path, name); }
     catch (error) { if (error.code === 'ENOENT') return false; throw error; }
     if(expectedGeneration!==undefined&&expectedGeneration!==(record.generation??0))throw refuse('route_conflict','The external tracking generation does not match');
+    await rememberGeneration(dir, origin, record.generation ?? 0);
     await unlink(path);
     const runtime=serviceContext.getStore();if(record.embedding&&runtime?.embeddingServices)await releaseRecordedConfigurationUse({registryId:record.embedding.consentReview?.canonicalInput.scope.registryId,home,owner:record.embedding.request.owner,providerId:record.adapterId,handle:{kind:'external',id:origin,generation:record.generation??0}},runtime);
     const fd = await open(dir, 'r');
@@ -162,7 +198,7 @@ async function removeServiceUnguarded({ origin, home = defaultHome(),expectedGen
   return { schemaVersion: 1, origin, removed };
 }
 async function externalReview(route,handle){
- if(route.generation!==1||handle.generation!==route.generation)throw refuse('route_conflict','Legacy or mismatched external tracking cannot receive current consent');
+ if(!Number.isSafeInteger(route.generation)||route.generation<=0||handle.generation!==route.generation)throw refuse('route_conflict','Legacy or mismatched external tracking cannot receive current consent');
  const current=await currentExternal(route);if(!current)throw refuse('unsupported','This owner route has no current consent authority');
  if(current.review.canonicalInput.typedDisclosures.ownership!==route.ownership)throw refuse('consent_mismatch','The provider no longer offers the recorded ownership');
  const runtime=serviceContext.getStore(),identity=await runtime.embeddingServices.resolveIdentity({home:route.embedding.request.home});

@@ -125,10 +125,10 @@ export function createRouteApi(deps = {}) {
     validateOwnerKeptEnsure(request);
     const redeemed = await redeemApproval(request, await shared(request));
     const service = deps.service?.addService ?? (await import('./service.mjs')).addService;
-    const context=await shared(request),handle={kind:'external',id:redeemed.plan.origin,generation:1};
-    await context.embeddingServices.registerConfigurationUse({home:redeemed.home,owner:request.owner,providerId:adapter.id,revision:redeemed.grant.configurationRevision,handle});
+    const context=await shared(request);
     const {approval,wait,...query}=request;
     const { route } = await service({ origin: redeemed.plan.origin, target: request.target, home: redeemed.home,embedding:{request:query,consentReview:redeemed.consentReview,operationId:request.operationId??null} });
+    await context.embeddingServices.registerConfigurationUse({home:redeemed.home,owner:request.owner,providerId:adapter.id,revision:redeemed.grant.configurationRevision,handle:{kind:'external',id:route.origin,generation:route.generation}});
     return projectExternal(route, { handle: { kind: 'external', id: route.origin, generation: route.generation } });
   }
 
