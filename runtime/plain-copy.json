@@ -181,7 +181,7 @@
       "kind": "setup"
     },
     "Current origin health proof failed or expired; external owner action required": {
-      "plain": "The route could not be verified. The cause was not recorded.",
+      "plain": "The route health check expired. Ask the route owner to verify the external route.",
       "decision": false,
       "kind": "failure"
     },

@@ -41,6 +41,7 @@ export async function presentationStrings() {
 test('every catalog caveat, core limitation and host failure has reviewed plain copy', async () => {
   for (const text of await presentationStrings()) assert.ok(plainCaveat(text).plain, `Missing plain copy: ${text}`);
   const catalog = JSON.parse(await read('runtime/plain-copy.json'));
+  assert.match(catalog.caveats['Current origin health proof failed or expired; external owner action required'].plain, /expired|health|owner action/i);
   const schema = JSON.parse(await read('runtime/plain-copy.schema.json'));
   for (const [key, copy] of [...Object.entries(catalog.caveats), ...catalog.patterns.map(c => [c.prefix, c])]) {
     assert.ok(copy.plain.length, key);
