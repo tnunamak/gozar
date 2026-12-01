@@ -110,6 +110,12 @@ test('Funnel and Serve never target protected ports or use global cleanup', () =
   }
 });
 
+test('private durable Serve uses only its declared ports and loopback target', () => {
+  const definition = definitions.find(item => item.id === 'tailscale-private');
+  assert.deepEqual(definition.durableRecipe.candidatePorts, definition.safety.candidatePorts);
+  assert.deepEqual(definition.durableRecipe.listener.web.Handlers['/'], { Proxy: 'http://{loopbackTarget}' });
+});
+
 test('trial isolates SSH identity and host checks, owns its process and bounds lifetime', () => {
   const definition = definitions.find(item => item.id === 'localhost-run');
   const args = definition.recipes.create.args;

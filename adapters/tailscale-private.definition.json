@@ -697,9 +697,8 @@
       "transport": "tailscale-localapi-serve-config",
       "mode": "serve",
       "candidatePorts": [
-        443,
-        8443,
-        10000
+        9444,
+        9445
       ],
       "portsFromCapability": null,
       "listener": {
@@ -709,7 +708,7 @@
         "web": {
           "Handlers": {
             "/": {
-              "Proxy": "http://{target}"
+              "Proxy": "http://{loopbackTarget}"
             }
           }
         },
