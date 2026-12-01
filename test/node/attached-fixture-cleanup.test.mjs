@@ -13,6 +13,13 @@ async function record(home, over = {}) {
   await writeFile(file, JSON.stringify({ pid: 123456, startIdentity: 'owned-start', nonce: 'synthetic', ...over }));
   return file;
 }
+async function recordFor(home, id, value = { pid: 123456, startIdentity: 'owned-start', nonce: 'synthetic' }) {
+  const directory = join(home, 'attached', id);
+  await mkdir(directory, { recursive: true });
+  const file = join(directory, 'control.json');
+  await writeFile(file, JSON.stringify(value));
+  return file;
+}
 const missing = path => assert.rejects(access(path), { code: 'ENOENT' });
 
 test('legacy FIFO scratch removal hides the control record from a later reaper', async () => {
@@ -101,6 +108,30 @@ test('retirement timeout preserves home instead of claiming process absence', as
     await assert.rejects(t.hooks[0](), /did not retire/);
     assert.deepEqual(signals, [[123456, 'SIGKILL']]);
     await access(file);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('missing controller evidence retains the home and does not block other controllers', async () => {
+  const t = fifo(), signals = []; let checks = 0;
+  const home = await attachedScratch(t, { identity: async () => ++checks === 1 ? 'owned-start' : null, signal: (...args) => signals.push(args) });
+  await mkdir(join(home, 'attached', 'att_0000000000000001'), { recursive: true });
+  await recordFor(home, 'att_0000000000000002');
+  try {
+    await assert.rejects(t.hooks[0](), /missing.*control\.json/i);
+    assert.deepEqual(signals, [[123456, 'SIGKILL']]);
+    await access(home);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('an invalid record does not prevent retirement of later authenticated controllers', async () => {
+  const t = fifo(), signals = []; let checks = 0;
+  const home = await attachedScratch(t, { identity: async () => ++checks === 1 ? 'owned-start' : null, signal: (...args) => signals.push(args) });
+  await recordFor(home, 'att_0000000000000001', { pid: 0, startIdentity: 'invalid' });
+  await recordFor(home, 'att_0000000000000002');
+  try {
+    await assert.rejects(t.hooks[0](), /invalid controller identity/);
+    assert.deepEqual(signals, [[123456, 'SIGKILL']]);
+    await access(home);
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
