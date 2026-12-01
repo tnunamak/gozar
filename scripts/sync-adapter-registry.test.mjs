@@ -68,6 +68,39 @@ test('fix still repairs generated fields and compatibility views for a valid reg
   assert.equal(checked.status, 0, checked.stderr);
 });
 
+test('sync preserves needs when a wrapped definition has no label', t => {
+  const f = fixture(t, [provider('alpha')], ['alpha.definition.json']);
+  writeFileSync(f.file('alpha.mjs'), 'export {};\n');
+  writeFileSync(f.file('alpha.definition.json'), json({
+    wraps: 'alpha.plan.json',
+    adapter: { id: 'alpha', needs: 'a local account', capabilities: { transport: 'https', address: { ports: [1000] } } },
+  }));
+  writeFileSync(f.file('alpha.plan.json'), json({ definition: { bindings: { port: { candidates: [4101] } } } }));
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(readFileSync(f.file('alpha.definition.json'))).adapter.needs, 'a local account');
+});
+
+test('docs generator reports omitted payload access as unknown', t => {
+  const generator = fileURLToPath(new URL('./generate-adapter-docs.mjs', import.meta.url));
+  const root = mkdtempSync(join(tmpdir(), 'gozar-docs-'));
+  try {
+    for (const dir of ['scripts', 'adapters', 'docs']) mkdirSync(join(root, dir));
+    const local = join(root, 'scripts', 'generate-adapter-docs.mjs');
+    copyFileSync(generator, local);
+    writeFileSync(join(root, 'adapters', 'manifest.json'), json({ providers: [provider('alpha')] }));
+    writeFileSync(join(root, 'adapters', 'alpha.definition.json'), json({ adapter: {
+      id: 'alpha', label: 'Alpha', supportedKinds: ['attached'], needs: '', capabilities: {
+        reach: 'this-device', address: { stability: 'stable', ports: null }, traffic: {},
+        protocols: { sse: false, streamableHttp: false, oauthDcr: false }, cost: { summary: 'none' },
+      },
+    } }));
+    const result = spawnSync(process.execPath, [local], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(readFileSync(join(root, 'docs', 'providers.md'), 'utf8'), /\| unknown \|/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 
 test('non-object provider definitions are refused without skipping later providers', async t => {
   for (const value of ['null', '[]', 'true', '0', '"fixture-marker"']) await t.test(value, () => {
