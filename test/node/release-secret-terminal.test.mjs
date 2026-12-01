@@ -154,6 +154,20 @@ for mode in ("submit","cancel","eof"):
 print(json.dumps({"cases":reports}))
 `;
 
+function assertNoSecretMaterial(output, canary) {
+  for (const secret of [canary, Buffer.from(canary).toString('base64')]) {
+    for (let length = 8; length <= secret.length; length += 1) {
+      assert.equal(output.includes(secret.slice(0, length)), false, 'secret prefix escaped driver');
+    }
+  }
+}
+
+test('secret leakage oracle catches partial plaintext and base64 output', () => {
+  assert.throws(() => assertNoSecretMaterial('prefix-SECRET_C', 'SECRET_CANARY'), /secret prefix escaped/);
+  assert.throws(() => assertNoSecretMaterial('prefix-U0VDUkVU', 'SECRET_CANARY'), /secret prefix escaped/);
+  assert.doesNotThrow(() => assertNoSecretMaterial('no secret here', 'SECRET_CANARY'));
+});
+
 test('genuine hidden prompt: typed/pasted PTY input, cancellation, hangup and live mode restoration',{timeout:120000},async()=>{
   assert.ok(['linux','darwin'].includes(process.platform),'UNSUPPORTED: Linux/macOS POSIX PTY required');
   const canary='SYNTHETIC_LOCAL_TERMINAL_CANARY_1117';
@@ -179,8 +193,7 @@ test('genuine hidden prompt: typed/pasted PTY input, cancellation, hangup and li
     child.on('error',()=>{failure??='UNSUPPORTED: python3 could not start';});
     child.on('close',(code,signal)=>{clearTimeout(timer);clearTimeout(killTimer);resolve({code,signal,stdout,stderr,failure});});
   });
-  assert.equal((result.stdout+result.stderr).includes(canary),false,'plaintext escaped driver');
-  assert.equal((result.stdout+result.stderr).includes(Buffer.from(canary).toString('base64')),false,'base64 escaped driver');
+  assertNoSecretMaterial(result.stdout+result.stderr,canary);
   assert.equal(result.failure,null,result.failure??'');
   assert.equal(result.code,0,'PTY oracle failed: '+result.stdout+' '+result.stderr);
   const report=JSON.parse(result.stdout);
