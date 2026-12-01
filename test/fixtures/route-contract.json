@@ -9222,10 +9222,10 @@
     {
       "schema": "route-catalog",
       "shape": "Requirements",
-      "name": "reach unknown",
-      "why": "a requirement cannot ask for unknown reach; only Properties.reach may be unknown",
+      "name": "reach unsupported value",
+      "why": "reach excludes unsupported values",
       "value": {
-        "reach": "unknown",
+        "reach": "interstellar",
         "transport": "https",
         "payloadAccess": "allow-provider",
         "address": "stable",
@@ -9240,8 +9240,8 @@
     {
       "schema": "route-catalog",
       "shape": "Query",
-      "name": "requirements reach unknown",
-      "why": "Requirements.reach excludes unknown",
+      "name": "requirements reach invalid value",
+      "why": "Requirements.reach excludes unsupported values",
       "value": {
         "schemaVersion": 1,
         "owner": "example-app",
@@ -9253,7 +9253,7 @@
           "routeId": "example-main"
         },
         "requirements": {
-          "reach": "unknown",
+          "reach": "interstellar",
           "transport": "https",
           "payloadAccess": "allow-provider",
           "address": "stable",

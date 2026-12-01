@@ -43,6 +43,7 @@ function validate(schema, value, defs, path = '$') {
       case 'const': if (!same(value, schema.const)) errors.push(`${path}: expected const ${JSON.stringify(schema.const)}`); break;
       case 'enum': if (!schema.enum.some(item => same(item, value))) errors.push(`${path}: not in enum`); break;
       case 'minimum': if (typeof value === 'number' && value < schema.minimum) errors.push(`${path}: below minimum`); break;
+      case 'minItems': if (Array.isArray(value) && value.length < schema.minItems) errors.push(`${path}: too few items`); break;
       case 'pattern': if (typeof value === 'string' && !new RegExp(schema.pattern).test(value)) errors.push(`${path}: pattern mismatch`); break;
       case 'required':
         if (kinds.object(value)) for (const name of schema.required) if (!Object.hasOwn(value, name)) errors.push(`${path}: missing ${name}`);
@@ -121,6 +122,18 @@ test('valid catalog fixtures cover eligible, ineligible, macOS-unsupported, setu
   assert.ok(candidates.some(c => c.properties.traffic.providerCanReadPayload === null && c.properties.address.stability === 'unknown'));
 });
 
+test('catalog schema rejects ready candidates without tokens and verified views without evidence', () => {
+  const ready = fixtures.valid.find(item => item.shape === 'Candidate' && item.value.eligible && item.value.setup.state === 'ready').value;
+  assert.notDeepEqual(check('route-catalog', 'Candidate', { ...ready, candidateToken: null }), []);
+  const view = fixtures.valid.find(item => item.shape === 'RouteView').value;
+  assert.notDeepEqual(check('route-catalog', 'RouteView', {
+    ...view,
+    verification: { ...view.verification, status: 'verified', checkedAt: null, vantage: 'none', checks: [] },
+  }), []);
+  const requirements = fixtures.valid.find(item => item.shape === 'Requirements').value;
+  assert.deepEqual(check('route-catalog', 'Requirements', { ...requirements, reach: 'unknown' }), []);
+});
+
 test('every invalid fixture is rejected, names its shape and says why', () => {
   assert.ok(fixtures.invalid.length >= 7);
   for (const item of fixtures.invalid) {
@@ -131,7 +144,7 @@ test('every invalid fixture is rejected, names its shape and says why', () => {
 
 test('the required invalid cases are present', () => {
   const has = pattern => fixtures.invalid.some(item => pattern.test(`${item.shape} ${item.name}`));
-  for (const pattern of [/unknown schemaVersion/, /missing cost/, /missing needsAccount/, /missing traffic/, /extra unknown property/, /incomplete/, /Query provider-enum field adapterId/, /action-required candidate carries a token/, /Requirements reach unknown/, /AdoptRouteRequest intent create/]) assert.ok(has(pattern), String(pattern));
+  for (const pattern of [/unknown schemaVersion/, /missing cost/, /missing needsAccount/, /missing traffic/, /extra unknown property/, /incomplete/, /Query provider-enum field adapterId/, /action-required candidate carries a token/, /requirements reach invalid value/, /Requirements reach unsupported value/, /AdoptRouteRequest intent create/]) assert.ok(has(pattern), String(pattern));
 });
 
 test('every errorNormalization target is in the frozen union, which equals the schema enum', () => {

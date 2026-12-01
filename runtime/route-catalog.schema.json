@@ -79,7 +79,8 @@
             "internet",
             "tailnet",
             "lan",
-            "this-device"
+            "this-device",
+            "unknown"
           ]
         },
         "transport": {
@@ -954,6 +955,13 @@
             "candidateToken": {
               "type": "null"
             }
+          },
+          "not": {
+            "required": ["eligible", "setup"],
+            "properties": {
+              "eligible": {"const": true},
+              "setup": {"properties": {"state": {"const": "ready"}}}
+            }
           }
         }
       ]
@@ -1438,7 +1446,23 @@
               ]
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "properties": {
+                "status": {"const": "unverified"}
+              }
+            },
+            {
+              "required": ["status", "checkedAt", "vantage", "checks"],
+              "properties": {
+                "status": {"const": "verified"},
+                "checkedAt": {"type": "string"},
+                "vantage": {"enum": ["public", "tailnet", "lan", "this-device"]},
+                "checks": {"type": "array", "minItems": 1}
+              }
+            }
+          ]
         },
         "limits": {
           "type": "object",
