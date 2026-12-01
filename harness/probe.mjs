@@ -31,7 +31,11 @@ export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = r
   assert.ok(listed.tools.some(tool => tool.name === toolName));
   const called = await rpc(3, 'tools/call', { name: toolName, arguments: { echo: toolEcho } });
   assert.notEqual(called.isError, true);
-  const toolResult = JSON.parse(called.content.find(item => item.type === 'text').text);
+  const toolResult = called.content
+    .filter(item => item.type === 'text' && typeof item.text === 'string')
+    .map(item => { try { return JSON.parse(item.text); } catch { return undefined; } })
+    .find(item => item?.nonce === nonce && item?.echo === toolEcho);
+  assert.ok(toolResult, 'MCP tool result must include the fresh instance and echo challenge in a JSON text block');
   assert.deepEqual(toolResult, { nonce, echo: toolEcho }, 'actual MCP tool result must match the fresh instance and echo challenge');
   const response = await get('/mcp', { headers: { accept: 'text/event-stream', 'mcp-protocol-version': '2025-03-26' } });
   assert.match(response.headers.get('content-type'), /^text\/event-stream/);
@@ -48,8 +52,10 @@ export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = r
         const message = JSON.parse(data.slice(6));
         assert.equal(message.jsonrpc, '2.0'); assert.equal(message.method, 'notifications/message');
         events.push({ ...message.params.data, receivedAt: Date.now() });
+        if (events.length === 2) break;
       }
     }
+    if (events.length === 2) break;
   }
   const receipt = { origin, nonce, vantage, executorId, issuedAt, startedAt, finishedAt: Date.now(), tls: url.protocol === 'https:', identity: true, mcp: true, toolCall: true, toolResult, responses, events };
   validateReceipt(receipt, { origin, nonce, issuedAt, vantage, requireTls: url.protocol === 'https:' });
