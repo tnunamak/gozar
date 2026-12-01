@@ -64,7 +64,8 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
         if (closeFailure === 'throw') throw new Error('synchronous close refusal');
         if (closeFailure === 'reject') return Promise.reject(new Error('asynchronous close refusal'));
         if (closeFailure === 'hang') return new Promise(() => {});
-        return new Promise(resolve => proofServer.close(resolve));
+        const close = () => new Promise(resolve => proofServer.close(resolve));
+        return closeFailure === 'late' ? hang.then(close) : close();
       },
     }); };
   }
@@ -305,4 +306,31 @@ test('owner loss: a late proof session records its failed close without inventin
   assert.equal(s.seen.removes.length, 0, 'no receipt, so no resource removal is invented');
   assert.equal(state.receipt, null);
   assert.deepEqual(state.handle, s.handle);
+});
+
+test('retry confirms local forwarding that closed after the first close deadline', async t => {
+  const s = await scenario(t, { forwarding: 'proof-session', removal: 'ok', closeFailure: 'late', managedReference: false });
+  const command = { type: 'close', handleId: s.handle.id, generation: s.handle.generation };
+  const first = await controlAttached(s.directory, command);
+  assert.equal(first.view.cleanup.state, 'unconfirmed');
+  assert.match(first.view.cleanup.message, /local forwarding/i);
+  s.release();
+  const second = await controlAttached(s.directory, command);
+  assert.equal(second.view.cleanup.state, 'confirmed');
+  await s.run;
+  assert.equal(s.seen.closes, 1);
+  assert.equal(s.seen.removes.length, 1);
+  assert.equal(await accepts(s.seen.gatePort), false);
+});
+
+test('owner loss records local forwarding that finishes closing during provider removal', async t => {
+  const s = await scenario(t, { forwarding: 'proof-session', removal: 'hang', closeFailure: 'late', managedReference: false });
+  s.expire();
+  await until(async () => s.seen.removes.length, count => count === 1);
+  s.release();
+  const view = await exitBounded(s.run);
+  assert.equal(view.cleanup.state, 'confirmed');
+  assert.equal((await json(join(s.directory, 'state.json'))).lastView.cleanup.state, 'confirmed');
+  assert.equal(s.seen.closes, 1);
+  assert.equal(s.seen.removes.length, 1);
 });

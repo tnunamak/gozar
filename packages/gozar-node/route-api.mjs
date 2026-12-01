@@ -216,8 +216,13 @@ export function createRouteApi(deps = {}) {
       let reference;
       const view = await verified(async () => {
         const context=await services();
+        const closeView=async()=>{
+          const options={adapters:await adapters(),...deps.view,...(observing()?{observe:true}:{})};
+          if(request.handle?.kind==='attached'&&!options.attachedDeps)options.attachedDeps=await shared(request);
+          return viewClose(request,options);
+        };
         const cleanupRuntime={...context,afterReferenceRelease:async()=>{
-          try{await viewClose(request,{adapters:await adapters(),...deps.view,...(observing()?{observe:true}:{})});}
+          try{await closeView();}
           catch(error){if(error.code!=='route_not_found')throw error;}
           await finishCleanupController(request);
         }};
@@ -256,7 +261,7 @@ export function createRouteApi(deps = {}) {
         const removed=await reconcileRemoval();
         if(removed)return removed;
         let view;
-        try{view=await viewClose(request,{adapters:await adapters(),...deps.view,...(observing()?{observe:true}:{})});}
+        try{view=await closeView();}
         catch(error){
           if(error.code!=='route_not_found')throw error;
           if(retainedCleanup)return retainedCleanup.view;

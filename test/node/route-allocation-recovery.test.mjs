@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import {readFile,writeFile,mkdir,rm,readdir,realpath,chmod} from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {createRouteApi} from '../../packages/gozar-node/route-api.mjs';
 import {createEmbeddingServices} from '../../packages/gozar-node/embedding-services.mjs';
 import {registryIdentity} from '../../packages/gozar-node/registry-identity.mjs';
@@ -14,7 +14,7 @@ import {testingFetch} from '../../packages/gozar-node/testing-network.mjs';
 import {verification} from '../../packages/gozar-node/service-state.mjs';
 import {listRecordedRoutes} from '../../packages/gozar-node/route-operations.mjs';
 import {processIdentity} from '../../packages/gozar-node/process-identity.mjs';
-import {runAttachedController} from '../../packages/gozar-node/attached-route.mjs';
+import {closeAttachedRoute,runAttachedController} from '../../packages/gozar-node/attached-route.mjs';
 import {projectAttached,unknownProperties} from '../../packages/gozar-node/route-view.mjs';
 import {attachedScratch,scratch,query,assertShape} from './route-schema-check.mjs';
 
@@ -659,4 +659,23 @@ test('wait-loop recovery refusal still retires the owned controller',async t=>{
   w.gate.resolve();
   if(directory&&control)await writeFile(join(directory,'control.json'),JSON.stringify(control),{mode:0o600});
  }
+});
+
+test('confirmed provider close survives a broker endpoint that needs retirement retried',async t=>{
+ const w=await world(t);
+ const {route,error}=await w.exposed;
+ assert.ifError(error);
+ const bootstrap=await json(join(w.home,'attached',route.handle.id,'bootstrap.json'));
+ const blocker=join(dirname(bootstrap.resolver.socketPath),'retirement-blocker');
+ await writeFile(blocker,'fixture');
+ const request={home:w.home,handle:route.handle};
+ try{
+  const closed=await closeAttachedRoute(request);
+  assert.equal(closed.cleanup.state,'confirmed');
+  assert.equal(w.counts().closes,1);
+ }finally{
+  await rm(blocker);
+  assert.equal((await closeAttachedRoute(request)).cleanup.state,'confirmed');
+ }
+ assert.equal(w.counts().closes,1);
 });

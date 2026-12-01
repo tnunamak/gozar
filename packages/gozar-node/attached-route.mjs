@@ -524,7 +524,8 @@ export async function closeAttachedRoute(request, deps = {}) {
   const directory = await routeDirectory(request.home, handle);
   const hostKey = localKey(await canonicalHome(request.home,false),handle);
   dropLease(hostKey);
-  try { const result=(await controlAttached(directory, { type: 'close', generation: handle.generation, handleId:handle.id }, 120_000)).view;if(result.cleanup.state==='confirmed')await dropBroker(hostKey);return result; }
+  let result;
+  try { result = (await controlAttached(directory, { type: 'close', generation: handle.generation, handleId: handle.id }, 120_000)).view; }
   catch (error) {
     if (!error.gone) throw error;
     const state = await viewFromRecord(directory, handle);
@@ -562,25 +563,36 @@ export async function closeAttachedRoute(request, deps = {}) {
          (request.owner!==undefined&&bootstrap.owner!==request.owner))
         throw gozarError('route_conflict','Recovery scope does not match the retained route');
       const controlPath=join(directory,'control.json'),control=await readJson(controlPath);
-      const controllerStillRunning=async value=>Number.isInteger(value?.pid)&&!!value.startIdentity&&
-        await processIdentity(value.pid)===value.startIdentity;
+      if(!Number.isSafeInteger(control?.pid)||control.pid<1||typeof control.startIdentity!=='string'||!control.startIdentity)
+        return recoveryHistory(state.lastView,'The route controller identity is unavailable; retain this handle for cleanup');
+      const controllerStillRunning=async value=>await processIdentity(value.pid)===value.startIdentity;
       if(await controllerStillRunning(control))throw gozarError('route_conflict','The route controller is still running');
       const managed=['resolver','registryId','owner','consentReview'].some(key=>Object.hasOwn(bootstrap,key));
       if(managed&&(typeof bootstrap.owner!=='string'||!bootstrap.owner||typeof bootstrap.registryId!=='string'||!bootstrap.registryId))
         return recoveryHistory(state.lastView,'Exact configuration reference recovery scope is unavailable');
-      // Without an owned receipt, retain debt without loading transient runtime. A session removes through the session recipe's
-      // journal-only recovery (no gate, no create path); other routes need the effect context their caller supplies.
-      const createSessionContext = handle.kind === 'session' ? (await loadRuntime())?.createAttachedEffectContext : null;
-      const effectContext = deps.effectContext ?? (createSessionContext ? ({ adapter, readContext, generation }) => createSessionContext({ generation, adapter, readContext,
-        session: { request: state.request, handle, directory, gate: () => { throw gozarError('internal_error', 'A dead controller has no gate'); }, runtime: {}, operationId: state.lastView?.operationId ?? null } }) : null);
-      if (!state.receipt || !effectContext) return recoveryHistory(state.lastView, 'The route controller stopped before it removed the route');
+      const receipt=state.receipt;
+      if (!receipt) return recoveryHistory(state.lastView, 'The route controller stopped before it removed the route');
+      if (receipt.adapterId!==bootstrap.adapterId||receipt.resourceKey!==bootstrap.plan?.resourceKey||receipt.generation!==handle.generation||
+          (receipt.operationId!==undefined&&receipt.operationId!==(bootstrap.operationId??null)))
+        return recoveryHistory(state.lastView,'The retained receipt does not match this route');
+      if(managed&&handle.kind==='attached'&&!deps.effectContext&&deps.registryId!==bootstrap.registryId)
+        return recoveryHistory(state.lastView,'The retained route registry is unavailable for cleanup');
+      // A session removes through the recipe journal. Attached adapters get the same effect context
+      // they ordinarily use, and can refuse any receipt they cannot independently clean up.
+      const createEffectContext = deps.effectContext ?? (await loadRuntime())?.createAttachedEffectContext;
+      if (!createEffectContext) return recoveryHistory(state.lastView, 'The route controller stopped before it removed the route');
+      const session = handle.kind === 'session' && !deps.effectContext
+        ? { request: state.request, handle, directory, gate: () => { throw gozarError('internal_error', 'A dead controller has no gate'); }, runtime: {}, operationId: state.lastView?.operationId ?? null }
+        : null;
       // The controller died with the route up: remove it from the saved receipt, in this process.
       const adapters = await adaptersOf(deps);
       const adapter = adapters.find(item => item.id === state.adapterId);
       if (!adapter) return recoveryHistory(state.lastView, 'The route controller stopped before it removed the route');
-      const read = bindConfiguration(await readContextFor(deps, await canonicalHome(request.home), deps.platform ?? process.platform), adapter.id);
+      const read = bindConfiguration(await readContextFor(deps, home, deps.platform ?? process.platform, bootstrap.owner ?? deps.owner), adapter.id);
       const observed = await adapter.observe(read, state.request);
-      const removal = await adapter.remove(bindConfiguration({ ...read, generation: state.handle.generation, ...effectContext({ adapter, readContext: read, request: state.request, plan: state.plan, generation: state.handle.generation }) }, adapter.id), state.receipt, observed);
+      const generation = state.handle.generation;
+      const effects = createEffectContext({ adapter, readContext: read, request: state.request, plan: state.plan, generation, ...(session ? { session } : {}) });
+      const removal = await adapter.remove(bindConfiguration({ ...read, generation, ...effects }, adapter.id), receipt, observed);
       if(!removal.removed||removal.debt)
         return { ...releasedView(state.lastView, handle), state: 'uncertain', cleanup: { state: 'unconfirmed', message: removal.debt?.message ?? 'The route could not be removed' } };
       const released=releasedView(state.lastView,handle);
@@ -601,6 +613,11 @@ export async function closeAttachedRoute(request, deps = {}) {
       return released;
     },{waitSeconds:30});
   }
+  if (result.cleanup.state === 'confirmed') {
+    // The provider receipt is already confirmed. A failed broker close leaves its entry available for retry.
+    await dropBroker(hostKey).catch(error => { if (error.code !== 'cleanup_debt') throw error; });
+  }
+  return result;
 }
 
 export async function reviewAttachedConsent(request){const handle=checkRef(request);return (await controlAttached(await routeDirectory(request.home,handle.id),{type:'review-consent',generation:handle.generation})).review;}
@@ -910,9 +927,8 @@ export async function runAttachedController(directory, runtime = {}) {
   let receipt = null, lastBeat = now(), releasing = null, releasingAt = 0, failure = null, gate = null, proofSession = null,initialSettled=false;
   let ownerLost = false, gateClosing = null, proofClosing = null, localCloseUnconfirmed = false;
   const visibleLease = () => {
-    if (!ownerLost) return lease;
     if (localCloseUnconfirmed) return { ...lease, state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' } };
-    return lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
+    return ownerLost && lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
   };
   const nonce = randomBytes(32).toString('hex');
   const lastView = () => ({...projectAttached(expired()&&visibleLease().state==='usable'?{...visibleLease(),state:'unverified'}:visibleLease(), { handle, now: now() }),operationId:bootstrap.operationId??null,...(lease.consentChange?{consentChange:lease.consentChange}:{}),consentFactsDigest:lease.approvedReview?.consentFactsDigest??bootstrap.consentReview?.consentFactsDigest??null});
@@ -1221,13 +1237,13 @@ export async function runAttachedController(directory, runtime = {}) {
 
   // Local forwarding (the gate, or the adapter's proof session) is the controller's own; closing it needs nothing from the provider
   // or from the configuration reference. Idempotent.
-  async function closeForwarding(){
+  async function closeForwarding(bound = runtime.ownerLossLocalCloseMs ?? LOCAL_CLOSE_MS){
     proofAbort.abort();
-    const bound = runtime.ownerLossLocalCloseMs ?? LOCAL_CLOSE_MS;
-    if(gate)gateClosing ??= within(bound, () => gate.close());
-    if(proofSession)proofClosing ??= within(bound, () => proofSession.close());
-    const confirmed = (await Promise.all([gateClosing ?? true, proofClosing ?? true])).every(Boolean);
-    if(!confirmed)localCloseUnconfirmed=true;
+    if(gate)gateClosing ??= Promise.resolve().then(() => gate.close());
+    if(proofSession)proofClosing ??= Promise.resolve().then(() => proofSession.close());
+    // Bound each wait while keeping the real closure promises available for a later close.
+    const confirmed = await within(bound, () => Promise.all([gateClosing, proofClosing]));
+    localCloseUnconfirmed = !confirmed;
     return confirmed;
   }
   // Owner loss ends forwarding even when remote removal or reference reconciliation remains uncertain.
@@ -1236,15 +1252,14 @@ export async function runAttachedController(directory, runtime = {}) {
     if(ownerLost)return;
     ownerLost=true;
     try {
-      const localClosed = await closeForwarding();
+      await closeForwarding();
       const removed = await within(runtime.ownerLossTeardownMs ?? OWNER_LOSS_TEARDOWN_MS, () => release());
-      if(!removed || !localClosed){
+      if(!removed){
         lease.state='uncertain';
-        lease.cleanup={state:'unconfirmed',message:!localClosed?'Local forwarding closure remains unconfirmed; retain this recovery handle'
-          :resourceRemoval?'Resource removed; configuration reference release remains unconfirmed'
+        lease.cleanup={state:'unconfirmed',message:resourceRemoval?'Resource removed; configuration reference release remains unconfirmed'
           :receipt?'The owner was lost and removal or its journal did not complete; retain this recovery handle':'Startup outcome remains unknown; retain this recovery handle'};
-        if(!await within(LOCAL_CLOSE_MS, save))throw new Error('Owner-loss journal unavailable');
       }
+      if((!removed||localCloseUnconfirmed)&&!await within(LOCAL_CLOSE_MS,save))throw new Error('Owner-loss journal unavailable');
     } catch {
       lease.state='uncertain';
       lease.cleanup={state:'unconfirmed',message:'Owner-loss cleanup could not be journaled; the previous recovery record was retained'};
@@ -1334,7 +1349,11 @@ export async function runAttachedController(directory, runtime = {}) {
           await creation;await releasing?.catch(()=>{});
           if(!resourceRemoval||resourceRemoval.handle?.id!==handle.id||resourceRemoval.handle.generation!==handle.generation||resourceRemoval.providerId!==adapter.id)
             throw gozarError('cleanup_debt','This controller has not recorded a resource removal');
-          proofAbort.abort();lease.state='released';lease.cleanup={state:'confirmed'};await save();
+          if(!await closeForwarding()){
+            await within(LOCAL_CLOSE_MS,save);
+            throw gozarError('cleanup_debt','Local forwarding closure remains unconfirmed; retain this recovery handle');
+          }
+          lease.state='released';lease.cleanup={state:'confirmed'};await save();
           await retireControl(socket);
           reply({view:lastView()});finish();return;
         }
@@ -1346,12 +1365,14 @@ export async function runAttachedController(directory, runtime = {}) {
           if (joined && lease.cleanup.state === 'unconfirmed' && !ownerLost) await release();
           // A removal confirmed to the caller means the local forwarding (the gate, the proof session) no longer accepts either: close it before
           // answering, not after the reply has left. A closure that cannot be confirmed keeps the recovery handle instead of a false confirmation.
-          if (lease.cleanup.state === 'confirmed' && !await closeForwarding()) {
-            lease.state = 'uncertain';
-            lease.cleanup = { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' };
+          if (lease.cleanup.state === 'confirmed') {
+            const forwardingWasUnconfirmed = localCloseUnconfirmed;
+            if (await closeForwarding()) {
+              if (forwardingWasUnconfirmed) await save();
+              await retireControl(socket); reply({ view: lastView() }); finish(); return;
+            }
             await within(LOCAL_CLOSE_MS, save);
           }
-          if (lease.cleanup.state === 'confirmed') { await retireControl(socket); reply({ view: lastView() }); finish(); return; }
           reply({ view: lastView() }); return;
         }
         throw gozarError('invalid_input', 'Unsupported controller command');
@@ -1388,8 +1409,10 @@ export async function runAttachedController(directory, runtime = {}) {
   clearInterval(monitor);
   // Let the reply to the last command leave before the socket goes away.
   await new Promise(resolve => setTimeout(resolve, 50));
-  await closeForwarding();
-  if(ownerLost && localCloseUnconfirmed)await within(LOCAL_CLOSE_MS, save);
+  const forwardingWasUnconfirmed = localCloseUnconfirmed;
+  // On owner loss, observe any close that finished during teardown without adding another wait to the exit bound.
+  await closeForwarding(ownerLost && forwardingWasUnconfirmed ? 0 : undefined);
+  if(ownerLost && (forwardingWasUnconfirmed||localCloseUnconfirmed))await within(LOCAL_CLOSE_MS, save);
   resolver?.close();
   await retireControl();
   return lastView();

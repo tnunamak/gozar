@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,writeFile,mkdtemp,rm} from 'node:fs/promises';
+import {readFile,writeFile,mkdtemp,rm,rmdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {fork} from 'node:child_process';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {createGozar} from '@tnunamak/gozar';
 import {fakeRegistry} from '@tnunamak/gozar/testing';
+import {processIdentity} from '../../packages/gozar-node/process-identity.mjs';
+import {closeAttachedRoute} from '../../packages/gozar-node/attached-route.mjs';
+import {loadAdapters} from '../../packages/gozar-node/adapter-runtime.mjs';
 import {scratch,attachedScratch,query,assertShape} from './route-schema-check.mjs';
 const fact=(id,affectsConsent=true)=>({id,label:id,value:null,known:false,reason:'not-observed',group:'fixture',affectsConsent,source:`local-observation:/${id}`,asOf:null});
 async function fixture(t,options={}){
@@ -151,6 +154,44 @@ test('unknown attached provider preserves typed cost and provider facts through 
  assert.equal(await startCount(f),1);await f.stop();
  assert.equal((await f.events()).split('"cleanup"').length-1,1);
 });
+test('a fresh factory closes an attached route from its exact retained receipt',async t=>{
+ const f=await fixture(t,{attachedCleanup:true});
+ const route=await f.start((await f.api.catalogRoutes(f.q)).candidates[0]);
+ const directory=join(f.home,'attached',route.handle.id);
+ const {pid,startIdentity,runtimeSocket}=JSON.parse(await readFile(join(directory,'control.json'),'utf8'));
+ assert.equal(await processIdentity(pid),startIdentity);
+ process.kill(pid,'SIGKILL');
+ for(let end=Date.now()+5000;await processIdentity(pid)!==null;){
+  assert.ok(Date.now()<end,'fixture controller did not exit');
+  await new Promise(resolve=>setTimeout(resolve,10));
+ }
+ t.after(async()=>{
+  await rm(runtimeSocket.path,{force:true});
+  await rmdir(dirname(runtimeSocket.path));
+ });
+ const path=join(directory,'state.json'),saved=JSON.parse(await readFile(path,'utf8'));
+ assert.ok(saved.receipt);
+ assert.doesNotMatch(await f.events(),/"stop"/);
+ const request={home:f.home,handle:route.handle,mode:'remove'};
+ try{
+  const fresh=createGozar(f.config);
+  await writeFile(path,JSON.stringify({...saved,receipt:{...saved.receipt,resourceKey:'different-allocation'}}));
+  try{
+   assert.equal((await fresh.closeRoute(request)).cleanup.state,'unconfirmed');
+   assert.doesNotMatch(await f.events(),/"stop"/);
+  }finally{
+   await writeFile(path,JSON.stringify(saved));
+  }
+  const closed=await fresh.closeRoute(request);
+  assert.equal(closed.cleanup.state,'confirmed');
+  assert.equal((await f.events()).split('"stop"').length-1,1);
+  assert.equal((await f.events()).split('"cleanup"').length-1,1);
+ }finally{
+  await closeAttachedRoute(request,{adapters:await loadAdapters(f.config),effectContext:()=>({})});
+  await f.stop();
+ }
+});
+
 test('initial-only attached echo refuses runtime refresh after observation drift',async t=>{
  const f=await fixture(t,{owner:'initial-only-owner',proofProtocol:'echo'});
  const choice=(await f.api.catalogRoutes(f.q)).candidates[0],route=await f.start(choice);

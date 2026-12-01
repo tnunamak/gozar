@@ -173,6 +173,24 @@ test('open, status, close: the lease holds beyond the expiry, close removes at o
   assert.equal((await routeStatus({ home, handle: view.handle }, {})).state, 'released');
 });
 
+test('retained receipt does not authorize recovery without controller identity', async t => {
+  const home = await attachedScratch(t), controller = await controllerFixture(t), tokens = tokenStubs();
+  const view = await openAttachedRoute(await approvedRequest(tokens, home), depsFor(tokens, controller.module));
+  const path = join(home, 'attached', view.handle.id, 'control.json');
+  const record = JSON.parse(await readFile(path, 'utf8'));
+  const recoveryAdapter = stubAdapter('stub-a');
+  const request = { home, handle: view.handle };
+  await writeFile(path, JSON.stringify({ ...record, startIdentity: null }));
+  try {
+    const closed = await closeAttachedRoute(request, { adapters: [recoveryAdapter], readContext, effectContext: () => ({}) });
+    assert.equal(closed.cleanup.state, 'unconfirmed');
+    assert.equal(recoveryAdapter.calls.remove, 0);
+  } finally {
+    await writeFile(path, JSON.stringify(record));
+    await closeAttachedRoute(request);
+  }
+});
+
 test('a stale generation on status is route_conflict and an unknown attached id is route_not_found', async t => {
   const home = await attachedScratch(t), controller = await controllerFixture(t), tokens = tokenStubs();
   const view = await openAttachedRoute(await approvedRequest(tokens, home), depsFor(tokens, controller.module));
