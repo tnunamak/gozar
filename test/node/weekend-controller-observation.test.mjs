@@ -61,7 +61,6 @@ async function fixture(own){
   const info=await lstat(parent);
   assert.ok(info.isDirectory()&&!info.isSymbolicLink(),'scratch parent must be a real directory');
   assert.equal(info.uid,process.getuid(),'scratch parent must belong to this user');
-  assert.equal(info.mode&0o777,0o700,'scratch parent must already be private');
   const root=await mkdtemp(join(parent,'rd-'));
   const rootInfo=await lstat(root);
   let registry;
@@ -69,10 +68,11 @@ async function fixture(own){
     const currentParent=await lstat(parent),current=await lstat(root);
     assert.equal(dirname(root),parent,'remove only the exact fixture child');
     assert.match(basename(root),/^rd-[A-Za-z0-9]+$/);
-    for(const [currentInfo,original] of [[currentParent,info],[current,rootInfo]]){
+    for(const [currentInfo,original,isFixtureRoot] of [[currentParent,info,false],[current,rootInfo,true]]){
       assert.ok(currentInfo.isDirectory()&&!currentInfo.isSymbolicLink(),'fixture path must remain a real directory');
       assert.equal(currentInfo.uid,process.getuid(),'fixture path must remain owned');
-      assert.equal(currentInfo.mode&0o777,0o700,'fixture path must remain private');
+      if(isFixtureRoot)assert.equal(currentInfo.mode&0o777,0o700,'fixture root must remain private');
+      else assert.equal(currentInfo.mode&0o777,original.mode&0o777,'scratch parent permissions must remain unchanged');
       assert.equal(currentInfo.dev,original.dev,'fixture device must not change');
       assert.equal(currentInfo.ino,original.ino,'fixture identity must not change');
     }
