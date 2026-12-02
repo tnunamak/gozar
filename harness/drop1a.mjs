@@ -42,7 +42,8 @@ try {
   if (relayMode) await import('./public-relay-service.mjs');
   const extra = values['cli-options'] ? JSON.parse(await readFile(resolve(values['cli-options']), 'utf8')) : [];
   assert.ok(Array.isArray(extra) && extra.every(value => typeof value === 'string'));
-  assert.ok(!extra.some(value => ['--port', '--adapter', '--origin', '--client-reach', '--transport', '--yes', '--bind-address', '--firewall-ack'].includes(value)), 'bridge options cannot override route, target or consent scope');
+  const reserved = ['--port', '--adapter', '--origin', '--client-reach', '--transport', '--yes', '--bind-address', '--firewall-ack'];
+  assert.ok(!extra.some(value => reserved.includes(value.split('=', 1)[0])), 'bridge options cannot override route, target or consent scope');
   await mkdir((process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests')), { recursive: true });
   directory = values['work-directory'] ? resolve(values['work-directory']) : await mkdtemp(join(process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests'), 'gz-drop1a-'));
   await mkdir(directory, { recursive: true }); report.directory = directory;
