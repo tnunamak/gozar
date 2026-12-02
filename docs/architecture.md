@@ -16,7 +16,7 @@ Publication requires a matching current proof and exact-origin approval. Public 
 
 Stop withdraws publication before cleanup. Cleanup uses the original bindings and a fresh ownership-continuity check. Administrator changes and uncertain ownership remain visible as cleanup debt; the runtime preserves resources it cannot attribute to the session. Late allocation completions also enter reconciliation.
 
-The automatic operational catalog enables localhost.run and Funnel. Other records supply detection inventory and extension plans. A whole-plan feature check precedes execution, so each host negotiates the effects it supports before admitting a plan.
+The [provider registry](providers.md) declares which routes each provider can run and which it can only detect. The catalog checks those declarations against the requested usage and observed prerequisites. A whole-plan feature check precedes execution.
 
 ## Client requirements
 
@@ -32,7 +32,7 @@ Client identity is optional host-supplied data. The core filters on `clientReach
 
 A host passes requirements it already knows. Otherwise the CLI asks, “Where does the app that will use this run?”. An optional profile can supply requirements and an HTTPS `installLinkTemplate` containing `{url}`. The renderer encodes the endpoint into the template; profile names never choose code paths or relax proof requirements.
 
-The machine-readable contract is [core-protocol.json](../runtime/core-protocol.json). [PLAN-PROTOCOL.md](https://github.com/tnunamak/gozar/blob/ea3cdfeceb4ab52c153c03b4738d9bd5bac4c864/crates/gozar-core/PLAN-PROTOCOL.md) describes ordered steps, typed captures and ownership records.
+The machine-readable contract is [core-protocol.json](../runtime/core-protocol.json). [PLAN-PROTOCOL.md](../crates/gozar-core/PLAN-PROTOCOL.md) describes ordered steps, typed captures and ownership records.
 
 ## Route API layers
 
@@ -55,7 +55,7 @@ The CLI commands in the [README](../README.md#route-by-requirement) read the sam
 `--alternatives` lists usable session plans from the recommendations and their detection status (`detected` means seen on this computer, not yet checked; checks run after approval). The heading names the requested audience, and the plan does not repeat the alternatives summary. It continues to the compact plan and existing approval flow. `--via` accepts the printed selection name or the adapter ID. `--verbose` appends the former full engineering view, including every provider's limitations. Reach is conditional on checks passing. The plan and alternatives also describe traffic readers from the existing provider trust declarations; unknown readers are omitted. An owner-managed address keeps proxy, DNS, TLS and cleanup with its owner. These presentation facts do not enter session JSON. The plan states the background lifetime, address pattern, sign-in boundary and selected ownership disclosure. The published view starts with the URL, then reports only checks present in the final receipt, followed by the target, lifetime, stop command and health command. MCP instructions appear only in verbose output because a session request does not identify the application protocol. No demo-only authentication advice is inferred from a port. Failures distinguish confirmed cleanup from public access that may remain, name a known cause or say it was not recorded, and suggest inspection before retrying. JSON serialization uses the original reply and does not run the human renderer.
 
 
-## 0.4 embedding and extension boundary
+## Embedding and extension boundary
 
 Catalog and RouteView responses use version 2; requests retain version 1.
 The typed core separates operational availability, local prerequisites, input

@@ -181,7 +181,7 @@
       "kind": "setup"
     },
     "Current origin health proof failed or expired; external owner action required": {
-      "plain": "The route could not be verified. The cause was not recorded.",
+      "plain": "The origin health check failed or expired. Ask the service owner to restore verification before sharing this address.",
       "decision": false,
       "kind": "failure"
     },
