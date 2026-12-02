@@ -32,14 +32,15 @@ export async function startDummy({ host = '127.0.0.1', port = 0, intervalMs = 25
       return;
     }
     if (mcpPath && req.method === 'POST') {
-      req.setEncoding('utf8');
-      let body = '';
+      const body = [];
+      let bytes = 0;
       for await (const chunk of req) {
-        body += chunk;
-        if (body.length > 16_384) { res.writeHead(413); return res.end(); }
+        bytes += chunk.length;
+        if (bytes > 16_384) { res.writeHead(413); return res.end(); }
+        body.push(chunk);
       }
       try {
-        const input = JSON.parse(body);
+        const input = JSON.parse(Buffer.concat(body, bytes).toString('utf8'));
         if (!input || input.jsonrpc !== '2.0' || typeof input.method !== 'string') { res.writeHead(400); return res.end(); }
         if (!Object.hasOwn(input, 'id')) { res.writeHead(202); return res.end(); }
         const result = input.method === 'ping' ? {} : input.method === 'initialize'
