@@ -126,6 +126,15 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
    'ignored generated WASM package inputs are bound to their prepack snapshot, not Git blobs']};
  try{
   const generated=await generatedArtifacts(root);
+  const sourcePackage=await json(join(root,'package.json'));
+  const dryRun=JSON.parse(await call('npm',['pack','--dry-run','--json','--ignore-scripts']));
+  const dryRunEntries=Array.isArray(dryRun)?dryRun:Object.values(dryRun??{});
+  if(dryRunEntries.length!==1||dryRunEntries[0]?.name!==sourcePackage.name||dryRunEntries[0]?.version!==sourcePackage.version||
+     !Array.isArray(dryRunEntries[0]?.files))throw new Error('Unknown or ambiguous npm dry-run output');
+  const expectedMembers=dryRunEntries[0].files.map(file=>file?.path);
+  if(expectedMembers.some(path=>typeof path!=='string'||!path||path.startsWith('/')||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..'))||
+     new Set(expectedMembers).size!==expectedMembers.length)throw new Error('Unknown or ambiguous npm dry-run membership');
+  await clean();
   const packed=parsePackOutput(await call('npm',['pack','--json','--ignore-scripts=false','--pack-destination',output]));
   await clean();
   const tarball=join(output,packed.filename),info=await lstat(tarball);
@@ -134,6 +143,8 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   let archivePackage;
   const memberBodies=new Map();
   const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);},(path,body)=>memberBodies.set(path,body));
+  const actualMembers=members.map(member=>member.path).sort(),expected=expectedMembers.slice().sort();
+  if(JSON.stringify(actualMembers)!==JSON.stringify(expected))throw new Error('Archive membership differs from npm dry-run expectation');
   const tree=(await call('git',['ls-tree','-r','-z','--full-tree',sourceSha])).split('\0');
   const sourceBlobs=new Map();
   for(const record of tree){
@@ -146,6 +157,11 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   }
   for(const member of members){
    const generatedInput=generated.get(member.path),body=memberBodies.get(member.path);
+   const sourceBlob=sourceBlobs.get(member.path);
+   if(sourceBlob){
+    if(sourceBlob!==gitBlobId(body))throw new Error(`Archive member does not match source commit blob: ${member.path}`);
+    continue;
+   }
    if(generatedInput){
     if(member.bytes!==generatedInput.bytes||member.sha256!==generatedInput.sha256)
      throw new Error(`Archive member changed from generated prepack snapshot: ${member.path}`);
@@ -153,8 +169,7 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
    }
    if(member.path.startsWith(generatedPackageDirectory+'/'))
     throw new Error(`Archive member is missing from generated prepack snapshot: ${member.path}`);
-   if(sourceBlobs.get(member.path)!==gitBlobId(body))
-    throw new Error(`Archive member does not match source commit blob: ${member.path}`);
+   throw new Error(`Archive member does not match source commit blob: ${member.path}`);
   }
   if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version)throw new Error('Archive package identity does not match npm pack output');
   Object.assign(manifest,{status:'prepared-consumer-pending',tarball,sha256:hash(bytes),archiveBytes:bytes.length,
