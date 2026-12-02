@@ -2,10 +2,10 @@
 // these do not claim provider integration, real publication or consent testing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readdir,readFile,mkdir,lstat} from 'node:fs/promises';
+import {mkdtemp,rm,readdir,readFile,mkdir,lstat,writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {withRouteOperation,recordOperationView,startingRoute,recordPendingReferenceCleanup,retryRecordedReferenceCleanup,listRecordedRoutes} from '../../packages/gozar-node/route-operations.mjs';
 
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
@@ -220,6 +220,22 @@ for(const lateFailure of [false,true])test('pending reference debt dominates ord
  }finally{replayFinish.resolve();finish.resolve();await settled;if(replaySettled)await replaySettled;}
 });
 
+test('cleanup retries controller finalization without repeating a recorded reference release',async t=>{
+ const f=await fixture(t),allocated=await f.invoke();
+ const view={...allocated,state:'released',published:null,ingress:null,cleanup:{state:'confirmed'}};
+ await recordPendingReferenceCleanup({home:f.home,view,
+  reference:{owner:f.request.owner,operationId:f.request.operationId,handle:allocated.handle}});
+ const reference={home:f.home,handle:allocated.handle};
+ let releases=0,finalizations=0;
+ const runtime={registryId:f.options.registryId,embeddingServices:{releaseConfigurationUse:async()=>{releases++;}},
+  afterReferenceRelease:async()=>{finalizations++;if(finalizations===1)throw new Error('fixture finalization failed');}};
+ await assert.rejects(retryRecordedReferenceCleanup(reference,runtime),{code:'cleanup_debt'});
+ const done=await retryRecordedReferenceCleanup(reference,runtime);
+ assert.equal(done.cleanup.state,'confirmed');
+ assert.equal(finalizations,2);
+ assert.equal(releases,1);
+});
+
 test('matching supplied reference records actual fixture removal and terminal replay',async t=>{
  const f=await fixture(t),first=await f.invoke();
  assert.equal(f.ledger.delete(first.handle.id),true);f.removals.push(first.handle.id);
@@ -249,6 +265,9 @@ test('committed durable generation dominates older awaited status', {timeout:100
    verification:{...first.verification,checkedAt:'2026-11-15T00:00:00.000Z'}};
   // Trusted library recorder models an already committed restoration. This is
   // a journal boundary, not a real durable-provider qualification.
+  await mkdir(join(f.home,'routes'),{mode:0o700});
+  await writeFile(join(f.home,'routes',createHash('sha256').update(restored.handle.id).digest('hex')+'.json'),
+   JSON.stringify({owner:f.request.owner,operationId:f.request.operationId,generation:restored.handle.generation}),{mode:0o600});
   f.ledger.set(restored.handle.id,structuredClone(restored));
   await recordOperationView({home:f.home,view:restored,
    reference:{owner:f.request.owner,operationId:f.request.operationId,handle:restored.handle}});
@@ -257,6 +276,39 @@ test('committed durable generation dominates older awaited status', {timeout:100
   assert.equal(f.allocations.length,1);assert.equal(f.publications.length,1);
   assert.equal(f.removals.length,0);
  }finally{finish.resolve();await settled;}
+});
+
+test('a newer durable view without a committed route does not advance the operation journal',async t=>{
+ const f=await fixture(t),first=await f.invoke({usage:{kind:'durable',routeId:'durable-owned'}});
+ const paths=await readdir(join(f.home,'operations'));
+ const journal=join(f.home,'operations',paths.find(name=>name.endsWith('.json')));
+ const before=await readFile(journal,'utf8');
+ const view={...first,handle:{...first.handle,generation:first.handle.generation+1}};
+ await recordOperationView({home:f.home,view,reference:{owner:f.request.owner,operationId:f.request.operationId,handle:view.handle}});
+ assert.equal(await readFile(journal,'utf8'),before);
+});
+
+test('verified replay refuses a status reply for a different operation handle',async t=>{
+ const f=await fixture(t),first=await f.invoke();
+ const foreign={...first,handle:{...first.handle,id:'other-fixture'},state:'creating',published:null,
+  verification:{...first.verification,status:'unverified'},cleanup:{state:'unconfirmed'}};
+ await assert.rejects(f.invoke({wait:'verified'},{status:async()=>foreign}),{code:'operation_conflict'});
+ assert.equal(f.allocations.length,1);
+});
+
+test('the verified replay deadline covers a stalled host identity read',{timeout:5000},async t=>{
+ const f=await fixture(t),first=await f.invoke(),identity=deferred(),entered=deferred();
+ const replay=f.invoke({wait:'verified'},{startTimeoutMs:120,embeddingServices:{
+  ...f.options.embeddingServices,resolveIdentity:()=>{entered.resolve();return identity.promise;},
+ },status:async()=>({...first,state:'unverified',published:null,verification:{...first.verification,status:'unverified'}})});
+ const observed=replay.then(()=>null,error=>error);
+ try{
+  await Promise.race([entered.promise,observed.then(()=>assert.fail('identity read was skipped'))]);
+  const signal=AbortSignal.timeout(1500);
+  const error=await Promise.race([observed,new Promise(resolve=>signal.addEventListener('abort',()=>resolve(null),{once:true}))]);
+  assert.equal(error?.code,'provider_unavailable');
+  assert.match(error?.message,/did not finish in time/);
+ }finally{identity.resolve(null);await observed;}
 });
 
 for(const initial of ['missing','creating'])test('verified replay awaits initial allocation and proof: '+initial,{timeout:10000},async t=>{

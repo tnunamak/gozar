@@ -83,7 +83,7 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
   const waits=request.wait==='verified'||request.wait==='allocated';
   const timeout=Number.isFinite(startTimeoutMs)&&startTimeoutMs>=0?startTimeoutMs:120_000;
   const deadline=Date.now()+timeout;
-  // Only delays and status IO share this budget. Journal observations acquire
+  // Delays and readiness observations share this budget. Journal observations acquire
   // the independent reservation lock (up to 30s each); no lock spans status IO.
   const bounded=async action=>{
    if(!waits)return {value:await action()};
@@ -117,10 +117,18 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
    const asked=progress?await bounded(()=>progress({home,owner:record.owner,handle:view.handle})).catch(()=>({})):{};
    if(asked.value)return asked.value.viable===false;
    // No controller to ask: this incarnation's own fresh proofs are the evidence, and they must repeat.
-   if(booted===undefined)booted=await (async()=>embeddingServices.resolveIdentity({home}))().catch(()=>null);
+   if(booted===undefined){
+    const identity=await bounded(()=>embeddingServices.resolveIdentity({home})).catch(()=>({}));
+    booted=identity.value??null;
+   }
    const subject=view.verification?.subject;
    stale=booted&&subject&&subject.instanceId===booted.instanceId&&subject.bootId===booted.bootId?stale+1:0;
    return stale>=REPROOF_ATTEMPTS;
+  };
+  const readStatus=async handle=>{
+   const view=await status({home,handle});
+   if(!sameHandle(view?.handle,handle))throw gozarError('operation_conflict','The operation status identity changed');
+   return {...view,operationId:request.operationId};
   };
   // Status may refresh proof; never call it while the winner owns startup.
   while(waits&&currentRecord.phase==='starting'){
@@ -139,12 +147,12 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
    let refreshed;
    try{
     refreshed=await bounded(async()=>{
-     try{return {...await status({home,handle:currentRecord.view.handle}),operationId:request.operationId};}
+     try{return await readStatus(currentRecord.view.handle);}
      catch(error){
       if(error.code==='route_conflict'&&(!waits||Date.now()<deadline)){
        const reference=await operationReferenceForRoute({home,handle:currentRecord.view.handle});
        if(reference?.owner===record.owner&&reference.operationId===record.operationId&&(!waits||Date.now()<deadline))
-        return {...await status({home,handle:reference.handle}),operationId:request.operationId};
+        return readStatus(reference.handle);
       }
       throw error;
      }
@@ -261,6 +269,7 @@ export async function recordOperationView({home,view,reference}){
    const current=await operationReferenceForRoute({home,handle:view.handle});
    if(current&&(!sameHandle(current.handle,view.handle)||current.owner!==reference.owner||
       current.operationId!==reference.operationId))return view;
+   if(!current&&(view.state!=='released'||view.cleanup?.state!=='confirmed'))return view;
   }
   if(record.referenceCleanup)return pendingReferenceView(record,await canonicalHome(home,false));
   record.view={...view,operationId:record.operationId};record.phase=view.cleanup.state==='confirmed'?'terminal':'recovery';await atomicWrite(path,record);return record.view;
@@ -310,6 +319,8 @@ export async function recordPendingReferenceCleanup({home,view,reference,scope})
   if(scope!==undefined&&(canonicalDigest(scope)!==canonicalDigest(expectedScope)||
      !sameHandle(reference.handle,view.handle)))
    throw gozarError('route_conflict','Removal evidence scope does not match the operation intent');
+  if(record.referenceCleanup)return pendingReferenceView(record,home);
+  if(record.phase==='terminal'&&record.view.cleanup.state==='confirmed')return structuredClone(record.view);
   const resourceView={...view,published:null,ingress:null,verification:{...view.verification,status:'unverified'},operationId:record.operationId};
   record.referenceCleanup={intentDigest:record.intentDigest,handle:structuredClone(view.handle),
    scope:{registryId:record.intent.registryId,home,owner:record.owner,providerId:record.intent.providerId,handle:structuredClone(view.handle)},
@@ -335,7 +346,7 @@ export async function retryRecordedReferenceCleanup({home,handle,owner}={},runti
   if(!matches.length)return null;
   if(matches.length!==1)throw gozarError('cleanup_debt','Ambiguous reference cleanup ownership');
   const {path,record}=matches[0],pending=record.referenceCleanup;
-  if(!pending)return null;
+  if(!pending)return record.phase==='terminal'&&record.view.cleanup?.state==='confirmed'?structuredClone(record.view):null;
   validReferenceRecord(record);
   const expected={registryId:record.intent.registryId,home,owner:record.owner,providerId:record.intent.providerId,handle:record.view.handle};
   if(pending.intentDigest!==record.intentDigest||!sameHandle(pending.handle,handle)||
@@ -343,7 +354,11 @@ export async function retryRecordedReferenceCleanup({home,handle,owner}={},runti
      pending.resourceView?.cleanup?.state!=='confirmed'||pending.resourceView.operationId!==record.operationId)
    throw gozarError('cleanup_debt','Recorded resource-removal evidence does not match this reference');
   try{
-   await releaseRecordedConfigurationUse(pending.scope,runtime);
+   if(pending.metadataReleased!==true){
+    await releaseRecordedConfigurationUse(pending.scope,runtime);
+    pending.metadataReleased=true;
+    await atomicWrite(path,record);
+   }
    await runtime.afterReferenceRelease?.();
    const {finalizeRecoveredRemoval}=await import('./attached-route.mjs');
    await finalizeRecoveredRemoval(pending.scope);
@@ -403,9 +418,10 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
    const record=checkRecord(await readRecord(join(home,'operations',entry.name)));
    if(entry.name!==hash(JSON.stringify([record.owner,record.operationId]))+'.json')throw gozarError('cleanup_debt','Operation filename mismatch');
    if(owner!==undefined&&record.owner!==owner)continue;
-   if(record.referenceCleanup)put(pendingReferenceView(record,home),30);
+   if(record.referenceCleanup)put(pendingReferenceView(record,home),50);
    else if(record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed')put(record.view,40);
-   else put(history(record.view),0);
+   // A terminal receipt belongs to one operation. It cannot settle a sibling's debt.
+   else put(history(record.view),record.view.cleanup?.state==='unconfirmed'?50:0);
   }
   for(const record of await cleanupRecords(home)){
    if(owner!==undefined&&record.scope.owner!==owner)continue;
@@ -596,7 +612,11 @@ export async function retryCleanupReference(request,runtime){
   if(record.phase==='terminal')return structuredClone(record.view);
   if(record.phase!=='resource-removed')return null;
   try{
-   await releaseRecordedConfigurationUse(record.scope,runtime);
+   if(record.metadataReleased!==true){
+    await releaseRecordedConfigurationUse(record.scope,runtime);
+    record.metadataReleased=true;
+    await atomicWrite(join(dir,name),record);
+   }
    await runtime.afterReferenceRelease?.();
    const {finalizeRecoveredRemoval}=await import('./attached-route.mjs');
    await finalizeRecoveredRemoval(record.scope);
