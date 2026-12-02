@@ -1,0 +1,15 @@
+{
+  "rid": "keepfull-5d78522bff4c6fba85a7859d5f87c0d9",
+  "bucket": "apply",
+  "reason": "Confirmed test oracle can pass if clearInputActions always returns empty. A concrete nonempty credential-clear action assertion is needed; this is test-only.",
+  "findingIDs": [
+    "F-261f7c54"
+  ],
+  "sourceFiles": [
+    "test/node/weekend-locked-draft-custody.test.mjs"
+  ],
+  "rawRequirements": "F-261f7c54 rechecked at 8e2c5df3: still real as a test oracle weakness. test/node/weekend-locked-draft-custody.test.mjs:76 compares clearInputActions(view.configuration) only with clearInputActions(ready.configuration); a regression returning [] for every configuration passes all four mode comparisons, and cleared-state assertion at :90 also expects []. No model-check evidence in scope. Could not verify by running: read-only, check none, no checkout; clearInputActions implementation is outside scope, so exact action shape is not asserted here.\n\nRed test first: the strengthened assertion below fails under the [] mutant and passes only if discovery returns the credential clear action in every mode. Smallest fix is test-only:\n```diff\n   const ready = await services.readConfigurationDraft(scoped);\n+  const readyClearActions = clearInputActions(ready.configuration);\n+  assert.equal(readyClearActions.length, 1, 'credential clear action is discoverable');\n+  assert.match(JSON.stringify(readyClearActions), /credential/);\n   const statePath = join(home, 'embedding-state.json');\n@@\n-    assert.deepEqual(clearInputActions(view.configuration), clearInputActions(ready.configuration));\n+    assert.deepEqual(clearInputActions(view.configuration), readyClearActions);\n```\nSelector: `node --test test/node/weekend-locked-draft-custody.test.mjs`. If action shape is known in full checkout, replace length/regex with exact deepEqual to the one expected action; do not keep a same-function-only comparison.\n",
+  "originalReportSha256": "c506c97afa56a9b287395acac7c9b91bd071858e9735a8a145fad0c3fc3bc808",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

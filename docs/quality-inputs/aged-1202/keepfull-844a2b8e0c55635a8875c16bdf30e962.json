@@ -1,0 +1,17 @@
+{
+  "rid": "keepfull-844a2b8e0c55635a8875c16bdf30e962",
+  "bucket": "apply",
+  "reason": "Confirmed journey fixture accepts parsed stdout from a killed/nonzero child as normal success. The report gives the missing runner failure seam and a test that preserves process status.",
+  "findingIDs": [
+    "F-17f53bd3"
+  ],
+  "sourceFiles": [
+    "test/node/route-schema-check.mjs",
+    "test/node/journey-world.mjs",
+    "test/node/journey-world.test.mjs"
+  ],
+  "rawRequirements": "F-17f53bd3 rechecked at 8e2c5df3: attached teardown PID-reuse part appears fixed (test/node/route-schema-check.mjs:73-107 checks startIdentity before SIGKILL). Remaining defect at test/node/journey-world.mjs:42 is real: runner_ returns parsed stdout for any rejected execFile, discarding exit code, signal, killed/timeout (timeout is set at :39). A child that prints a result envelope then exits nonzero/is killed/times out satisfies journey assertions as normal completion. No model-check evidence in scope. Could not verify by running: read-only, check none, no checkout. Sensitive fixture files named in brief were not read.\n\nRed test first (new test/node/journey-world.test.mjs; fails today because runner_ has no injection seam and returns the envelope):\n```js\nimport test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {runner_} from './journey-world.mjs';\n\ntest('runner_ does not turn a killed child envelope into success', async () => {\n  const execFn = async () => {\n    throw Object.assign(new Error('killed'), {\n      stdout: JSON.stringify({result:{ok:true}}), code:null, signal:'SIGKILL', killed:true});\n  };\n  await assert.rejects(runner_({}, execFn)('statusServices', {}),\n    error => error.signal === 'SIGKILL' && error.killed === true && error.parsed?.result?.ok === true);\n});\n```\n\nSmallest fix:\n```diff\n-export function runner_(env) {\n+export function runner_(env, execFn = exec) {\n   return async (operation, input) => {\n     try {\n-      const { stdout } = await exec(process.execPath, ['--import', network, runner, operation, JSON.stringify(input)], { env, timeout: 60_000 });\n+      const { stdout } = await execFn(process.execPath, ['--import', network, runner, operation, JSON.stringify(input)], { env, timeout: 60_000 });\n       return JSON.parse(stdout);\n     } catch (error) {\n-      if (error.stdout) return JSON.parse(error.stdout);\n+      if (error.stdout) {\n+        let parsed; try { parsed = JSON.parse(error.stdout); } catch { throw error; }\n+        // API errors are envelopes with exit 0 (public-api-runner.mjs:33-36); a rejected\n+        // execFile is abnormal process completion, never a successful journey step.\n+        throw Object.assign(new Error(`runner ${operation} failed: code=${error.code ?? null} signal=${error.signal ?? null} killed=${!!error.killed}`),\n+          {code:error.code ?? null, signal:error.signal ?? null, killed:!!error.killed, parsed});\n+      }\n       throw error;\n     }\n   };\n }\n```\nUpdate comment at :35 accordingly. Callers needing crash evidence can assert on error.signal/parsed explicitly.\n",
+  "originalReportSha256": "2910566f42e8aaf54ecf2e25848c2fa324f5606df019d1216774b7a490e6ebc6",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

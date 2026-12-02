@@ -1,0 +1,11 @@
+{
+  "rid": "keepfull-0a79bc3688d23091edea8493b04125e3",
+  "bucket": "apply",
+  "reason": "Confirmed aliasing blind spot in a test oracle: mutating shown data can mutate the canonical comparison input. Preserve original label before mutation and assert both objects.",
+  "findingIDs": [],
+  "sourceFiles": [],
+  "rawRequirements": "Pinned 8e2c5df35bbe659709c44ddf1bb63accdb801558. :23\u201326 checks value equality, mutates shown, then compares canonical with the input. If all three references share the action object, both sides now hold the new text and equality passes. An inert synthetic three-object alias check confirms the old oracle passes and the proposed oracle fails under that mutation. This is a test blind spot, not proof of runtime aliasing. For failing-first validation, use a local deliberately aliased fixture/helper as mutation, then verify the proper detached snapshot passes independently of that mutant. No source edits or named test execution.\n\n--- a/test/node/weekend-setup-consent-authority.test.mjs\n+++ b/test/node/weekend-setup-consent-authority.test.mjs\n@@ -23,5 +23,7 @@\n  assert.deepEqual(shown.disclosures,{action:data.action});\n  assert.deepEqual(shown.facts,[{...data.facts[0],value:null}]);\n+ const originalLabel=data.action.label;\n  shown.disclosures.action.label='mutated host copy';\n- assert.equal(review.canonicalInput.typedDisclosures.action.label,data.action.label);\n+ assert.equal(review.canonicalInput.typedDisclosures.action.label,originalLabel);\n+ assert.equal(data.action.label,originalLabel);\n });",
+  "originalReportSha256": "edc205073751a5e1d36d7ec2f95540503be8965e3904e5de5cab1b009835f052",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

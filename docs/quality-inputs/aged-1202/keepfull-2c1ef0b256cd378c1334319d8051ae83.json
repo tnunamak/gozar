@@ -1,0 +1,17 @@
+{
+  "rid": "keepfull-2c1ef0b256cd378c1334319d8051ae83",
+  "bucket": "apply",
+  "reason": "Confirmed draft commit promotes bindings but leaves secret metadata at the draft revision/id, so later intake can reject current committed credentials. Bounded test plus metadata update supplied.",
+  "findingIDs": [
+    "F-18a87e0f"
+  ],
+  "sourceFiles": [
+    "test/node/weekend-locked-draft-custody.test.mjs",
+    "test/node/host-controller-configuration.test.mjs",
+    "packages/gozar-node/embedding-services.mjs"
+  ],
+  "rawRequirements": "F-18a87e0f rechecked at 8e2c5df3: weekend test still explicitly does not qualify public factory projection (test/node/weekend-locked-draft-custody.test.mjs:10-11), and host-controller test covers attached secret crossing, not staged replacement/commit under lock (test/node/host-controller-configuration.test.mjs:8-25). Concrete code defect in scope: commitConfigurationDraft promotes draft bindings and assigns a fresh applied revision, but secret metadata keeps the draft revision, and keeps stale draftId when a setup operation exists for the draft (packages/gozar-node/embedding-services.mjs:439-446; metadata written at :274). Later intake checks ref.revision/draftId against current config (:300-301). No model-check evidence in scope. Could not verify by running: read-only, check none, no checkout.\n\nRed test first (extend weekend-locked-draft-custody.test.mjs after ready draft is read, before clearInput; fails today on revision):\n```js\nconst committed = await services.commitConfigurationDraft({...scoped,\n  expectedConfigurationRevision: ready.configuration.revision});\nassert.equal(committed.revision, (await services.readConfiguration(request)).revision);\nconst state = JSON.parse(await readFile(statePath, 'utf8'));\nassert.equal(state.secrets[replacement.handle].draftId, null);\nassert.equal(state.secrets[replacement.handle].revision, committed.revision);\n```\nNote existing test then discards draft/clears input, so place this in a separate test reusing its fixture setup rather than mutating that flow.\n\nSmallest fix:\n```diff\n-   const operations=Object.values(s.setupOperations??{}).filter(op=>op?.scopeId===c.scopeId);\n-   if(!operations.some(op=>op.draftId===r.draftId)){\n-    for(const [inputId,handle]of Object.entries(d.bindings)){\n-     const ref=s.secrets[handle];\n-     if(draftBindingMatches(ref,custodian,c.scopeId,inputId)&&ref.draftId===r.draftId)ref.draftId=null;\n-    }\n-   }\n-   c.bindings=d.bindings;c.values=d.values;c.revision=fresh();delete c.drafts[r.draftId];\n+   const revision=fresh();\n+   for(const [inputId,handle]of Object.entries(d.bindings)){\n+    const ref=s.secrets[handle];\n+    if(draftBindingMatches(ref,custodian,c.scopeId,inputId)&&ref.draftId===r.draftId){\n+     ref.draftId=null;ref.revision=revision;\n+    }\n+   }\n+   c.bindings=d.bindings;c.values=d.values;c.revision=revision;delete c.drafts[r.draftId];\n```\nThis does not close the two P1 test-oracle/registered-use-death gaps: those need a public-root staged-replacement-through-detached-controller test and a use-release-on-death design, neither provable from scoped files alone.\n",
+  "originalReportSha256": "29409b4189529922b75da98a6c3eac493856c99b968ad029e8f1507bc132c8e7",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

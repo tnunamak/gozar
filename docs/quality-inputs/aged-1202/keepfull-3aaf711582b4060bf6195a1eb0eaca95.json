@@ -1,0 +1,18 @@
+{
+  "rid": "keepfull-3aaf711582b4060bf6195a1eb0eaca95",
+  "bucket": "apply",
+  "reason": "Two concrete harness defects were patched only in a workspace: raw POST byte length and bundle source extraction. Keep both findings; they touch different files and require separate bounded rows.",
+  "findingIDs": [
+    "F-6d8af75c",
+    "F-8902a883"
+  ],
+  "sourceFiles": [
+    "harness/dummy-server.mjs",
+    "harness/nr-f61bd906.test.mjs",
+    "harness/make-outside-probe.mjs"
+  ],
+  "rawRequirements": "Fixed F-6d8af75c: harness/dummy-server.mjs measured the 16KiB POST limit on decoded string length, so multi-byte bodies over 16KiB were accepted; it now counts raw chunk bytes and only decodes after the limit passes. Added harness/nr-f61bd906.test.mjs posting a 9,000x two-byte-character echo (under 16,384 chars, over 16KiB bytes) expecting 413 (200 on base). F-8902a883: harness/make-outside-probe.mjs source() sliced at the first 'if (process.argv[1]' anywhere (truncating the last char if absent) and replaceAll('export ','') corrupted strings/comments; it now cuts only at a line-start CLI guard, drops only line-start imports, and strips only line-start export declarations. No separate test for the bundling item: the script is top-level with a sanitized-request fixture shape outside this assignment's scope, so a spawn test would guess that shape; verified by reading probe.mjs/live-probe.mjs guard/export layout. Brief defect text for item 2 was truncated at 'Mov'. Checks not run here (host_execution_unavailable in prior workspace_result); node --check passes on the new test. Host CI must run tests/build/lint.",
+  "originalReportSha256": "b4ffaf89c55ff3d0db545d416d6722a9f41384087b89511b6372054d9145fa13",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

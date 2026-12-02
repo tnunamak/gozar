@@ -1,0 +1,16 @@
+{
+  "rid": "keepfull-f5f7e48e0b82bc789adc7276ad4baad6",
+  "bucket": "apply",
+  "reason": "Confirmed secret buffer copy survives callback completion because only the original buffer is cleared. Bounded zeroing of the exact callback copy is specified.",
+  "findingIDs": [
+    "F-1bce57fb"
+  ],
+  "sourceFiles": [
+    "packages/gozar-node/secret-store.mjs",
+    "test/node/secret-store.test.mjs"
+  ],
+  "rawRequirements": "F-1bce57fb rechecked at 8e2c5df3: still real. withSecret promises to clear its copy (packages/gozar-node/secret-store.mjs:31), but `new Uint8Array(buffer.subarray(...))` copies into a separate backing store (:42) and finally zeros only buffer (:43). A callback retaining its argument retains plaintext after success or rejection. No model-check evidence in scope. Could not verify by running: read-only, check none, no checkout.\n\nRed test first (new test/node/secret-store.test.mjs; fails today: retained bytes are the secret):\n```js\nimport test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {mkdtemp, chmod, rm} from 'node:fs/promises';\nimport {tmpdir} from 'node:os';\nimport {join} from 'node:path';\nimport {storeSecret, withSecret} from '../../packages/gozar-node/secret-store.mjs';\n\ntest('withSecret clears the copy handed to its callback', async t => {\n  const home = await mkdtemp(join(tmpdir(), 'gozar-secret-'));\n  await chmod(home, 0o700);\n  t.after(() => rm(home, {recursive:true, force:true}));\n  const {handle} = await storeSecret({home, value:'synthetic-secret'});\n  let retained;\n  await withSecret(home, handle, async bytes => { retained = bytes; });\n  assert.deepEqual([...retained], new Array(retained.length).fill(0));\n  await assert.rejects(withSecret(home, handle, async bytes => {\n    retained = bytes; throw new Error('callback failed');\n  }), /callback failed/);\n  assert.deepEqual([...retained], new Array(retained.length).fill(0));\n});\n```\n\nSmallest fix:\n```diff\n     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);\n     if (bytesRead > maxSecretBytes) throw gozarError('invalid_input', 'The stored secret is too large');\n-    return await use(new Uint8Array(buffer.subarray(0, bytesRead)));\n+    const copy = new Uint8Array(buffer.subarray(0, bytesRead));\n+    try { return await use(copy); } finally { copy.fill(0); }\n   } finally { buffer.fill(0); await file.close(); }\n```\nPreserves exact-length Uint8Array callback contract; retained references are zeroed on success and rejection. Copies a callback itself makes remain its responsibility.\n",
+  "originalReportSha256": "cd98997181201048aecdedfe26fdc62e0c959ee1fb473258adadec6b8f4164d5",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

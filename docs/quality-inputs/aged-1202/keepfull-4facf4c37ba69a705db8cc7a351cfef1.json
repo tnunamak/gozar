@@ -1,0 +1,16 @@
+{
+  "rid": "keepfull-4facf4c37ba69a705db8cc7a351cfef1",
+  "bucket": "apply",
+  "reason": "Confirmed catalog state is overwritten to unknown after a handled probe failure, discarding action-required setup facts. The report gives a focused node:test selector and a small state-preserving fix.",
+  "findingIDs": [
+    "F-119f64e2"
+  ],
+  "sourceFiles": [
+    "packages/gozar-node/route-catalog.mjs",
+    "test/node/weekend-catalog-refusals.test.mjs"
+  ],
+  "rawRequirements": "F-119f64e2 rechecked at 8e2c5df3: still real. detectAdapter captures a thrown probe/dispatchEffect into failure and rethrows to detect (packages/gozar-node/route-catalog.mjs:137-143); if detect handles it and returns action-required with facts, line 145 unconditionally replaces state with unknown. Consumer then treats setup as unknown rather than action-required (:213-215,250-254). No model-check evidence in scope. Could not verify by running: read-only, check none, no checkout.\n\nRed test first (append to test/node/weekend-catalog-refusals.test.mjs; fails today: state unknown):\n```js\ntest('handled ENOENT probe preserves action-required setup facts', async () => {\n  const action = {id:'install',kind:'instruction',digest:'d1',disclosure:{revision:'r1'}};\n  const result = await inspectAdapter({\n    id:'missing-software-provider', definition:{capabilities:{}},\n    detect: async context => {\n      try { await context.probe({kind:'software-presence'}); }\n      catch (error) { if (error.code !== 'ENOENT') throw error; }\n      return {state:'action-required', facts:{setupNeeded:true, installed:false}};\n    },\n    properties: () => ({}),\n    setupActions: facts => facts?.setupNeeded ? [action] : []\n  }, {probe: async () => { throw Object.assign(new Error('missing'), {code:'ENOENT'}); }}, 'linux');\n  assert.equal(result.state, 'action-required');\n  assert.deepEqual(result.missingActions, [action]);\n  assert.equal(result.failure.reason, 'software_missing');\n});\n```\nSelector: `node --test test/node/weekend-catalog-refusals.test.mjs`.\n\nSmallest fix:\n```diff\n-  const state = failure ? 'unknown' : ['ready', 'action-required', 'unsupported', 'unknown'].includes(detected?.state) ? detected.state : 'unknown';\n+  const state = failure && detected?.state !== 'action-required' ? 'unknown'\n+    : ['ready', 'action-required', 'unsupported', 'unknown'].includes(detected?.state) ? detected.state : 'unknown';\n```\nPreserves failure/remedy and facts; ready/unsupported/unknown with a captured failure still become unknown, and inspectionOf still validates setupActions before exposing them (:167-175).\n",
+  "originalReportSha256": "5460ca2c9b32815c5484319f07e980264de107e3d1e51d854b69eea9abbcf975",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

@@ -1,0 +1,13 @@
+{
+  "rid": "keepfull-fb1413ad960a81ef9d3cbbea73b31f16",
+  "bucket": "apply",
+  "reason": "Confirmed early-return exercise modes can skip terminal inventory assertions. Refactor a shared test helper and assert it ran; no shipping defect claimed.",
+  "findingIDs": [],
+  "sourceFiles": [
+    "test/node/real-durable-testing-effects.test.mjs"
+  ],
+  "rawRequirements": "Pinned 8e2c5df35bbe659709c44ddf1bb63accdb801558. test/node/real-durable-testing-effects.test.mjs:53\u201354 returns from exercise immediately after either early lifecycle; the terminal inventory assertions are :185\u2013203 and the current independent test is :246. So a new exercise(t,{partialWrite:true,terminalInventory:true}) would deceptively pass without reaching inventory, and on the current one-shot failure fixture it would only touch the first provider. Extract the fresh-facade assertions into a parameterized helper taking the exact terminal handle and expected foreign rules. Call that helper immediately after the confirmed Close in the partial-write and adoption branches when the inventory flag is set, before either return. Keep separate named cases if only one provider exists for those setups; reset failure injection per provider before claiming both. Meaningful fixture checks: exact handle and terminal/confirmed state, null publication, unchanged provider mutation count and journal bytes, and an assertion that the inventory helper actually ran. These are coverage gaps; no shipping failure or honest baseline-red product regression was verified. No patch applied, tests, model run, or live effects.",
+  "originalReportSha256": "ad3b89e1241774eb0671ccfe6f806d0bac33897822f8cf08966792bdee842ab1",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

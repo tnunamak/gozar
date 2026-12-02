@@ -1,0 +1,13 @@
+{
+  "rid": "keepfull-49b6c5c5e0ff9b76a0e78ac323cc5282",
+  "bucket": "apply",
+  "reason": "Mixed report: F-09678a81 has a concrete CLI cleanup-result defect, but its patch is an unmerged workspace change. F-4843d7f5 is explicitly NOT_A_DEFECT; F-37e7882c was not reproduced; F-44c98310 is a fixture coverage issue. Only F-09678a81 remains actionable.",
+  "findingIDs": [
+    "F-09678a81"
+  ],
+  "sourceFiles": [],
+  "rawRequirements": "Closing an attached route no longer reports success when Gozar cannot confirm it was removed. The command exits nonzero and tells the person to check the route before retrying.\n\nPinned eaccae8f7434d3ad4ba4accc3148ff1ac3c9c601. F-09678a81 fixed in route-cli.mjs:174\u2013185: match existing close semantics, preserve the opening JSON envelope, warn on stderr and exit 1 unless cleanup is confirmed. Added one exact CLI entry-point fixture with injected API; affected branch replayed separately with doubles: baseline 0/no warning, candidate 1/warning. No real route.\n\nF-4843d7f5 NOT_A_DEFECT: route-contract.d.ts:54\u201358 explicitly defines optional provider pinning; selecting one provider and requirement-only selection are separate intended modes. F-37e7882c NOT reproduced with the current journal producer: route-operations.mjs:21\u201323, 54, 104\u2013111, 179\u2013195 writes an unverified empty-proof view in starting; later revisions change phase when richer views are persisted. A stale proof reaching the starting-only projection would need another writer or legacy-state fixture; do not invent one to make a regression red. F-44c98310 is a contract-fixture coverage issue, not absent runtime behavior (route-preferences.mjs:61\u201365); the cited fixture is out of scope, so no edit.\n\nExact test absent from the bridge check inventory. New TS fixture, broader test/build/lint and formal model not run. Workspace diff SHA-256 60e1cc8b1fca996f93108e7f31c2ee6a72213a5720764a3841a90a7b87eef127. No push, merge or deployment.",
+  "originalReportSha256": "8bc91ef9469a1209fc2e0407e51c5bf42adfafef6a3ba839e18e6fc81a086701",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

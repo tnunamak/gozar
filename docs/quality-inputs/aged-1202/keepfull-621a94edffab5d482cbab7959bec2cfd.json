@@ -1,0 +1,17 @@
+{
+  "rid": "keepfull-621a94edffab5d482cbab7959bec2cfd",
+  "bucket": "apply",
+  "reason": "Two concrete runtime defects were patched only in a workspace. At current pin mapProviderError still passes recognized provider errors through, and attached observation lacks the proposed consent recheck; both remain follow-ups.",
+  "findingIDs": [
+    "F-6352615d",
+    "F-dbdc890c"
+  ],
+  "sourceFiles": [
+    "packages/gozar-node/adapter-runtime.mjs",
+    "packages/gozar-node/nr-38656fda.test.mjs"
+  ],
+  "rawRequirements": "Fixed F-6352615d: mapProviderError in packages/gozar-node/adapter-runtime.mjs returned recognized effect errors as-is, so a provider message could reach callers via route-api publicError; recognized codes now map to frozen generic messages (runtime failures still pass through). F-dbdc890c: the attached-route observe command projected the cached view without re-checking consent, so a proof could report valid until a consent change happened to be observed or the proof expired; observe now awaits enforceConsent() (when settled and not failing/releasing) before projecting, so changed consent facts withdraw the usable view. Added packages/gozar-node/nr-38656fda.test.mjs: provider message not forwarded (failed on base) and observation with a consent change is not usable/unverified. Brief defect text for item 2 was truncated. Checks not run here (host_execution_unavailable); node --check passes on the new test. Host CI must run tests/build/lint, especially attached-route observation paths.",
+  "originalReportSha256": "aec6797e7cb4128c698e8cbf7b782e03e02f4f6d85143c7ab1eebccd8870d383",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

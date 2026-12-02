@@ -1,0 +1,11 @@
+{
+  "rid": "keepfull-1bebe6b2f69024652e5dbebbe86d94e0",
+  "bucket": "apply",
+  "reason": "Confirmed immediate suspended-removal response lacks a terminal-state assertion. This is a test-only gap, not a demonstrated runtime defect.",
+  "findingIDs": [],
+  "sourceFiles": [],
+  "rawRequirements": "Pinned 8e2c5df35bbe659709c44ddf1bb63accdb801558. The explicit suspended-removal branch at :112\u2013129 verifies immediate cleanup and later replay state, but does not verify the immediate state. Proposed fixture mutation: substitute an otherwise correct immediate fixture result with a nonterminal state, leave replay alone, and require the new assertion to fail on that response. This is an oracle gap, not a confirmed product defect. No runtime test, edits or provider calls.\n\n--- a/test/node/real-durable-testing-effects.test.mjs\n+++ b/test/node/real-durable-testing-effects.test.mjs\n@@ -114,3 +114,4 @@\n    const removed=await api.closeRoute({home,handle:suspended.handle,mode:'remove'});\n+   assert.equal(removed.state,'released','the immediate public response is terminal');\n    assert.equal(removed.cleanup.state,'confirmed');\n    assert.equal(removed.published,null);",
+  "originalReportSha256": "ea7fb34cde1bb49ade9e81f55c58cceddecc4b22679ee6662a55b0b3931a0793",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

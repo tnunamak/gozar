@@ -1,0 +1,19 @@
+{
+  "rid": "keepfull-229f7aa6b871fd0bf272b4118ac88b8e",
+  "bucket": "apply",
+  "reason": "The report contains three REAL defects and one NOT_A_DEFECT timeout-safety boundary. The fix is a workspace patch, not proven in current source; retain the three positive findings.",
+  "findingIDs": [
+    "F-031e3c6c",
+    "F-c6b4400f",
+    "F-ada8483e"
+  ],
+  "sourceFiles": [
+    "packages/gozar-node/runtime-sockets.mjs",
+    "packages/gozar-node/testing.mjs",
+    "packages/gozar-node/nr-1c6b56c4.test.mjs"
+  ],
+  "rawRequirements": "A broker listener could keep running after a failed start, fixture route views did not say they were synthetic, and the fake provider reported an active resource as absent. Those are fixed; a fourth report about connection timeouts describes the intended safety rule.\n\nPatch applied in workspace (diff_sha256 af06b5758c38fcd0a518be48ae8aa8143b1545221c530ef3ad1c61965b52b728, base eaccae8f7434d3ad4ba4accc3148ff1ac3c9c601). Files: packages/gozar-node/runtime-sockets.mjs, packages/gozar-node/testing.mjs, new packages/gozar-node/nr-1c6b56c4.test.mjs. embedding-broker.mjs and target-check.mjs unchanged.\n\n1. F-031e3c6c REAL, fixed (runtime-sockets.mjs retireOnce). If bind listened but failed before boundIdentity was confirmed, retire returned identity-unavailable without closing the server, leaving the listener up (broker close then threw cleanup_debt with the endpoint still listening). Fix: retire closes the server first, sets listenerRetired from server.listening, and still returns unconfirmed identity-unavailable \u2014 the socket pathname is not unlinked without confirmed identity.\n2. F-0f07b690 NOT_A_DEFECT (target-check.mjs:3-11 read). portListening deliberately counts timeout/other errors as listening: only ECONNREFUSED proves absence, so the check never claims 'nothing listening' it did not see. sessionTargetCheck reports presence only. Returning false on timeout would assert absence on no evidence.\n3. F-c6b4400f REAL, fixed (testing.mjs fakeRouteScenarios). Scenario projections lacked the synthetic-evidence fact that createTestingGozar's mark() adds elsewhere. Fix: shared syntheticFact() used by both; every scenario route now carries fact id gozar-testing-effects.\n4. F-ada8483e REAL, fixed (testing.mjs fake module observe). Observe always returned present:false even while the fake's in-process server was active in the servers map. Fix: present is servers.has(resourceKey) for the computed resource key, so cleanup observation can establish removal (present before remove, absent after).\n\nTests nr-1c6b56c4.test.mjs: retire after bind identity failure stops listener; every fakeRouteScenarios route carries synthetic fact; fake provider create/observe/remove/observe present-then-absent through fakeRegistry's written module.\nRed on original code (local, testing.mjs sibling imports stubbed): all 3 tests failed. Green after fix: tests 3, pass 3.\nLimits: full repo tests/build/lint could not run here (scoped files only; bridge host checks unavailable); host/CI should run new test plus neighboring suites. Land into integration branch only.\n",
+  "originalReportSha256": "4b4e5c7843c385c3f43e0a9008c6f3c3384872c250253e4f16715b2e70958ced",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

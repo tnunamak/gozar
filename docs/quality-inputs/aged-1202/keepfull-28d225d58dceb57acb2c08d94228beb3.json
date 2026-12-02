@@ -1,0 +1,13 @@
+{
+  "rid": "keepfull-28d225d58dceb57acb2c08d94228beb3",
+  "bucket": "apply",
+  "reason": "Confirmed coverage gap: text-value clearing does not establish displaced secret-reference authorization while cleanup is pending. Exact consumer suite is out of scope; use bounded design only.",
+  "findingIDs": [],
+  "sourceFiles": [
+    "test/node/public-draft-configuration.test.mjs"
+  ],
+  "rawRequirements": "Pinned 8e2c5df35bbe659709c44ddf1bb63accdb801558. test/node/public-draft-configuration.test.mjs:70\u201385 explicitly declares a text action, stores an ordinary value, and asserts clearing removes that value. It cannot prove authority changed for a secret reference. The nearby draft discard cases (:43\u201366) prove custody and eventual deletion, not authorization at replacement. Keep those tests. Add a separate negative test in the current-reference suite named \u201ca displaced reference fails closed while storage cleanup is still pending,\u201d using the existing synthetic storage double and a deletion gate. Assert the prior binding is retired at committed revision and the read-authorization layer does not call the mock byte reader for the displaced reference; the current reference remains bound; physical cleanup can complete afterward. This is a test coverage finding, not a confirmed runtime disclosure or a reason to weaken any check. The actual current-reference suite and its authorization consumer are outside this assignment\u2019s allow-list, so no exact red-first unified diff can be substantiated here. No request replay, credential reads, edits or tests.",
+  "originalReportSha256": "2f7fd8851de89649e1f70675c3d6dcf8532d96dfe92ce21bd2c7494a6f89e34e",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

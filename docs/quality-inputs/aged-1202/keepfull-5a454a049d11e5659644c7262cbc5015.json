@@ -1,0 +1,16 @@
+{
+  "rid": "keepfull-5a454a049d11e5659644c7262cbc5015",
+  "bucket": "apply",
+  "reason": "The report says the port-bound approval patch is only in the bridge workspace. Current pinned adapter source still constructs the firewall approval without the binding; retain as a follow-up.",
+  "findingIDs": [
+    "F-9ea7d0aa"
+  ],
+  "sourceFiles": [
+    "adapters/providers/lan/index.mjs",
+    "adapters/providers/lan/nr-4c921730.test.mjs"
+  ],
+  "rawRequirements": "Fixed F-9ea7d0aa in adapters/providers/lan/index.mjs: the displayed firewall approval scope included the listener port (firewallAction(chosen.interface, ctx.localPort) in observeSetup), but the stored approval was only the interface address (choice/review compared firewall === interface), so approving one displayed port silently approved a later route on a different port. The approval option value is now port-bound (address|port) when a port is displayed, review() only honors a port-bound approval for that exact port (plain-address approvals predating binding are grandfathered), detect facts carry localPort so setupActions offers the bound value, and executeSetup validates the bound value against the observed interface, chosen interface and current localPort. Added adapters/providers/lan/nr-4c921730.test.mjs: approval for port 4321 requires fresh authorization on port 9999 with offered value address|9999, executeSetup accepts the bound value, and matching bound approval completes (failed on base code). Verified: patch applied in workspace (diff includes source + new test), node --check passes on the test file. Not verified: running the test suite/build/linter here \u2014 checks are host_execution_unavailable per workspace_result; host check/CI must run them. Note the brief's defect text was truncated at 'The disp'; fix targets the cited choice/review/firewallAction lines.",
+  "originalReportSha256": "587057600dff99eb080d26e4d6a7c0562eec83dfbd1656e8a500475807d4c082",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

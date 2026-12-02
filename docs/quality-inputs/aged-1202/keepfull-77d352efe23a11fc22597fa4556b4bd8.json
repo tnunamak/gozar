@@ -1,0 +1,15 @@
+{
+  "rid": "keepfull-77d352efe23a11fc22597fa4556b4bd8",
+  "bucket": "apply",
+  "reason": "Report identifies a dead-controller owner cleanup scenario needing an explicit policy/test and a separate unsupported-proof contract decision. No safe patch is asserted; bounded owner/design follow-up only.",
+  "findingIDs": [
+    "F-27aa1cba"
+  ],
+  "sourceFiles": [
+    "test/node/weekend-initial-proof.test.mjs"
+  ],
+  "rawRequirements": "Pinned 8e2c5df35bbe659709c44ddf1bb63accdb801558, read-only. F-27aa1cba #1: attached-route.mjs:150\u2013167 classifies a missing controller as gone; :529\u2013567 re-reads the exact retained generation under the open lock and refuses a live controller; :573\u2013601 recovers a dead session from its saved receipt, removes via the matching provider, and retains configuration-reference debt separately. The quoted liveness predicate is a guard, not an unconditional block. A non-session attached route lacking caller recovery context still returns unconfirmed (:574\u2013576); that does not justify guessing ownership or removing a route without context. An owner-side regression should use a local fake provider to retain a removal receipt, end only the fixture controller, close the same generation twice, and require exactly one removal and no premature confirmation of configuration release. Existing weekend-initial-proof :145\u2013179 proves retained cleanup with a controller, not this dead-controller case.\n\n#2: :1300\u20131303 and :1317\u20131320 persist unverified before returning proof_refresh_unsupported. The current code and error explicitly choose fail-closed withdrawal for an initial-only route when consent is challenged; moving the guard above save would newly preserve publication. Do not make that change without deciding the product contract. If this RPC is meant to be an observational capability inquiry, separate that inquiry from consent withdrawal; if an explicit review request must withdraw, keep the transition and assert a typed outcome plus retained unconfirmed cleanup. Add a mocked initial-only verified route to test/node/weekend-initial-proof.test.mjs and assert publication before and after an unsupported review/approval according to the chosen contract. No verified failing-first patch for #1 and no safe unambiguous patch for #2; no tests, live effects, model check or edits.",
+  "originalReportSha256": "7f3db47c33496092c18b05c6400a5f88e410c610443666d0388588b973dfcbfd",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

@@ -1,0 +1,13 @@
+{
+  "rid": "keepfull-03d7cf1ebb32c5ac42d4480f46d3e8fb",
+  "bucket": "apply",
+  "reason": "Confirmed readiness claim is only based on local SDK/config/proof-tool presence. The report says a read-only provider eligibility signal or an accurate post-failure next step is needed; it explicitly avoids a speculative allocation or credential inference.",
+  "findingIDs": [
+    "F-d6efe261"
+  ],
+  "sourceFiles": [],
+  "rawRequirements": "F-d6efe261 confirmed at the assignment's pinned source. ngrok-stream.mjs:39\u201346 turns ready on when the SDK, local configuration and proof tool are available; none establishes TCP allocation eligibility. sdk-lifecycle.mjs:9 already maps provider code 8013 to a payment-card verification message after a real allocation attempt. Do not infer verification from a configured credential, create a listener during detection, or hard-block every free account. A defensible change requires a documented read-only eligibility signal, or a product-facing distinction between local configuration and unverified provider eligibility with an accurate next step after failure. The consuming contract is outside these two files. No patch, provider contact, credential access, account/permission change, allocation, or spend; no exact regression claimed.",
+  "originalReportSha256": "06e5663cb38a7eaf18a147d82530178cb8fb92101f969642892bd33eef10adcf",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

@@ -1,0 +1,15 @@
+{
+  "rid": "keepfull-4561952c5502b917d8967744f04482ad",
+  "bucket": "apply",
+  "reason": "Confirmed exact-count oracle gap: current assertions permit a duplicate reference release. The report gives a one-release/second-close-no-release test.",
+  "findingIDs": [
+    "F-2711ff35"
+  ],
+  "sourceFiles": [
+    "test/node/weekend-green-resolver-reference-debt.test.mjs"
+  ],
+  "rawRequirements": "F-2711ff35 rechecked at 8e2c5df3: partly strengthened, remaining oracle weakness real. Lease-expiry path now requires phase unverified, published null, cleanup unconfirmed (test/node/weekend-green-resolver-reference-debt.test.mjs:151-160) and controller gone by bounded deadline (:156-157), but reference-release count is still only successes>0 after trusted close (:175-176), and second close (:181-182) does not assert successes unchanged. A double-release mutant passes. No model-check evidence in scope. Could not verify by running: read-only, check none, no checkout.\n\nRed test first: exact-count assertions below fail under double-release/idempotence mutants. Smallest fix is test-only:\n```diff\n     assert.equal(successes,0);assert.deepEqual(await counts(),ledger);\n+    const successesBeforeClose=successes;\n     const released=await trusted.closeRoute({home,owner,handle,mode:'remove'});\n-    assert.equal(released.cleanup.state,'confirmed');assert.ok(successes>0);\n+    assert.equal(released.cleanup.state,'confirmed');\n+    assert.equal(successes,successesBeforeClose+1,'exactly one reference release');\n     await commit(scope,d);\n@@\n     const again=await trusted.closeRoute({home,owner,handle,mode:'remove'});\n     assert.equal(again.cleanup.state,'confirmed');assert.deepEqual(await counts(),ledger);\n+    assert.equal(successes,successesBeforeClose+1,'second close releases nothing again');\n```\nFor expiry specificity, also record controller alive immediately before lease expiry only if timing margin is proven non-flaky in full checkout; otherwise keep current bounded-gone assertion and name it controller-exit, not expiry proof. Selector: `node --test test/node/weekend-green-resolver-reference-debt.test.mjs`.\n",
+  "originalReportSha256": "175985dbc4c4215f2060277e5bf9c5cb5c4d5d8f2253440cc4db1636b536e90c",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

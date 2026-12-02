@@ -1,0 +1,16 @@
+{
+  "rid": "keepfull-b58c84f54c26493aeb667c80870d0a16",
+  "bucket": "apply",
+  "reason": "Confirmed test fixture masks whether timeout handling signals the entire process group because the parent handles SIGTERM and kills its child. Remove that handler so the fixture distinguishes group signaling.",
+  "findingIDs": [
+    "F-b2256683"
+  ],
+  "sourceFiles": [
+    "test/node/release-installed-journey.test.mjs",
+    "scripts/release-installed-journey.mjs"
+  ],
+  "rawRequirements": "Finding F-b2256683 confirmed at trunk 8e2c5df35bbe659709c44ddf1bb63accdb801558, at current lines test/node/release-installed-journey.test.mjs:736-762 (checker line 117 is stale). Read-only report; diff not applied.\n\nDefect: the descendant fixture parent handles SIGTERM itself and kills/reaps its descendant (test:748), so the test does not prove scripts/release-installed-journey.mjs:115-121 signals the whole process group (process.kill(-group,name), detached spawn at :92-93, group-absence check at :105-114). Parent-only signaling still passes with the original fixture.\nMutation proof run locally against the in-scope script copy (real processes, timeout mode, bounded, group retired after each case): group signaling + original fixture = cleanup confirmed/group gone; group signaling + fixed fixture = confirmed/gone; parent-only signaling mutation + original fixture = confirmed/gone (defect reproduced); parent-only mutation + fixed fixture = cleanup unconfirmed/group still present (red). So the fixed fixture fails exactly when group-wide signaling is removed and passes on current code.\nSmallest fix, one unified diff:\n--- a/test/node/release-installed-journey.test.mjs\n+++ b/test/node/release-installed-journey.test.mjs\n@@ -745,7 +745,6 @@\n  const source=`\n   const {spawn}=require('node:child_process');\n   const descendant=spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:['ignore',process.stdout,process.stderr,'ipc']});\n-  process.on('SIGTERM',()=>{descendant.kill('SIGTERM');descendant.once('close',()=>process.exit(0));});\n   descendant.once('message',()=>{${mode==='overflow'?\"process.stdout.write(Buffer.alloc(20*1024*1024,120));\":\"\"}});\n   setInterval(()=>{},1000);\n  `;\nWith no parent handler, both parent and descendant take the group SIGTERM by default; assertions at test:758-760 (cleanup scope process-group, state confirmed, group gone) then prove group-wide signaling for both timeout and overflow modes. Existing retireGroup finally-block (test:727-735,761) still cleans up a failing run.\nCould not verify: full test file run (it imports scripts outside the read allow-list), overflow mode in the mutation harness (timeout mode only; same stop() path at scripts/release-installed-journey.mjs:138-144), Windows (test skips win32 at :737). Promise is process-group cleanup; not model-checked, mutation step order above is the evidence. No get_commit or git clone/ls-remote/fetch used.",
+  "originalReportSha256": "fbddccb2183b2076cfaa22cbc47574060216c11f08c4ed0276ebf91967f7031f",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

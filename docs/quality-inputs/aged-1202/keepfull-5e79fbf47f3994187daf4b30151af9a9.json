@@ -1,0 +1,16 @@
+{
+  "rid": "keepfull-5e79fbf47f3994187daf4b30151af9a9",
+  "bucket": "apply",
+  "reason": "The report says the credential validation patch exists only in the bridge workspace and tests/build were not run. The pinned current source lacks validTunnelToken, so this is not landed; it remains a bounded validation fix.",
+  "findingIDs": [
+    "F-f2426811"
+  ],
+  "sourceFiles": [
+    "adapters/providers/cloudflare-named/index.mjs",
+    "adapters/providers/cloudflare-named/nr-cc03c190.test.mjs"
+  ],
+  "rawRequirements": "Fixed F-f2426811 in adapters/providers/cloudflare-named/index.mjs: setup() accepted any non-empty secret up to 64KiB, so a rejected private credential (e.g. a pasted private key or truncated/garbage token) reported setup complete and only failed later when the connector ran. Added validTunnelToken(): a tunnel token must be base64/base64url JSON with non-empty string a/t/s fields; setup() now returns blocked with the token nextAction for anything else. Added adapters/providers/cloudflare-named/nr-cc03c190.test.mjs: private-key/garbage inputs are blocked (failed on base code, which returned complete) and a well-formed token completes. Verified: patch applied in workspace (diff includes source + new test), node --check passes on the test file. Not verified: running the test suite/build/linter here \u2014 workspace_result reports available checks default/node-core runnable:false reason host_execution_unavailable; host check/CI must run them. Note the brief's defect text was truncated at 'A rejected priv'; fix targets the cited setup validation lines.",
+  "originalReportSha256": "47ece25bbde5a91508e7a5308b58996708278f28649d3ebb2a6322752746a440",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

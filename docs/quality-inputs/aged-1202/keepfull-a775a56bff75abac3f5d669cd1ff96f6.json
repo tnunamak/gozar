@@ -1,0 +1,11 @@
+{
+  "rid": "keepfull-a775a56bff75abac3f5d669cd1ff96f6",
+  "bucket": "apply",
+  "reason": "Confirmed upstream response stream error is not handled and may end downstream as normal success. The report proposes idempotent failure handling and a 502 before headers.",
+  "findingIDs": [],
+  "sourceFiles": [],
+  "rawRequirements": "Pinned 8e2c5df35bbe659709c44ddf1bb63accdb801558. Static source confirmation: gate.mjs:47\u201350 pipes the upstream IncomingMessage but only attaches a handler to ClientRequest. The defensive change is to close an already-started downstream response on stream failure rather than claiming a normal end, and otherwise send 502. Attach before piping, keep it idempotent, and use the same path for request failure. No vulnerability trigger, network reproduction, edits or tests. For pure validation, test the response-error handler with inert response objects in absent/already-sent/already-closed states and verify the ordinary successful connector stream remains unchanged.\n\n--- a/packages/gozar-node/gate.mjs\n+++ b/packages/gozar-node/gate.mjs\n@@ -46,6 +46,12 @@\n     headers[NORMALISED_HEADER] = String(request.socket.remoteAddress ?? '').replace(/^::ffff:/i, '');\n+    const failResponse = () => {\n+      if (response.destroyed || response.writableEnded) return;\n+      if (response.headersSent) { response.destroy(); return; }\n+      response.writeHead(502); response.end();\n+    };\n     const upstream = http.request({ hostname: '127.0.0.1', port: targetPort, method: request.method, path: request.url, headers }, result => {\n+      result.on('error', failResponse);\n       response.writeHead(result.statusCode, result.headers); result.pipe(response);\n     });\n-    upstream.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });\n+    upstream.on('error', failResponse);\n     request.on('aborted', () => upstream.destroy()); response.on('close', () => upstream.destroy());",
+  "originalReportSha256": "b9db39e90635cc8a743135f070717913780ae865d75691cf814210e588a10180",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

@@ -1,0 +1,20 @@
+{
+  "rid": "keepfull-e96d845dcc84f0d56117ae3f912037c5",
+  "bucket": "apply",
+  "reason": "Confirmed non-documentation fixtures under docs/ bypass generic fallback and can hide dynamic test consumers. Test-selection fix is bounded to the planner.",
+  "findingIDs": [
+    "F-65864614"
+  ],
+  "sourceFiles": [
+    "scripts/check-patch.mjs",
+    "test/node/patch-check.test.mjs",
+    "test/node/error-normalizer.test.mjs",
+    "test/node/package.test.mjs",
+    "test/node/live-provider-walk-doc.test.mjs",
+    "test/node/read-palette.test.mjs"
+  ],
+  "rawRequirements": "F-65864614 confirmed (P2): a non-documentation fixture under docs/ takes the documentation special case and can hide a dynamic fixture consumer; P3 smoke/WASM behaviour is fail-closed as described, no change.\n\nEvidence: scripts/check-patch.mjs:10 docs regex matches all of ^docs/; :69-77 changed-file loop gives docs paths docsChanged only, before the generic fallback at :74-77 for non-module files; :140-143 unresolved/no-reverse fallback only triggers for moduleFile (.js/.ts/.json) non-test changes. So docs/palette.txt (or .csv/.bin fixture) changed: not moduleFile, no reverse-graph edge if the consumer reads it dynamically (readFileSync(join(root,'docs',name)) creates no literal edge and is not an opaque import), no fallback; plan selects only smoke + installedDoc tests (:144-150), missing the consumer. The same fixture under packages/ would fallback (:74-77), and docs/*.json is covered by the module trigger, which is the extension-classification gap. P3: smoke is always selected (:55) and missing smoke throws (:47-48); fallback needsCore/buildWasm (:155-163) queues WASM before Node, so preparation failure fails the gate without smoke executing - visible failure, not a silent pass. Model check: not applicable, pure selection logic.\n\nRed test first (add to test/node/patch-check.test.mjs; fails today: consumer not selected):\n```js\ntest('a non-documentation fixture under docs/ cannot hide a dynamic consumer',()=>{\n const files=['test/node/error-normalizer.test.mjs','test/node/package.test.mjs',\n  'test/node/live-provider-walk-doc.test.mjs','test/node/read-palette.test.mjs','docs/palette.txt'];\n const sources={'test/node/read-palette.test.mjs':\n  \"import {readFileSync} from 'node:fs'; import {join} from 'node:path'; const name='palette.txt'; readFileSync(join('docs',name),'utf8');\"};\n const plan=planChecks({changedPaths:['docs/palette.txt'],files,readSource:file=>sources[file]??''});\n assert.ok(plan.nodeTests.includes('test/node/read-palette.test.mjs'));\n});\n```\n\nSmallest fix (one unified diff; documentation prose keeps the exact docs checks, other docs/ files take generic uncertain-fixture fallback):\n```diff\ndiff --git a/scripts/check-patch.mjs b/scripts/check-patch.mjs\n--- a/scripts/check-patch.mjs\n+++ b/scripts/check-patch.mjs\n@@\n     } else if (file === 'package.json' || docs.test(file)) {\n       docsChanged = true;\n+      // Only documentation prose takes the exact docs checks. A fixture or\n+      // data file that merely lives under docs/ can have dynamic consumers\n+      // outside the literal graph, like any other non-module fixture.\n+      if (/^docs\\//iu.test(file) && !/\\.(?:md|mdx|rst)$/iu.test(file) && !moduleFile.test(file)) fallback = true;\n       // A pure planner has no before/after package document: it cannot prove\n```\nREADME.md and docs/*.md keep current exact selection (patch-check.test.mjs:295); fallback selects canonical tests including the consumer.\nCould not verify: read-only, no checkout/test execution here. Scope read via get_file_contents only; no get_commit, no clone.",
+  "originalReportSha256": "355a92bbefcf9f7abd69a4879a4e43c731028d06531a026b6b810c5ecfe507d0",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}

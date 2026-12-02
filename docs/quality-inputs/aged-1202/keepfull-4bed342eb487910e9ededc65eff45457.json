@@ -1,0 +1,15 @@
+{
+  "rid": "keepfull-4bed342eb487910e9ededc65eff45457",
+  "bucket": "apply",
+  "reason": "Confirmed test gap: displaced held-refresh response checks cold detection but not committed configuration revision/value. The report proposes precise assertions; no production defect is claimed.",
+  "findingIDs": [
+    "F-65b1934d"
+  ],
+  "sourceFiles": [
+    "test/node/provider-presentation-cache-authority.test.mjs"
+  ],
+  "rawRequirements": "F-65b1934d confirmed (P3, test gap): displaced held-refresh view is not checked against the committed configuration revision/value.\n\nEvidence: test/node/provider-presentation-cache-authority.test.mjs:249-251 asserts only displaced.detection deep-equals COLD and f.fact(displaced)?.known===false; committed revision/value are asserted on committed itself (:241-242) and on the next independent poll (:252-254), never on displaced. A stale configuration projection in the displaced response (pre-commit revision, old value) with cold detection would pass this test while the steady-state poll still looks correct. This is a test-strength defect, not a demonstrated production defect.\nRed test: the strengthened assertion below is the red test - against a mutant/stale displaced projection (displaced.configuration.revision === before.configuration.revision) it fails, where today's assertions pass.\nSmallest fix (one unified diff, test only):\n```diff\ndiff --git a/test/node/provider-presentation-cache-authority.test.mjs b/test/node/provider-presentation-cache-authority.test.mjs\n--- a/test/node/provider-presentation-cache-authority.test.mjs\n+++ b/test/node/provider-presentation-cache-authority.test.mjs\n@@\n   const displaced = await held;\n   assert.deepEqual(displaced.detection, COLD);\n   assert.equal(f.fact(displaced)?.known, false);\n+  assert.equal(displaced.configuration.revision, committed.revision,\n+    'displaced refresh must not serve the pre-commit configuration projection');\n+  assert.equal(displaced.configuration.values[requirement.id], value);\n   const next = await publicCommitWithin(poll(), 'poll after public commit');\n```\nCould not verify: read-only, no checkout/test execution here; whether production displaced view actually carries committed revision is exactly what the new assertion will prove or refute on first run - if it fails on trunk, that is a production stale-projection bug to file separately, not a reason to weaken the assertion. Scope read via get_file_contents only; no get_commit, no clone. Model check: not applicable.",
+  "originalReportSha256": "e1a51445a7a830095ffecf0a08c30bd8f975eef4669876850158cc9be354c397",
+  "sourcePin": "7366a5d0e9abd56be09d618348251372a70eb54c",
+  "scopeNote": "Historical filenames are context, not claims of existence at this pin. Only inert test fixture path spellings may be normalized; no real credential or account reads are authorized."
+}
