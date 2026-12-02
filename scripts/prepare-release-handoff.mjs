@@ -9,6 +9,9 @@ import {completeFixtureScreen,completeFixtureLifecycle,installedStepFailed,optio
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const generatedPackageDirectory='packages/gozar-core/generated';
+// The Node target from scripts/build-wasm.sh ships glue, types, WASM and CommonJS metadata.
+const requiredGeneratedMembers=['package.json','gozar_core.js','gozar_core.d.ts','gozar_core_bg.wasm','gozar_core_bg.wasm.d.ts']
+ .map(name=>generatedPackageDirectory+'/'+name);
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const save=(path,value)=>writeFile(path,JSON.stringify(value,null,2)+'\n',{mode:0o600});
 export function parsePackOutput(text){
@@ -134,6 +137,11 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   const expectedMembers=dryRunEntries[0].files.map(file=>file?.path);
   if(expectedMembers.some(path=>typeof path!=='string'||!path||path.startsWith('/')||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..'))||
      new Set(expectedMembers).size!==expectedMembers.length)throw new Error('Unknown or ambiguous npm dry-run membership');
+  if(sourcePackage.files?.includes(generatedPackageDirectory+'/')){
+   for(const path of requiredGeneratedMembers){
+    if(!generated.has(path)||!expectedMembers.includes(path))throw new Error(`Missing required generated member: ${path}`);
+   }
+  }
   await clean();
   const packed=parsePackOutput(await call('npm',['pack','--json','--ignore-scripts=false','--pack-destination',output]));
   await clean();
@@ -174,7 +182,7 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version)throw new Error('Archive package identity does not match npm pack output');
   Object.assign(manifest,{status:'prepared-consumer-pending',tarball,sha256:hash(bytes),archiveBytes:bytes.length,
    package:{name:archivePackage.name,version:archivePackage.version},members,
-   generatedMembers:members.filter(member=>generated.has(member.path))});
+   generatedMembers:members.filter(member=>member.path.startsWith(generatedPackageDirectory+'/'))});
   await save(manifestPath,manifest);return manifest;
  }catch(error){manifest.failure={message:error.message,code:error.code??null,result:error.result??null};await save(manifestPath,manifest);throw error;}
 }

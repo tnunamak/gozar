@@ -148,6 +148,51 @@ test('tracked file in generated directory is checked against its Git blob first'
  f.bytes=archive({'package.json':f.sourceFiles['package.json'],[path]:'generated snapshot bytes'});
  await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/source commit blob/i);
 });
+const generatedNames=['package.json','gozar_core.js','gozar_core.d.ts','gozar_core_bg.wasm','gozar_core_bg.wasm.d.ts'];
+for(const missing of generatedNames)test('declared WASM package refuses a member absent throughout packing: '+missing,async t=>{
+ const f=await fixture(t),directory='packages/gozar-core/generated';
+ const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[directory+'/']});
+ await writeFile(join(f.root,'package.json'),pkg);f.sourceFiles['package.json']=pkg;
+ await mkdir(join(f.root,directory),{recursive:true});
+ const files={'package.json':pkg};
+ for(const name of generatedNames){
+  if(name===missing)continue;
+  const path=directory+'/'+name;files[path]='fixture '+name;
+  await writeFile(join(f.root,path),files[path]);
+ }
+ f.bytes=archive(files);f.expectedMembers=Object.keys(files);
+ await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/required generated member/i);
+});
+for(const omit of [false,true])test('declared WASM package requires its fixed output set in npm membership: '+omit,async t=>{
+ const f=await fixture(t),directory='packages/gozar-core/generated';
+ const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[directory+'/']});
+ await writeFile(join(f.root,'package.json'),pkg);f.sourceFiles['package.json']=pkg;
+ await mkdir(join(f.root,directory),{recursive:true});
+ const files={'package.json':pkg};
+ for(const name of generatedNames){
+  const path=directory+'/'+name;await writeFile(join(f.root,path),'fixture '+name);
+  if(!omit||name!=='gozar_core.d.ts')files[path]='fixture '+name;
+ }
+ await writeFile(join(f.root,directory,'.private-cache'),'excluded');
+ f.bytes=archive(files);f.expectedMembers=Object.keys(files);
+ const prepared=prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run});
+ if(omit)await assert.rejects(prepared,/required generated member/i);
+ else assert.equal((await prepared).generatedMembers.length,5);
+});
+test('tracked generated member appearing after snapshot has consistent finalization inventory',async t=>{
+ const f=await fixture(t),path='packages/gozar-core/generated/tracked.json';
+ f.sourceFiles[path]='tracked Git bytes';f.expectedMembers=Object.keys(f.sourceFiles);f.bytes=archive(f.sourceFiles);
+ const stub=injected(f);
+ await prepareReleaseHandoff({...f,sourceSha:sha},{run:async(command,args,options)=>{
+  if(command==='npm'&&args.includes('--dry-run')){
+   await mkdir(join(f.root,'packages/gozar-core/generated'),{recursive:true});
+   await writeFile(join(f.root,path),f.sourceFiles[path]);
+  }
+  return stub.run(command,args,options);
+ }});
+ const consumerReceipt=join(f.dir,'consumer.json');await writeFile(consumerReceipt,'{}');
+ await assert.rejects(finalizeReleaseHandoff({manifestPath:join(f.outputDirectory,'manifest.json'),consumerReceipt}),/consumer/i);
+});
 for(const kind of ['unknown','wrong-sha','nonzero'])test('gate refuses '+kind+' before pack',async t=>{
  const f=await fixture(t),stub=injected(f);
  const gate=kind==='unknown'?{status:'passed'}:kind==='wrong-sha'?{...f.gate,sourceSha:'b'.repeat(40)}:{...f.gate,rust:{exitCode:1,failed:1,passed:0}};
