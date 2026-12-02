@@ -134,3 +134,17 @@ test('loopback, wildcard and unobserved addresses are never accepted as the LAN 
  }
  assert.equal(w.opens.length,0);
 });
+
+test('a nonempty inventory with only unselectable addresses leaves LAN setup blocked',async t=>{
+ const w=await world(t);
+ await w.provide('interface',SYNTHETIC);await w.provide('firewall',SYNTHETIC);
+ const ready=await w.candidate();assert.ok(ready.candidateToken);
+ w.observe(inventory(row('0.0.0.0'),row('224.0.0.1'),
+  {address:'fe80::1',family:'IPv6',internal:false}));
+ const unavailable=await w.candidate();
+ assert.equal(unavailable.candidateToken,null);
+ assert.equal(unavailable.setup.state,'action-required');
+ const action=unavailable.setup.actions.find(item=>item.id==='interface');
+ assert.match(action?.help??'',/No usable non-loopback interface address was observed/);
+ assert.equal(w.opens.length,0);assert.equal(w.ledger.size,0);
+});
