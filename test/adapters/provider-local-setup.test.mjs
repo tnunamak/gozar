@@ -99,6 +99,22 @@ test('LAN does not treat an unavailable interface observation as an empty invent
   assert.deepEqual(empty.facts.observedInterfaces, []);
 });
 
+test('LAN firewall approval is specific to the port shown to the owner', async () => {
+  const address = '192.168.50.8';
+  const first = await lan.observeSetup(context({ values: { interface: address }, localPort: 4321 }), operation);
+  assert.match(first.nextAction.help, /4321/);
+  const approved = first.nextAction.step.options[0].value;
+  const values = { interface: address, firewall: approved };
+  assert.equal((await lan.observeSetup(context({ values, localPort: 4321 }), operation)).state, 'complete');
+  const moved = context({ values, localPort: 9999 });
+  const next = await lan.observeSetup(moved, operation);
+  assert.equal(next.state, 'authorization-required');
+  const newApproval = next.nextAction.step.options[0].value;
+  assert.notEqual(newApproval, approved);
+  await assert.rejects(lan.executeSetup(moved, { action: next.nextAction, value: approved }), { code: 'candidate_stale' });
+  assert.equal((await lan.executeSetup(moved, { action: next.nextAction, value: newApproval })).state, 'complete');
+});
+
 for (const adapter of [localhost, tunnl]) {
   test(`${adapter.id} detects missing OpenSSH and offers a truthful approved dependency step`, async () => {
     const ctx = context({ detected: false });
