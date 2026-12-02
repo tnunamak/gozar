@@ -298,7 +298,7 @@ export async function openAttachedRoute(request, deps = {}) {
       if(deps.embeddingServices){
         hostTouched = true;
         const hostIdentity=await deps.embeddingServices.resolveIdentity({home:redeemed.home});
-        broker=await startEmbeddingBroker({services:deps.embeddingServices,home:redeemed.home,identity:hostIdentity,
+        broker=await startEmbeddingBroker({services:deps.embeddingServices,home:redeemed.home,identity:hostIdentity,socketDirectory:deps.socketDirectory,
           dispatchEffect:deps.dispatchEffect,acknowledgeOrigin:deps.acknowledgeOrigin,onLoss:()=>{if(brokers.get(hostKey)?.broker===broker)void controlAttached(directory,{type:'resolver-lost'}).catch(()=>{});}});
         const descriptor=await broker.registerController({identity:hostIdentity});
         identity={instanceId:descriptor.instanceId,bootId:descriptor.bootId};
@@ -308,6 +308,7 @@ export async function openAttachedRoute(request, deps = {}) {
         operationId:request.operationId??null,
         ...(deps.acknowledgeOrigin ? { originAcknowledgment: true, originAckTimeoutMs: deps.originAckTimeoutMs ?? 10_000 } : {}),
         ...(deps.runtimeModules ? { runtimeModules: deps.runtimeModules } : {}),
+        ...(deps.socketDirectory ? { socketDirectory: deps.socketDirectory } : {}),
         ...(session ? {execution:'generic-session-v1',handle,expiresAtMs:session.expiresAtMs} : {}),
         ...(broker?{resolver:broker.descriptor,identity,registryId:deps.registryId,owner:request.owner,consentReview:redeemed.consentReview,fixtureEffects:!!deps.dispatchEffect}:{}),
         ...(deps.registry ? { registry: deps.registry } : {}), leaseExpiryMs: deps.leaseExpiryMs ?? LEASE_EXPIRY_MS, ...(deps.controllerModule ? { controllerModule: deps.controllerModule } : {}) };
@@ -1359,7 +1360,7 @@ export async function runAttachedController(directory, runtime = {}) {
     });
   });
   try {
-    controlEndpoint = await allocateRuntimeSocket();
+    controlEndpoint = await allocateRuntimeSocket(bootstrap.socketDirectory);
     const runtimeSocket = await controlEndpoint.bind(server);
     await atomicWrite(join(directory, 'control.json'), { pid: process.pid, startIdentity: controllerStartIdentity, nonce, runtimeSocket });
   } catch (cause) {

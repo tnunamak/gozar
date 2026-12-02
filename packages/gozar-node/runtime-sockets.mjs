@@ -10,7 +10,7 @@ const SOCKET_NAME='broker.sock';
 function invalidRoot(message,cause){
  return Object.assign(new Error(message,{cause}),{code:'invalid_input'});
 }
-function validateSocketDirectory(value){
+export function validateSocketDirectory(value){
  if(value===undefined)return;
  if(typeof value!=='string'||!isAbsolute(value)||value.includes('\0'))throw invalidRoot('socketDirectory must be an absolute path');
  if(resolve(value)!==value)throw invalidRoot('socketDirectory must be a canonical absolute path');

@@ -20,10 +20,10 @@ function bindForward(api, forwardHome) {
  * Load a trusted provider registry. Modules execute with the host process authority. `forwardHome` is where `forward` keeps its
  * managed state (an absolute path); without it `forward` uses the default Gozar home. Every other call keeps taking `home` itself.
  */
-export function createGozar({ forwardHome, manifest, root, secretBackend, hostCapabilities, identity, acknowledgeOrigin, originAckTimeoutMs, runtimeModules, detectionTtlMs, registryLineage } = {}) {
+export function createGozar({ forwardHome, manifest, root, secretBackend, hostCapabilities, identity, acknowledgeOrigin, originAckTimeoutMs, runtimeModules, detectionTtlMs, registryLineage, socketDirectory } = {}) {
   if (forwardHome !== undefined && (typeof forwardHome !== 'string' || !isAbsolute(forwardHome)))
     throw gozarError('invalid_input', 'forwardHome must be an absolute path');
-  const api = createRouteApi({ manifest, root, secretBackend, hostCapabilities, identity, acknowledgeOrigin, originAckTimeoutMs, runtimeModules, detectionTtlMs, registryLineage });
+  const api = createRouteApi({ manifest, root, secretBackend, hostCapabilities, identity, acknowledgeOrigin, originAckTimeoutMs, runtimeModules, detectionTtlMs, registryLineage, socketDirectory });
   return { ...api, forward: bindForward(api, forwardHome) };
 }
 /** Publish an existing loopback listener as a managed public HTTPS route, using the bundled providers and the default Gozar home. */

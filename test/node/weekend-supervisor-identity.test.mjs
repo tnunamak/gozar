@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, chmod, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, chmod, readdir, lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createGozar } from '@tnunamak/gozar';
@@ -77,12 +77,17 @@ for (let n = 0; n < 2; n++) {
       registry = await fakeRegistry({ id: 'unknown-' + randomUUID(), dir: join(f.home, 'registry-' + randomUUID()),
         kinds: ['attached'], reach: 'this-device', transport: 'tcp', proofProtocol: 'echo', setupActions: [] });
       const identity = { instanceId: randomUUID(), bootId: randomUUID() };
-      api = createGozar({ manifest: registry.manifest, root: registry.root, identity });
+      const socketDirectory = join(f.home, 'sockets');
+      await mkdir(socketDirectory, { mode: 0o700 });
+      api = createGozar({ manifest: registry.manifest, root: registry.root, identity, socketDirectory });
       const q = query(f);
       const catalog = await api.catalogRoutes(q);
       assert.equal(catalog.candidates.length, 1);
       route = await api.expose({ ...q, operationId: randomUUID(), wait: 'verified',
         approval: approval(catalog.candidates[0]) });
+      const endpoints = await readdir(socketDirectory);
+      assert.equal(endpoints.length, 2, 'the broker and controller both use the host-chosen directory');
+      for (const endpoint of endpoints) assert.ok((await lstat(join(socketDirectory, endpoint, 'broker.sock'))).isSocket());
       assertIdentity(route, identity, q.target);
       assertIdentity(await api.routeStatus({ home: f.home, handle: route.handle }), identity, q.target);
       const origin = route.origin;
@@ -99,6 +104,10 @@ for (let n = 0; n < 2; n++) {
     }
   });
 }
+
+test('createGozar refuses a noncanonical socket directory', () => {
+  assert.throws(() => createGozar({ socketDirectory: 'relative/sockets' }), { code: 'invalid_input' });
+});
 
 // A stateful fake process boundary: its advertised HTTPS origin is relayed to
 // the real local gate. Proof bytes always originate at that gate, never here.
