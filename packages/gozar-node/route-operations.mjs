@@ -344,8 +344,12 @@ export async function retryRecordedReferenceCleanup({home,handle,owner}={},runti
    matches.push({path,record});
   }
   if(!matches.length)return null;
-  if(matches.length!==1)throw gozarError('cleanup_debt','Ambiguous reference cleanup ownership');
-  const {path,record}=matches[0],pending=record.referenceCleanup;
+  // A settled sibling has no remaining authority to release configuration use.
+  // Every unresolved sibling still participates, even without a cleanup milestone.
+  const unresolved=matches.filter(({record})=>record.referenceCleanup||record.phase!=='terminal'||
+   record.view.state!=='released'||record.view.cleanup?.state!=='confirmed');
+  if(unresolved.length>1)throw gozarError('cleanup_debt','Ambiguous reference cleanup ownership');
+  const {path,record}=unresolved[0]??matches[0],pending=record.referenceCleanup;
   if(!pending)return record.phase==='terminal'&&record.view.cleanup?.state==='confirmed'?structuredClone(record.view):null;
   validReferenceRecord(record);
   const expected={registryId:record.intent.registryId,home,owner:record.owner,providerId:record.intent.providerId,handle:record.view.handle};

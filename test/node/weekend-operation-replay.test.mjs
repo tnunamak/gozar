@@ -554,3 +554,38 @@ test('without a controller only repeated fresh proofs by this incarnation settle
   status:async q=>unverifiedLive(await g.status(q)),replayWait:ms=>new Promise(r=>setTimeout(r,Math.min(ms,5)))}),{code:'provider_unavailable'});
  assert.equal(g.allocations.length,1);
 });
+
+
+test('reference cleanup ignores settled siblings but refuses two unresolved owners',async t=>{
+ for(const sibling of ['settled','pending','live'])await t.test(sibling,async t=>{
+  const f=await fixture(t),allocated=await f.invoke();
+  const removed={...allocated,state:'released',published:null,ingress:null,cleanup:{state:'confirmed'}};
+  await recordPendingReferenceCleanup({home:f.home,view:removed,
+   reference:{owner:f.request.owner,operationId:f.request.operationId,handle:allocated.handle}});
+  const dir=join(f.home,'operations');
+  const entry=(await readdir(dir)).find(name=>name.endsWith('.json'));
+  const original=JSON.parse(await readFile(join(dir,entry),'utf8'));
+  const other=structuredClone(original);other.operationId='sibling-operation';
+  other.view.operationId=other.operationId;
+  if(sibling==='settled'){
+   other.phase='terminal';other.view={...removed,operationId:other.operationId};delete other.referenceCleanup;
+  }else if(sibling==='pending'){
+   other.referenceCleanup.resourceView.operationId=other.operationId;
+  }else{delete other.referenceCleanup;other.phase='active';other.view=allocated;}
+  const path=join(dir,createHash('sha256').update(JSON.stringify([other.owner,other.operationId])).digest('hex')+'.json');
+  await writeFile(path,JSON.stringify(other),{mode:0o600});
+  let releases=0;
+  const runtime={registryId:f.options.registryId,embeddingServices:{releaseConfigurationUse:async scope=>{
+   releases++;assert.deepEqual(scope,{home:f.home,owner:f.request.owner,providerId:f.request.providerId,handle:allocated.handle});
+  }}};
+  const retry=()=>retryRecordedReferenceCleanup({home:f.home,handle:allocated.handle,owner:f.request.owner},runtime);
+  if(sibling==='settled'){
+   const result=await retry();assert.equal(result.cleanup.state,'confirmed');assert.equal(releases,1);
+   assert.deepEqual(JSON.parse(await readFile(path,'utf8')),other,'settled sibling is untouched');
+   assert.equal((await retry()).cleanup.state,'confirmed');assert.equal(releases,1);
+  }else{
+   await assert.rejects(retry,{code:'cleanup_debt'});assert.equal(releases,0);
+   assert.deepEqual(JSON.parse(await readFile(join(dir,entry),'utf8')),original);
+  }
+ });
+});
