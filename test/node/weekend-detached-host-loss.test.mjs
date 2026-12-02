@@ -66,7 +66,8 @@ async function hostChild() {
   const applied=(await api.catalogRoutes({...query,owner:query.owner,providerId:query.providerId})).candidates[0].configuration;
   assert.equal(applied.credentials[requirement.id]?.known,true,'applied input presence is known');
   assert.equal(applied.credentials[requirement.id]?.value,true,'applied input is configured');
-  await wire({type:'ready',routes,credentialInputId:requirement.id,appliedScopeId:applied.scopeId});
+  await wire({type:'ready',routes,credentialInputId:requirement.id,appliedScopeId:applied.scopeId,
+    appliedRevision:applied.revision,savedHandle:stored.handle});
   // Keep the real broker host alive until the parent kills this exact process.
 }
 
@@ -98,11 +99,18 @@ function exchange(origin,bytes) {
 }
 async function echoApp() {
   const sockets=new Set();
+  let expected, observations=0;
   const server=net.createServer({allowHalfOpen:true},socket=>{
     sockets.add(socket);socket.once('close',()=>sockets.delete(socket));socket.on('error',()=>{});socket.pipe(socket);
+    if(expected){
+      const nonce=expected;
+      let seen=Buffer.alloc(0);
+      socket.on('data',chunk=>{if(seen.length<=nonce.length)seen=Buffer.concat([seen,chunk]);});
+      socket.once('end',()=>{if(seen.equals(nonce))observations++;});
+    }
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-  return {target:'127.0.0.1:'+server.address().port,close:async()=>{
+  return {target:'127.0.0.1:'+server.address().port,watchNonce:nonce=>{expected=nonce;observations=0;},observations:()=>observations,close:async()=>{
     for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));
   }};
 }
@@ -163,11 +171,17 @@ if(process.argv.includes('--fixture-host-child')){
     const identity={instanceId:randomUUID(),bootId:randomUUID()};
     const providerId='loss-'+randomUUID(),owner='detached-owner';
     const store=new Map(),backendCalls={read:0,delete:0};
+    let savedHandle,appliedRevision,decoyHandle;
+    const recoveryReads=[];
     const backend={
       async put(request){const handle=randomUUID();store.set(handle,{scopeId:request.scopeId,bytes:Buffer.from(request.bytes)});return {handle};},
       async presence({handle,scopeId}){return {known:true,value:store.get(handle)?.scopeId===scopeId};},
       async delete({handle,scopeId}){backendCalls.delete++;const row=store.get(handle);return {deleted:row?.scopeId===scopeId?store.delete(handle):false};},
-      async withSecret({handle,scopeId},use){const row=store.get(handle);assert.ok(row&&row.scopeId===scopeId);backendCalls.read++;return use(new Uint8Array(row.bytes));},
+      async withSecret({handle,scopeId},use){
+        const row=store.get(handle);assert.ok(row&&row.scopeId===scopeId);backendCalls.read++;
+        if(decoyHandle)recoveryReads.push({saved:handle===savedHandle,decoy:handle===decoyHandle,sameScope:scopeId===appliedScopeId});
+        return use(new Uint8Array(row.bytes));
+      },
     };
     let registry,child,api,routes=[],queries=[],apps=[],exit,credentialInputId,appliedScopeId;
     const projections=[],errors=[];
@@ -202,7 +216,10 @@ if(process.argv.includes('--fixture-host-child')){
       child.once('error',error=>{clearTimeout(timer);reject(error);});
       child.once('exit',()=>{clearTimeout(timer);reject(new Error('host exited before ready'));});
       child.on('message',async message=>{
-        if(message.type==='ready'){clearTimeout(timer);credentialInputId=message.credentialInputId;appliedScopeId=message.appliedScopeId;resolve(message.routes);}
+        if(message.type==='ready'){
+          clearTimeout(timer);credentialInputId=message.credentialInputId;appliedScopeId=message.appliedScopeId;
+          savedHandle=message.savedHandle;appliedRevision=message.appliedRevision;resolve(message.routes);
+        }
         else if(message.type==='failure'){clearTimeout(timer);errors.push(message.error);reject(Object.assign(new Error(message.error.message),message.error));}
         else if(message.type==='backend'){
           try{
@@ -232,6 +249,8 @@ if(process.argv.includes('--fixture-host-child')){
     // A second owner-isolated entry in the injected backend must also survive.
     const siblingScope=randomUUID(),siblingBytes=randomBytes(32);
     const sibling=await backend.put({scopeId:siblingScope,bytes:siblingBytes});
+    ({handle:decoyHandle}=await backend.put({scopeId:appliedScopeId,bytes:canary}));
+    assert.ok(store.get(savedHandle)?.scopeId===appliedScopeId&&decoyHandle!==savedHandle);
     assert.ok(siblingScope!==appliedScopeId,'sibling belongs to a different fixture scope');
     const deletesBefore=backendCalls.delete;
     for(const saved of savedCredentials){
@@ -318,11 +337,14 @@ if(process.argv.includes('--fixture-host-child')){
       assert.deepEqual(retried.handle,route.handle);
       if(result.cleanup.state==='confirmed')assert.equal(retried.cleanup.state,'confirmed');
     }
+    let recoveryRevision=appliedRevision;
     if(closed.every(route=>route.cleanup.state==='confirmed')){
       const configuration=(await api.catalogRoutes(queries[0])).candidates[0].configuration;
+      assert.ok(configuration.revision===appliedRevision,'cleanup retains the approved configuration revision');
       const draft=await api.beginConfigurationDraft({home,owner,providerId,expectedConfigurationRevision:configuration.revision});
       const committed=await api.commitConfigurationDraft({home,owner,providerId,draftId:draft.draftId,expectedConfigurationRevision:draft.configuration.revision});
       assert.ok(committed.revision,'reference release independently permits configuration commit');
+      recoveryRevision=committed.revision;
     }else{
       assert.ok(closed.some(route=>route.cleanup.state==='unconfirmed'));
       await assertHeld(api,queries[0]);
@@ -337,6 +359,9 @@ if(process.argv.includes('--fixture-host-child')){
     const recoveryQuery={...queries[0],operationId:randomUUID()};
     const recoveryCandidate=(await api.catalogRoutes(recoveryQuery)).candidates[0];
     assert.ok(recoveryCandidate,'fresh recovery catalog candidate exists');
+    assert.ok(typeof recoveryRevision==='string'&&recoveryCandidate.configuration.revision===recoveryRevision,
+      'recovery approves the saved public configuration revision');
+    const readsAtRecovery=recoveryReads.length;
     const beforeRecovery=await ledgerEvents(registry,providerId);
     assert.equal(beforeRecovery.filter(row=>row.event==='start').length,2);
     assert.equal(beforeRecovery.filter(row=>row.event==='proof').length,proofsBefore);
@@ -358,6 +383,9 @@ if(process.argv.includes('--fixture-host-child')){
     assert.equal(recovered.published,recovered.origin);
     assert.equal(recovered.verification.subject.instanceId,recoveryIdentity.instanceId);
     assert.equal(recovered.verification.subject.bootId,recoveryIdentity.bootId);
+    const acquired=recoveryReads.slice(readsAtRecovery);
+    assert.ok(acquired.length>0,'new authorized allocation reads the credential');
+    assert.ok(acquired.every(read=>read.saved&&!read.decoy&&read.sameScope),'every recovery read addresses the approved handle');
     const recoveryNonce=randomBytes(32);
     assert.ok((await exchange(recovered.origin,recoveryNonce)).equals(recoveryNonce),'new route reaches independent app');
     const recoveryEffects=await ledgerEvents(registry,providerId);
@@ -367,7 +395,10 @@ if(process.argv.includes('--fixture-host-child')){
     // A live replay reads public status, which may resolve current configuration.
     // Unlike dead-authority replay above, its contract is no allocation/reproof,
     // not zero credential reads by the deliberately authorized recovery boot.
+    const readsAtReplay=recoveryReads.length;
     const recoveryReplay=await api.expose({...recoveryQuery,approval:approval(replayCandidate),wait:'verified'});
+    assert.ok(recoveryReads.slice(readsAtReplay).every(read=>read.saved&&!read.decoy&&read.sameScope),
+      'live replay may read only the already approved binding');
     projections.push(recoveryReplay);
     assert.ok(JSON.stringify(recoveryReplay.handle)===JSON.stringify(recovered.handle),'replay retains exact handle');
     assert.equal(recoveryReplay.operationId,recoveryQuery.operationId);
@@ -376,7 +407,12 @@ if(process.argv.includes('--fixture-host-child')){
     const replayEffects=await ledgerEvents(registry,providerId);
     assert.equal(replayEffects.filter(row=>row.event==='start').length,3,'new-operation replay does not allocate');
     assert.equal(replayEffects.filter(row=>row.event==='proof').length,proofsBefore+1,'new-operation replay does not reprove');
-    const recoveryClosed=await api.closeRoute({home,handle:recovered.handle,mode:'remove'});
+    const replayNonce=randomBytes(32);
+    for(const app of apps)app.watchNonce(replayNonce);
+    assert.ok((await exchange(recoveryReplay.published,replayNonce)).equals(replayNonce),'replayed publication still routes bytes');
+    assert.equal(apps[0].observations(),1,'only the selected application accepts the replay nonce');
+    assert.equal(apps[1].observations(),0,'the other application never received the replay nonce');
+    const recoveryClosed=await api.closeRoute({home,handle:recoveryReplay.handle,mode:'remove'});
     projections.push(recoveryClosed);
     assert.ok(JSON.stringify(recoveryClosed.handle)===JSON.stringify(recovered.handle),'close retains exact handle');
     assert.equal(recoveryClosed.cleanup.state,'confirmed','live recovery authority must release its own route');
