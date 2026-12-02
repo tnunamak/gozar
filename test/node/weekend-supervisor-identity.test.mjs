@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, chmod, readdir, lstat, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, chmod, readdir, lstat, readFile, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createGozar } from '@tnunamak/gozar';
 import { fakeRegistry, createTestingGozar } from '@tnunamak/gozar/testing';
 import { startEmbeddingBroker, connectEmbeddingBroker } from '../../packages/gozar-node/embedding-broker.mjs';
+import { resolveRuntimeSocket } from '../../packages/gozar-node/runtime-sockets.mjs';
 
 async function fixture() {
   const parent = join(homedir(), '.tmp');
@@ -107,6 +108,65 @@ for (let n = 0; n < 2; n++) {
 
 test('createGozar refuses a noncanonical socket directory', () => {
   assert.throws(() => createGozar({ socketDirectory: 'relative/sockets' }), { code: 'invalid_input' });
+});
+
+test('confirmed route removal remains separate from broker endpoint retirement', async () => {
+  const f=await fixture();
+  let registry,api,route,brokerPath,moved,foreign,displaced=false;
+  const restore=async()=>{
+    if(foreign?.listening)await new Promise((resolve,reject)=>foreign.close(error=>error?reject(error):resolve()));
+    if(displaced){await rename(moved,brokerPath);displaced=false;}
+  };
+  try{
+    const providerId='broker-debt-'+randomUUID();
+    registry=await fakeRegistry({id:providerId,dir:join(f.home,'registry'),kinds:['attached'],
+      reach:'this-device',transport:'tcp',proofProtocol:'echo',setupActions:[]});
+    const socketDirectory=join(f.home,'sockets');
+    await mkdir(socketDirectory,{mode:0o700});
+    api=createGozar({manifest:registry.manifest,root:registry.root,socketDirectory});
+    const q=query(f);
+    const candidate=(await api.catalogRoutes(q)).candidates[0];
+    route=await api.expose({...q,operationId:randomUUID(),wait:'verified',approval:approval(candidate)});
+    const effects=async()=>(await readFile(join(registry.root,'providers',providerId,'events.jsonl'),'utf8'))
+      .trim().split('\n').map(line=>JSON.parse(line).event);
+    assert.equal(await socketPresent(route.origin),true);
+    const control=JSON.parse(await readFile(join(f.home,'attached',route.handle.id,'control.json'),'utf8'));
+    const controller=await resolveRuntimeSocket(control);
+    const alternate=(await readdir(socketDirectory)).map(name=>join(socketDirectory,name,'broker.sock'))
+      .filter(path=>path!==controller.path);
+    assert.equal(alternate.length,1);
+    [brokerPath]=alternate;
+    moved=brokerPath+'.owned';
+    await rename(brokerPath,moved);displaced=true;
+    foreign=net.createServer(socket=>socket.end('fixture replacement'));
+    await new Promise((resolve,reject)=>{foreign.once('error',reject);foreign.listen(brokerPath,resolve);});
+    const remove={home:f.home,handle:route.handle,mode:'remove'};
+    await assert.rejects(api.closeRoute(remove),{code:'cleanup_debt'});
+    assert.equal(await socketPresent(route.origin),false,'the owned route stopped forwarding');
+    const removalEffects=await effects();
+    assert.equal(removalEffects.filter(event=>event==='stop').length,1);
+    assert.equal(removalEffects.filter(event=>event==='cleanup').length,1);
+    const terminal=await api.routeStatus({home:f.home,handle:route.handle});
+    assert.equal(terminal.cleanup.state,'confirmed','the recorded route removal is already confirmed');
+    const response=await new Promise((resolve,reject)=>{
+      const socket=net.connect(brokerPath);
+      socket.setTimeout(2000,()=>socket.destroy(new Error('fixture replacement did not answer')));
+      socket.once('error',reject);socket.once('data',chunk=>{socket.destroy();resolve(chunk.toString());});
+    });
+    assert.equal(response,'fixture replacement');
+    await restore();
+    assert.equal((await api.closeRoute(remove)).cleanup.state,'confirmed');
+    await assert.rejects(lstat(brokerPath),{code:'ENOENT'});
+    assert.deepEqual(await effects(),removalEffects);
+    await appPresent(f.target);
+    route=null;
+  }finally{
+    try{await restore();}
+    finally{
+      try{if(route)await api.closeRoute({home:f.home,handle:route.handle,mode:'remove'});}
+      finally{try{await registry?.cleanup();}finally{await f.close();}}
+    }
+  }
 });
 
 // A stateful fake process boundary: its advertised HTTPS origin is relayed to
