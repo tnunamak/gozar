@@ -2758,7 +2758,9 @@
             "known": false,
             "reason": "not-observed"
           },
-          "results": [],
+          "results": [
+            { "check": "nonce", "status": "passed" }
+          ],
           "observedAt": "2026-11-12T12:00:00.000Z",
           "subject": {
             "origin": "https://example.invalid",
@@ -3006,7 +3008,9 @@
             "known": false,
             "reason": "not-observed"
           },
-          "results": [],
+          "results": [
+            { "check": "nonce", "status": "passed" }
+          ],
           "observedAt": "2026-11-12T12:00:00.000Z",
           "subject": {
             "origin": "https://example.invalid",
@@ -3137,7 +3141,9 @@
             "known": false,
             "reason": "not-observed"
           },
-          "results": [],
+          "results": [
+            { "check": "nonce", "status": "passed" }
+          ],
           "observedAt": "2026-11-12T12:00:00.000Z",
           "subject": null
         },
@@ -3423,7 +3429,9 @@
               "known": false,
               "reason": "not-observed"
             },
-            "results": [],
+            "results": [
+              { "check": "nonce", "status": "passed" }
+            ],
             "observedAt": "2026-11-12T12:00:00.000Z",
             "subject": {
               "origin": "https://example.invalid",
@@ -3559,7 +3567,9 @@
               "known": false,
               "reason": "not-observed"
             },
-            "results": [],
+            "results": [
+              { "check": "nonce", "status": "passed" }
+            ],
             "observedAt": "2026-11-12T12:00:00.000Z",
             "subject": {
               "origin": "https://example.invalid",
@@ -3695,7 +3705,9 @@
               "known": false,
               "reason": "not-observed"
             },
-            "results": [],
+            "results": [
+              { "check": "nonce", "status": "passed" }
+            ],
             "observedAt": "2026-11-12T12:00:00.000Z",
             "subject": {
               "origin": "https://example.invalid",
@@ -4723,7 +4735,9 @@
             "known": false,
             "reason": "not-observed"
           },
-          "results": [],
+          "results": [
+            { "check": "nonce", "status": "passed" }
+          ],
           "observedAt": "2026-11-12T12:00:00.000Z",
           "subject": {
             "origin": "https://example.invalid",
@@ -4854,7 +4868,9 @@
             "known": false,
             "reason": "not-observed"
           },
-          "results": [],
+          "results": [
+            { "check": "nonce", "status": "passed" }
+          ],
           "observedAt": "2026-11-12T12:00:00.000Z",
           "subject": {
             "origin": "https://example.invalid",
@@ -5370,7 +5386,9 @@
               "known": false,
               "reason": "not-observed"
             },
-            "results": [],
+            "results": [
+              { "check": "nonce", "status": "passed" }
+            ],
             "observedAt": "2026-11-12T12:00:00.000Z",
             "subject": {
               "origin": "https://example.invalid",
@@ -6597,7 +6615,9 @@
             "known": false,
             "reason": "not-observed"
           },
-          "results": [],
+          "results": [
+            { "check": "nonce", "status": "passed" }
+          ],
           "observedAt": "2026-11-12T12:00:00.000Z",
           "subject": {
             "origin": "https://example.invalid",
