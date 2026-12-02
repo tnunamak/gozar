@@ -173,7 +173,13 @@ const commandsRun = {
     // An attached route lives only while this process does: closing stdin (or a signal) ends it.
     err('The route is held by this process. Close stdin to end it.');
     await untilReleased(stdin);
-    try { await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' }); }
+    try {
+      const closed = await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' });
+      if (closed.cleanup.state !== 'confirmed') {
+        err('Route cleanup is unconfirmed. Check the route before trying again.');
+        return 1;
+      }
+    }
     catch (error) { const normalized = normalizeError(error); err(`Closing the route failed: ${normalized.code}`); return exitCodeFor(normalized.code); }
     return 0;
   },
