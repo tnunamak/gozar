@@ -41,6 +41,14 @@ async function runScoped(adapter, request, extra = {}) {
     { adapters: [adapter], platform: 'linux', readContext, embeddingServices, executeApprovedAction: async id => { extra.ran?.push(id); return { state: 'complete', nextAction: null }; } });
 }
 
+test('withSecret clears the exact byte view retained by its callback', async t => {
+  const home = await scratch(t);
+  const { handle } = await storeSecret({ home, value: 'retained-secret' });
+  let retained;
+  await withSecret(home, handle, async bytes => { retained = bytes; });
+  assert.deepEqual([...retained], Array('retained-secret'.length).fill(0));
+});
+
 test('an approved gozar-runs action runs once through the adapter and returns a valid SetupActionResult', async t => {
   const home = await scratch(t), { adapter, state } = loginAdapter(), ran = [];
   const result = await runScoped(adapter, { home, actionId: 'login', approval: approvalOf(state.action) }, { ran });

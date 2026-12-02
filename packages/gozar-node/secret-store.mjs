@@ -39,7 +39,7 @@ export async function withSecret(home, handle, use) {
   try {
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
     if (bytesRead > maxSecretBytes) throw gozarError('invalid_input', 'The stored secret is too large');
-    return await use(new Uint8Array(buffer.subarray(0, bytesRead)));
+    return await use(new Uint8Array(buffer.buffer, buffer.byteOffset, bytesRead));
   } finally { buffer.fill(0); await file.close(); }
 }
 
