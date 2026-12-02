@@ -14,7 +14,9 @@ export async function runEmbeddingSetup(request,deps){
  if(!request.approval?.digest||!request.approval?.disclosureRevision)fail('consent_required');
  const adapter=deps.adapters?.find(a=>a.id===request.providerId);if(!adapter)fail('candidate_stale');
  const platform=deps.platform??process.platform;const read=await readContextFor(deps,request.home,platform);
- const preview=await inspectAdapter(adapter,{...read,providerConfiguration:providerId=>services.resolveConfiguration({...request,providerId})},platform);
+ // The preview can read credentials, so make its read conditional on the same revision as the mutation.
+ const preview=await inspectAdapter(adapter,{...read,providerConfiguration:providerId=>services.resolveConfiguration(
+  {...request,providerId},{expectedRevision:request.expectedConfigurationRevision})},platform);
  const offered=preview.actions.find(a=>a.id===request.actionId);
  if(needsSetupOperation(offered))fail('setup_required');
  const nonMutating=['open-url','instructions','install-artifact'].includes(offered?.kind);
