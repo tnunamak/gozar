@@ -259,8 +259,13 @@ export async function recordOperationView({home,view,reference}){
       !Number.isSafeInteger(view.handle.generation)||record.phase==='terminal')return view;
    // A replacement committed during close dominates this older reply.
    const current=await operationReferenceForRoute({home,handle:view.handle});
-   if(current&&(!sameHandle(current.handle,view.handle)||current.owner!==reference.owner||
-      current.operationId!==reference.operationId))return view;
+   if(current){
+    if(!sameHandle(current.handle,view.handle)||current.owner!==reference.owner||
+       current.operationId!==reference.operationId)return view;
+   }else if(view.state!=='released'||view.cleanup?.state!=='confirmed'){
+    // Generation-fenced removal can delete the exact reference before recording its receipt.
+    return view;
+   }
   }
   if(record.referenceCleanup)return pendingReferenceView(record,await canonicalHome(home,false));
   record.view={...view,operationId:record.operationId};record.phase=view.cleanup.state==='confirmed'?'terminal':'recovery';await atomicWrite(path,record);return record.view;
@@ -398,14 +403,21 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
  };
  const names=async dir=>{try{await trustedDirectory(dir,false);return await readdir(dir,{withFileTypes:true});}catch(error){if(error.code==='ENOENT')return [];throw error;}};
  const lifecycle=async()=>{
+  const records=[];
   for(const entry of await names(join(home,'operations'))){
    if(!entry.isFile()||!/^[a-f0-9]{64}\.json$/.test(entry.name))continue;
    const record=checkRecord(await readRecord(join(home,'operations',entry.name)));
    if(entry.name!==hash(JSON.stringify([record.owner,record.operationId]))+'.json')throw gozarError('cleanup_debt','Operation filename mismatch');
-   if(owner!==undefined&&record.owner!==owner)continue;
+   if(owner===undefined||record.owner===owner)records.push(record);
+  }
+  const exactHandle=({kind,id,generation})=>JSON.stringify([kind,id,generation]);
+  const released=record=>!record.referenceCleanup&&record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed';
+  const unresolved=new Set(records.filter(record=>!released(record)).map(record=>exactHandle(record.view.handle)));
+  for(const record of records){
    if(record.referenceCleanup)put(pendingReferenceView(record,home),30);
-   else if(record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed')put(record.view,40);
-   else put(history(record.view),0);
+   else if(!released(record))put(history(record.view),0);
+   // A release is evidence about its operation. An unresolved sibling still needs attention.
+   else if(!unresolved.has(exactHandle(record.view.handle)))put(record.view,40);
   }
   for(const record of await cleanupRecords(home)){
    if(owner!==undefined&&record.scope.owner!==owner)continue;
@@ -432,7 +444,6 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
    return history(fallback);
   }
  };
- await lifecycle();
  for(const entry of await names(join(home,'attached'))){
   if(!entry.isDirectory()||!/^att_[a-f0-9]{16}$/.test(entry.name))continue;
   const root=join(home,'attached',entry.name),bootstrap=await readRecord(join(root,'bootstrap.json'));
@@ -484,7 +495,7 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   if(owner!==undefined&&record.embedding?.request.owner!==owner)continue;
   put(history(projectExternal(record,{handle:{kind:'external',id:record.origin,generation:record.generation??0}})),10);
  }
- // Re-read lifecycle after every controller await has completed. Exact removal
+ // Read lifecycle after every controller await has completed. Exact removal
  // and terminal records dominate cached views; prepared remains fallback only.
  for(const [key,observed] of current){
   const after=await optionalRead(join(observed.root,'bootstrap.json'));
