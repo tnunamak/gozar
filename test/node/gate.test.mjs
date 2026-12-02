@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { PassThrough } from 'node:stream';
 import { createGate } from '../../packages/gozar-node/gate.mjs';
 import { prepareHost } from '../../packages/gozar-node/host.mjs';
 import { fixture } from './helpers.mjs';
@@ -35,6 +36,29 @@ test('instance gate forwards to exact app and proves nonce plus timed incrementa
   assert.equal(proof.instanceMatched, true); assert.equal(proof.streaming, true); assert.equal(proof.tls, false);
   const previousRef = gate.nonceRef; gate.rotate(); assert.notEqual(gate.nonceRef, previousRef);
   assert.equal((await gate.verify(gate.target, { signal: AbortSignal.timeout(5000) })).instanceMatched, true);
+});
+
+test('a failed upstream response cannot complete a partially forwarded body', async t => {
+  const failure = new Error('synthetic upstream response failure');
+  const incoming = new PassThrough();
+  incoming.statusCode = 200;
+  incoming.headers = {};
+  // Observe the synthetic stream's event on the test side too, so a missing handler
+  // leaves a bounded failed read instead of crashing the test process.
+  incoming.on('error', () => {});
+  const upstream = t.mock.method(http, 'request', (_options, onResponse) => {
+    queueMicrotask(() => onResponse(incoming));
+    return new PassThrough();
+  });
+  const gate = await createGate(1);
+  t.after(() => gate.close());
+  const pending = fetch(gate.target, { signal: AbortSignal.timeout(1500) });
+  incoming.write('incomplete');
+  const response = await pending;
+  assert.equal(upstream.mock.callCount(), 1);
+  assert.equal(response.status, 200);
+  incoming.emit('error', failure);
+  await assert.rejects(response.text(), error => error instanceof TypeError && error.cause?.code === 'UND_ERR_SOCKET');
 });
 
 test('gate verifier rejects wrong instance, buffered SSE and oversized identity body', async t => {

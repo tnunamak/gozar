@@ -44,10 +44,16 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
     for (const name of STRIPPED_FORWARDING_HEADERS) delete headers[name];
     // The only address the gate knows is its own peer; the app learns that one value and nothing a client wrote.
     headers[NORMALISED_HEADER] = String(request.socket.remoteAddress ?? '').replace(/^::ffff:/i, '');
+    const failed = () => {
+      if (response.destroyed || response.writableEnded) return;
+      if (response.headersSent) { response.destroy(); return; }
+      response.writeHead(502); response.end();
+    };
     const upstream = http.request({ hostname: '127.0.0.1', port: targetPort, method: request.method, path: request.url, headers }, result => {
+      result.on('error', failed);
       response.writeHead(result.statusCode, result.headers); result.pipe(response);
     });
-    upstream.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });
+    upstream.on('error', failed);
     request.on('aborted', () => upstream.destroy()); response.on('close', () => upstream.destroy());
     request.pipe(upstream);
   });
