@@ -117,7 +117,8 @@ async function sync() {
       data.adapter.byUsage = { ...data.adapter.byUsage, durable: rest };
     }
     const { needs, ...rest } = data.adapter, ordered = {};
-    for (const [key, value] of Object.entries(rest)) { ordered[key] = value; if (key === 'label') { if (needs !== undefined) ordered.needs = needs; } }
+    for (const [key, value] of Object.entries(rest)) ordered[key] = value;
+    if (needs !== undefined) ordered.needs = needs;
     data.adapter = ordered;
     data.adapter.ownership = ownership;
     proposedWrites.push([file, JSON.stringify(data, null, 2) + '\n']);
