@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { durableWorld, journeyRoot } from './journey-world.mjs';
+import { compileTypes } from './type-compiler.mjs';
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -63,7 +64,7 @@ test('installed package: root and /service import, exports equal the contract, c
       strict: true, noEmit: true, skipLibCheck: false, types: [] },
     files: ['release-public-api-consumer.ts'],
   }));
-  await exec(process.env.GOZAR_TSC || 'tsc', ['--project', tsconfig, '--pretty', 'false'], { cwd: project, timeout: 30_000 });
+  await compileTypes(['--project', tsconfig, '--pretty', 'false'], { cwd: project, timeout: 30_000 });
 
   const probe = join(project, 'probe.mjs');
   await writeFile(probe, `import * as root from '@tnunamak/gozar';
@@ -736,8 +737,8 @@ void [address, outage, pendingStep, lifetime, traffic];
     compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true, skipLibCheck: false, types: [] },
     files: ['forward-consumer.ts'],
   }));
-  await exec(process.env.GOZAR_TSC || 'tsc', ['--project', tsconfig, '--pretty', 'false'], { cwd: project, timeout: 60_000 }).catch(error => {
-    assert.fail(`strict forward consumer did not compile:\n${error.stdout}${error.stderr}`);
+  await compileTypes(['--project', tsconfig, '--pretty', 'false'], { cwd: project, timeout: 60_000 }).catch(error => {
+    assert.fail(`strict forward consumer did not compile: ${error.message}\n${error.stdout ?? ''}${error.stderr ?? ''}`);
   });
 });
 
