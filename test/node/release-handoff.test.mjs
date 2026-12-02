@@ -11,6 +11,7 @@ import {runInstalledJourney} from '../../scripts/release-installed-journey.mjs';
 
 const sha='a'.repeat(40);
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+const gitBlobId=bytes=>createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 function archive(files={'package.json':'{"name":"@tnunamak/gozar","version":"0.4.0"}'}){
  const parts=[];
  for(const [name,text] of Object.entries(files)){
@@ -28,13 +29,17 @@ async function fixture(t){
  const gate={schemaVersion:1,kind:'gozar-offline-host-gate',sourceSha:sha,status:'passed',
   node:{exitCode:0,failed:0,passed:1084},rust:{exitCode:0,failed:0,passed:1}};
  const gateReceipt=join(dir,'gate.json');await writeFile(gateReceipt,JSON.stringify(gate));
- return {dir,root,gate,gateReceipt,outputDirectory:join(dir,'output'),bytes:archive()};
+ return {dir,root,gate,gateReceipt,outputDirectory:join(dir,'output'),bytes:archive(),
+  sourceFiles:{'package.json':'{"name":"@tnunamak/gozar","version":"0.4.0"}'}};
 }
 function injected(f,{form='array',dirty=false,fault=false}={}){
  const calls=[];
  return {calls,run:async(command,args,options)=>{
   calls.push({command,args,options});
-  if(command==='git')return {status:0,stdout:args.includes('rev-parse')?sha+'\n':dirty?' M changed\n':'',stderr:''};
+  if(command==='git'){
+   if(args[0]==='ls-tree')return {status:0,stdout:Object.entries(f.sourceFiles).map(([path,contents])=>`100644 blob ${gitBlobId(Buffer.from(contents))}\t${path}\0`).join(''),stderr:''};
+   return {status:0,stdout:args.includes('rev-parse')?sha+'\n':dirty?' M changed\n':'',stderr:''};
+  }
   if(fault)return {status:23,stdout:'pack stdout',stderr:'prepack failed'};
   await writeFile(join(f.outputDirectory,'gozar-0.4.0.tgz'),f.bytes);
   const entry={filename:'gozar-0.4.0.tgz',name:'@tnunamak/gozar',version:'0.4.0'};
@@ -44,6 +49,7 @@ function injected(f,{form='array',dirty=false,fault=false}={}){
 for(const form of ['array','object'])test('ordinary pack preserves prepack and records actual archive identity: '+form,async t=>{
  const f=await fixture(t),stub=injected(f,{form});
  const result=await prepareReleaseHandoff({...f,sourceSha:sha},{run:stub.run});
+ assert.equal(result.schemaVersion,2);assert.equal(result.sourceBinding.sourceSha,sha);
  assert.equal(result.status,'prepared-consumer-pending');assert.equal(result.sha256,hash(f.bytes));
  assert.equal(result.publishCommand,null);assert.deepEqual(result.members.map(x=>x.path),['package.json']);
  const pack=stub.calls.find(c=>c.command==='npm');assert.ok(pack);
@@ -57,7 +63,51 @@ test('ambiguous npm output is refused',()=>{
 test('pack output with a different archive package version fails before handoff',async t=>{
  const f=await fixture(t);
  f.bytes=archive({'package.json':'{"name":"@tnunamak/gozar","version":"9.9.9"}'});
+ f.sourceFiles['package.json']='{"name":"@tnunamak/gozar","version":"9.9.9"}';
  await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/archive package identity/i);
+});
+test('archive cannot claim sourceSha for bytes from a transient worktree edit',async t=>{
+ const f=await fixture(t),sourcePath=join(f.root,'source.txt');
+ await writeFile(sourcePath,'committed bytes');
+ f.sourceFiles['source.txt']='committed bytes';
+ f.bytes=archive({'package.json':'{"name":"@tnunamak/gozar","version":"0.4.0"}','source.txt':'transient bytes'});
+ const run=async(command,args,options)=>{
+  if(command==='git'){
+   if(args[0]==='ls-tree')return {status:0,stdout:Object.entries(f.sourceFiles).map(([path,contents])=>`100644 blob ${gitBlobId(Buffer.from(contents))}\t${path}\0`).join(''),stderr:''};
+   return {status:0,stdout:args.includes('rev-parse')?sha+'\n':'',stderr:''};
+  }
+  await writeFile(sourcePath,'transient bytes');
+  await writeFile(join(f.outputDirectory,'gozar-0.4.0.tgz'),f.bytes);
+  await writeFile(sourcePath,'committed bytes');
+  return {status:0,stdout:JSON.stringify([{filename:'gozar-0.4.0.tgz',name:'@tnunamak/gozar',version:'0.4.0'}]),stderr:''};
+ };
+ await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run}),/source commit|source blob/i);
+ assert.equal(await readFile(sourcePath,'utf8'),'committed bytes');
+});
+test('generated package inputs are preserved when they match the prepack snapshot',async t=>{
+ const f=await fixture(t),path='packages/gozar-core/generated/gozar_core_bg.wasm',artifact='wasm bytes';
+ const generated=join(f.root,path);await mkdir(join(f.root,'packages/gozar-core/generated'),{recursive:true});
+ await writeFile(generated,artifact);
+ f.bytes=archive({'package.json':f.sourceFiles['package.json'],[path]:artifact});
+ const result=await prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run});
+ assert.deepEqual(result.generatedMembers.map(member=>member.path),[path]);
+});
+test('generated archive members cannot change during pack',async t=>{
+ const f=await fixture(t),path='packages/gozar-core/generated/gozar_core_bg.wasm',generated=join(f.root,path);
+ await mkdir(join(f.root,'packages/gozar-core/generated'),{recursive:true});await writeFile(generated,'committed generated bytes');
+ f.bytes=archive({'package.json':f.sourceFiles['package.json'],[path]:'transient generated bytes'});
+ const run=async(command,args)=>{
+  if(command==='git'){
+   if(args[0]==='ls-tree')return {status:0,stdout:Object.entries(f.sourceFiles).map(([path,contents])=>`100644 blob ${gitBlobId(Buffer.from(contents))}\t${path}\0`).join(''),stderr:''};
+   return {status:0,stdout:args.includes('rev-parse')?sha+'\n':'',stderr:''};
+  }
+  await writeFile(generated,'transient generated bytes');
+  await writeFile(join(f.outputDirectory,'gozar-0.4.0.tgz'),f.bytes);
+  await writeFile(generated,'committed generated bytes');
+  return {status:0,stdout:JSON.stringify([{filename:'gozar-0.4.0.tgz',name:'@tnunamak/gozar',version:'0.4.0'}]),stderr:''};
+ };
+ await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run}),/generated prepack snapshot/i);
+ assert.equal(await readFile(generated,'utf8'),'committed generated bytes');
 });
 for(const kind of ['unknown','wrong-sha','nonzero'])test('gate refuses '+kind+' before pack',async t=>{
  const f=await fixture(t),stub=injected(f);
@@ -91,6 +141,13 @@ test('unknown consumer PASS cannot produce a publish command',async t=>{
  const result=JSON.parse(await readFile(join(f.outputDirectory,'manifest.json'),'utf8'));
  assert.equal(result.publishCommand,null);
 });
+test('legacy handoff without source binding cannot be finalized',async t=>{
+ const f=await fixture(t),prepared=await prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run});
+ const manifestPath=join(f.outputDirectory,'manifest.json'),manifest=JSON.parse(await readFile(manifestPath,'utf8'));
+ manifest.schemaVersion=1;delete manifest.sourceBinding;await writeFile(manifestPath,JSON.stringify(manifest));
+ await assert.rejects(finalizeReleaseHandoff({manifestPath,consumerReceipt:join(f.dir,'absent.json')}),/unbound handoff/i);
+ assert.equal(prepared.status,'prepared-consumer-pending');
+});
 
 test('actual installed journey qualifies its exact fixture archive without translating evidence',async t=>{
  const f=await fixture(t),artifact={
@@ -103,6 +160,7 @@ test('actual installed journey qualifies its exact fixture archive without trans
   })+'));',
  };
  f.bytes=archive(artifact);
+ f.sourceFiles=artifact;
  const prepared=await prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run});
  const journeyDir=join(f.dir,'journey');
  const input={tarball:prepared.tarball,sha256:prepared.sha256,sourceSha:sha,outputDirectory:journeyDir};
