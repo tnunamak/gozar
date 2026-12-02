@@ -31,6 +31,7 @@ import {withRouteOperation,routeGuidanceScope,listRecordedRoutes,recordOperation
 import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,listCleanupReferences} from './route-operations.mjs';
 import {attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
+import {validateSocketDirectory} from './runtime-sockets.mjs';
 import {catalogFactsFor} from './catalog-facts.mjs';
 
 const lazy = loader => { let loaded; return () => (loaded ??= loader()); };
@@ -39,6 +40,7 @@ const legacy = lazy(() => import('./legacy-import.mjs'));
 const runtime = lazy(() => import('./adapter-runtime.mjs'));
 
 export function createRouteApi(deps = {}) {
+  const socketDirectory = validateSocketDirectory(deps.socketDirectory);
   const platform = () => deps.platform ?? process.platform;
   // Trusted host declarations of packaged runtime modules. Structural validation is synchronous; the
   // identity, version and load check happen on every load, in this process and in a detached controller.
@@ -76,7 +78,7 @@ export function createRouteApi(deps = {}) {
   const shared = async (request={}) => { const resolved=await services(); return ({ adapters: await adapters(), platform: platform(), ...resolved, owner:request.owner,home:request.home,
     ...(deps.manifest ? { registry: { manifest: deps.manifest, root: deps.root } } : {}),
     hostCapabilities:deps.hostCapabilities??{}, ...(deps.dispatchEffect?{dispatchEffect:deps.dispatchEffect}:{}),
-    ...(runtimeModules ? { runtimeModules } : {}),
+    ...(runtimeModules ? { runtimeModules } : {}), socketDirectory,
     ...(deps.acknowledgeOrigin ? { acknowledgeOrigin: deps.acknowledgeOrigin } : {}),
     detection,
     ...(Number.isFinite(deps.originAckTimeoutMs) ? { originAckTimeoutMs: deps.originAckTimeoutMs } : {}),
@@ -125,10 +127,10 @@ export function createRouteApi(deps = {}) {
     validateOwnerKeptEnsure(request);
     const redeemed = await redeemApproval(request, await shared(request));
     const service = deps.service?.addService ?? (await import('./service.mjs')).addService;
-    const context=await shared(request),handle={kind:'external',id:redeemed.plan.origin,generation:1};
-    await context.embeddingServices.registerConfigurationUse({home:redeemed.home,owner:request.owner,providerId:adapter.id,revision:redeemed.grant.configurationRevision,handle});
     const {approval,wait,...query}=request;
-    const { route } = await service({ origin: redeemed.plan.origin, target: request.target, home: redeemed.home,embedding:{request:query,consentReview:redeemed.consentReview,operationId:request.operationId??null} });
+    const { route } = await service({ origin: redeemed.plan.origin, target: request.target, home: redeemed.home,
+      configurationRevision: redeemed.grant.configurationRevision,
+      embedding:{request:query,consentReview:redeemed.consentReview,operationId:request.operationId??null} });
     return projectExternal(route, { handle: { kind: 'external', id: route.origin, generation: route.generation } });
   }
 

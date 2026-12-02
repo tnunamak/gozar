@@ -1,4 +1,4 @@
-# Host embedding in 0.4.0
+# Host embedding in Gozar 0.5
 
 Create one configured factory for each trusted registry. Pass `secretBackend`,
 `hostCapabilities`, and supervisor `identity` to `createGozar`. Keep this factory
@@ -451,8 +451,8 @@ next action and retry the retained handle. Do not discard credentials still
 referenced by applied configuration or another draft. Local discard/close never
 promises remote credential revocation, nor deletion of owner-managed DNS/tunnels.
 
-The library, CLI, public types and installed host must be qualified together for
-0.4. Linux/macOS support is not proof that every provider/account, architecture,
+Qualify the library, CLI, public types and installed host together.
+Linux/macOS support is not proof that every provider/account, architecture,
 GUI environment or installed artifact passed a live journey. Offline fixtures,
 read-only detection, presence checks and secret-prompt checks each establish only
 their stated boundary. Keep installed host acceptance and real-provider checks

@@ -37,6 +37,16 @@ test('a deleted JSON fixture selects both import and file-read consumers',()=>{
  assert.equal(plan.buildWasm,false);
 });
 
+test('a non-documentation fixture under docs selects dynamic file consumers', () => {
+  const consumer = 'test/node/read-palette.test.mjs';
+  const files = ['test/node/error-normalizer.test.mjs', consumer, 'docs/palette.txt'];
+  const plan = planChecks({
+    changedPaths: ['docs/palette.txt'], files,
+    readSource: path => path === consumer ? "const name = 'palette.txt'; readFileSync(join('docs', name));" : '',
+  });
+  assert.ok(plan.nodeTests.includes(consumer));
+});
+
 test('an unresolved literal module URL cannot hide a consumer behind a known edge',()=>{
  const files=['test/node/error-normalizer.test.mjs','test/node/plain.test.mjs',
   'test/node/query.test.mjs','packages/feature.mjs'];

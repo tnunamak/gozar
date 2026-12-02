@@ -29,11 +29,13 @@ export default recipeAdapter({
     const interfaceAction = (seen, help) => action('interface', 'provide-value', 'Choose a local network interface',
       'owner', 'host', 'configure', textInput('Interface address', help),
       seen && [...new Map(seen.map(({ name, address }) => [address, { value: address, label: `${name} (${address})` }])).values()]);
-    const scopeText = (address, port) => `Inbound HTTP over TCP on ${address ?? 'the selected interface'}${Number.isInteger(port) && port > 0 && port <= 65535 ? `, TCP port ${port}` : ', restricted to the single TCP port assigned to this route at start'}`;
+    const validPort = port => Number.isInteger(port) && port > 0 && port <= 65535;
+    const approvalValue = (address, port) => validPort(port) ? `${address}|${port}` : address;
+    const scopeText = (address, port) => `Inbound HTTP over TCP on ${address ?? 'the selected interface'}${validPort(port) ? `, TCP port ${port}` : ', restricted to the single TCP port assigned to this route at start'}`;
     const firewallAction = (address, port) => action('firewall', 'provide-value', 'Approve the firewall scope for that interface',
-      'owner', 'host', 'authorize', textInput('Interface address to approve',
+      'owner', 'host', 'authorize', textInput('Listener scope to approve',
         `${scopeText(address, port)}. This approves the listener scope. If network policy requires a rule, ask the administrator to allow the intended LAN client or its local subnet on that exact address and port. Gozar applies no firewall changes.`),
-      address ? [{ value: address, label: `Approve HTTP on ${address}` }] : undefined);
+      address ? [{ value: approvalValue(address, port), label: `Approve HTTP on ${address}${validPort(port) ? ` port ${port}` : ''}` }] : undefined);
     const guidance = (id, label, actor, verification, purpose, instructions) =>
       action(id, 'instructions', label, actor, verification, purpose, { instructions });
     const entry = action('lan-setup', 'gozar-runs', 'Set up a LAN listener', 'machine', 'host', 'configure');
@@ -55,13 +57,15 @@ export default recipeAdapter({
     const listed = seen => seen.length ? `Observed interface addresses: ${seen.map(item => `${item.address} (${item.name})`).join(', ')}.`
       : 'No usable non-loopback interface address was observed on this computer.';
     // What the owner still has to decide, from the persisted choice and the live inventory. Never "unknown" without a remedy.
-    const review = (chosen, seen) => {
+    const review = (chosen, seen, port) => {
       if (!chosen.interface) return { needs: ['interface'], why: 'Choose the interface to expose this service on.' };
       if (!selectedInterfaceAddress(chosen.interface) || !seen.some(item => item.address === chosen.interface)) {
         return { needs: ['interface'], why: 'The chosen interface is no longer observed as a usable address on this computer. Choose another.' };
       }
-      if (chosen.firewall !== chosen.interface) {
-        return { needs: ['firewall'], why: `Approve the firewall scope by entering exactly ${chosen.interface}. Gozar changes no firewall rule.` };
+      const scope = approvalValue(chosen.interface, port);
+      // Address-only values from older configuration remain valid for an assigned listener.
+      if (chosen.firewall !== chosen.interface && chosen.firewall !== scope) {
+        return { needs: ['firewall'], why: `Approve the firewall scope by entering exactly ${scope}. Gozar changes no firewall rule.` };
       }
       return { needs: [], why: null };
     };
@@ -76,9 +80,9 @@ export default recipeAdapter({
         let seen;
         try { seen = await inventory(ctx); }
         catch { return { state: 'unknown', facts: { ...result.facts, setupNeeded: false } }; }
-        const pending = review(chosen, seen);
+        const pending = review(chosen, seen, ctx.localPort);
         const facts = { ...result.facts, observedInterfaces: seen, setupNeeded: pending.needs.length > 0 || result.state === 'action-required',
-          selectedInterface: selectedInterfaceAddress(chosen.interface) ? chosen.interface : null,
+          selectedInterface: selectedInterfaceAddress(chosen.interface) ? chosen.interface : null, localPort: ctx.localPort ?? null,
           interfaceNeeded: pending.needs.includes('interface'), firewallNeeded: pending.needs.includes('firewall'), reason: pending.why };
         return { state: pending.needs.length || result.state !== 'ready' ? 'action-required' : 'ready', facts };
       },
@@ -89,11 +93,11 @@ export default recipeAdapter({
         if (!facts?.setupNeeded) return [];
         const detail = [facts.reason, listed(facts.observedInterfaces ?? [])].filter(Boolean).join(' ');
         if (!facts.interfaceNeeded && !facts.firewallNeeded) {
-          return [interfaceAction(facts.observedInterfaces, detail), firewallAction(facts.selectedInterface)].map(localInput);
+          return [interfaceAction(facts.observedInterfaces, detail), firewallAction(facts.selectedInterface, facts.localPort)].map(localInput);
         }
         return [
           ...(facts.interfaceNeeded ? [interfaceAction(facts.observedInterfaces, detail)] : []),
-          ...(facts.firewallNeeded ? [firewallAction(facts.selectedInterface)] : []),
+          ...(facts.firewallNeeded ? [firewallAction(facts.selectedInterface, facts.localPort)] : []),
         ].map(localInput);
       },
 
@@ -132,7 +136,7 @@ export default recipeAdapter({
             nextAction: guidance('observe-interface', 'Check this computer’s network interfaces', 'owner', 'host', 'reconcile',
               'Connect this computer to the intended LAN and grant the app permission to inspect network interfaces if the OS asks. Recheck the Gozar interface list.') };
         }
-        const pending = review(chosen, seen);
+        const pending = review(chosen, seen, ctx.localPort);
         if (pending.needs.includes('interface')) {
           return {
             state: !seen.length || chosen.interface ? 'blocked' : 'authorization-required',
@@ -192,8 +196,9 @@ export default recipeAdapter({
         if (id !== 'interface' && id !== 'firewall') throw effectError('invalid_input', 'Unknown LAN choice');
         const chosen = await choice(ctx);
         const seen = await inventory(ctx);
-        if (!seen.some(row => row.address === value) ||
-            (id === 'firewall' && chosen.interface !== value)) {
+        const valid = id === 'interface' ? seen.some(row => row.address === value)
+          : seen.some(row => row.address === chosen.interface) && approvalValue(chosen.interface, ctx.localPort) === value;
+        if (!valid) {
           throw effectError('candidate_stale', 'Recheck the observed LAN interfaces and approve the current listener scope');
         }
         return { state: 'complete', nextAction: null };
@@ -202,7 +207,7 @@ export default recipeAdapter({
       async plan(ctx, request) {
         platformOf(ctx);
         if (!definition.supportedKinds.includes(request?.usage?.kind)) return base.plan(ctx, request); // an undeclared kind is unsupported before any setup is asked for
-        const chosen = await choice(ctx), pending = review(chosen, await inventory(ctx));
+        const chosen = await choice(ctx), pending = review(chosen, await inventory(ctx), ctx.localPort);
         if (pending.needs.length) throw effectError('setup_required', `${pending.why} Provide the ${pending.needs[0]} input, then ask the catalog again.`);
         const planned = await base.plan(ctx, request);
         // The exact choice is part of what is approved: another interface or confirmation is another plan.
@@ -211,7 +216,7 @@ export default recipeAdapter({
 
       /** What the session engine needs from this adapter's configuration: the exact listener scope the owner approved. */
       async hostChoices(ctx) {
-        const chosen = await choice(ctx), pending = review(chosen, await inventory(ctx));
+        const chosen = await choice(ctx), pending = review(chosen, await inventory(ctx), ctx.localPort);
         if (pending.needs.length) throw effectError('setup_required', `${pending.why} Provide the ${pending.needs[0]} input, then ask the catalog again.`);
         return { bindAddresses: [chosen.interface], firewallApproved: true };
       },

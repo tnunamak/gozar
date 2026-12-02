@@ -77,6 +77,26 @@ async function withRecoveryCleanup(t, body, base=process.env.GOZAR_TEST_TMPDIR ?
  if(failed)throw primary;
 }
 
+test('a failed recovery close retains evidence and reports both failures',async t=>{
+ const parent=await mkdtemp(join(tmpdir(),'gozar-close-failure-'));
+ t.after(()=>rm(parent,{recursive:true,force:true}));
+ const primary=new Error('fixture body failed'),closeError=new Error('fixture close failed');
+ let home,registryCleanups=0;
+ await assert.rejects(withRecoveryCleanup(t,async owned=>{
+  home=owned.home;
+  owned.api({closeRoute:async()=>{throw closeError;}});
+  owned.registry({cleanup:async()=>{registryCleanups++;}});
+  await owned.capture(Promise.resolve({handle:{kind:'session',id:'fixture',generation:1}}));
+  throw primary;
+ },parent),error=>{
+  assert.ok(error instanceof AggregateError);
+  assert.deepEqual(error.errors,[primary,closeError]);
+  return true;
+ });
+ assert.equal(registryCleanups,0);
+ assert.equal((await stat(home)).isDirectory(),true);
+});
+
 test('recovery cleanup preserves caller scratch parent mode and contents', async t=>{
  const parent=await mkdtemp(join(tmpdir(),'gozar-shared-recovery-'));
  t.after(()=>rm(parent,{recursive:true,force:true}));

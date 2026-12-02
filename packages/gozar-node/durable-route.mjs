@@ -820,9 +820,9 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
     return { removed: true, providerRemoved, cleanupDebt: null };
   };
   const keep = async (reason, providerRemoved = false) => {
-    if (suspend) throw refuse(reason === 'address_changed' ? reason : 'uncertain', `Cannot suspend: ${reason}; the rule was left in place`);
     const cleanupDebt = { reason, port: pin?.port ?? null };
     await save(dir, { ...record, cleanupDebt });
+    if (suspend) throw refuse(reason === 'address_changed' ? reason : 'uncertain', `Cannot suspend: ${reason}; the rule was left in place`);
     return { removed: false, providerRemoved, cleanupDebt };
   };
   if (!pin) return keep('missing-ownership-receipt');

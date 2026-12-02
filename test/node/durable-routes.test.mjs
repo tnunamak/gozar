@@ -340,12 +340,16 @@ test('6. restart with an omitted origin uses the recorded pin; a conflicting ori
 
 test('7. a saved lost record is restored only at the pinned origin and never re-allocated unpinned', async t => {
   const w = await world(t, { funnelPorts: [8443, 10000] });
-  await w.ensure();
+  await w.ensure({ operationId: 'original-operation' });
   w.edit(state => { state.config = {}; });
   assert.equal((await w.run('status', {})).result.routes[0].state, 'lost');
-  const restored = await w.run('ensure', w.request);
+  const restored = await w.run('ensure', { ...w.request, operationId: 'restoring-operation' });
   assert.equal(restored.result.route.state, 'usable');
   assert.equal(restored.result.route.origin, w.origin);
+  const restoredRecord = await w.record();
+  assert.equal(restoredRecord.generation, 2);
+  assert.equal(restoredRecord.operationId, 'restoring-operation');
+  assert.equal(restoredRecord.receipt.operationId, 'restoring-operation');
   // Lost again, and another program now holds the pinned port: refused, not moved to 10000.
   w.edit(state => { state.config = {}; foreignRule(8443, 'http://127.0.0.1:9')(state); });
   assert.equal((await w.run('ensure', w.request)).error.code, 'uncertain');
@@ -1321,6 +1325,9 @@ test('34. S1 suspend deletes only its exact receipt with CAS; foreign edits and 
       assert.equal(w.writes().length, writes + 1);
     } else {
       assert.equal(reply.error?.code, scenario.startsWith('identity') ? 'address_changed' : 'uncertain', JSON.stringify(reply));
+      if (scenario.endsWith('race')) assert.deepEqual((await w.record()).cleanupDebt, {
+        reason: scenario.startsWith('identity') ? 'address_changed' : 'rule-changed', port: 8443,
+      });
       assert.equal(w.writes().length, writes);
       if (!scenario.endsWith('race')) assert.deepEqual(w.state.config, before);
       if (scenario === 'race') assert.deepEqual(w.state.config.Web[`${dnsName}:8443`], listener('http://127.0.0.1:9'));

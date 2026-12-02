@@ -23,6 +23,8 @@ import {disposeTestingRouteHosts} from './attached-route.mjs';
 
 export { createReadContext };
 
+const syntheticFact = () => ({ id: 'gozar-testing-effects', label: 'Fixture evidence', value: 'Synthetic provider effects and isolated local transport; real provider acceptance is unverified.', known: true, group: 'proof', affectsConsent: false, source: '@tnunamak/gozar/testing', asOf: null });
+
 /** Explicit fixture effects for the shipped trusted adapters. No ambient switch enables this. */
 export async function createTestingGozar({effects,...options}={}){
   if(!Array.isArray(effects))throw gozarError('invalid_input','Testing effects must be an explicit mapping array');
@@ -38,11 +40,11 @@ export async function createTestingGozar({effects,...options}={}){
     try{const result=await handler(structuredClone(request.input),{signal:abort.signal,fixture:true});event.state='completed';return structuredClone(result);}
     catch{event.state='failed';throw gozarError('provider_unavailable','The testing effect failed');}
   };
-  const {manifest,root,secretBackend,hostCapabilities,identity,acknowledgeOrigin,originAckTimeoutMs,runtimeModules,detectionTtlMs,registryLineage}=options;
-  const api=createCoreRouteApi({manifest,root,secretBackend,hostCapabilities,identity,acknowledgeOrigin,originAckTimeoutMs,runtimeModules,detectionTtlMs,registryLineage,dispatchEffect,
+  const {manifest,root,secretBackend,hostCapabilities,identity,acknowledgeOrigin,originAckTimeoutMs,runtimeModules,detectionTtlMs,registryLineage,socketDirectory}=options;
+  const api=createCoreRouteApi({manifest,root,secretBackend,hostCapabilities,identity,acknowledgeOrigin,originAckTimeoutMs,runtimeModules,detectionTtlMs,registryLineage,socketDirectory,dispatchEffect,
     verify:request=>verification(request,{fetch:testingFetch(dispatchEffect)})});
   const gozar={...api};
-  const mark=value=>{const copy=structuredClone(value);copy.facts??=[];copy.facts.push({id:'gozar-testing-effects',label:'Fixture evidence',value:'Synthetic provider effects and isolated local transport; real provider acceptance is unverified.',known:true,group:'proof',affectsConsent:false,source:'@tnunamak/gozar/testing',asOf:null});return copy;};
+  const mark=value=>{const copy=structuredClone(value);copy.facts??=[];copy.facts.push(syntheticFact());return copy;};
   gozar.catalogRoutes=async request=>{const result=await api.catalogRoutes(request);return {...result,candidates:result.candidates.map(mark)};};
   gozar.listProviders=async request=>{const result=await api.listProviders(request);return {...result,providers:result.providers.map(mark)};};
   const keyOf=(home,handle)=>JSON.stringify([home,handle.kind,handle.id,handle.generation]);
@@ -103,7 +105,8 @@ export function fakeRouteScenarios({ target = '127.0.0.1:18765', now = Date.pars
     const route = kind === 'durable' ? projectDurable({ state: verified ? 'usable' : 'unverified', origin, target, verification: { status: verified ? 'verified' : 'unverified', checkedAt, validUntil: expiry,subject }, expiresAt: expiry }, options)
       : kind === 'attached' ? projectAttached({ state: verified ? 'usable' : 'unverified', origin, target, properties, checkedAtMs: now,proofSubject:subject, expiresAt: expiry }, options)
       : projectSession({proofSubject:subject,snapshot: { phase: verified ? 'published-ready' : 'candidate-ready', candidate: origin, published: verified ? origin : null, target, expiresAt: expiry, checkedAtMs: now } }, options);
-    return enrichRoute({ ...route, cleanup: { state: state === 'cleanup-unconfirmed' ? 'unconfirmed' : 'none' } }, { target, expiresAt: expiry, validUntil: expiry, now });
+    return enrichRoute({ ...route, cleanup: { state: state === 'cleanup-unconfirmed' ? 'unconfirmed' : 'none' } },
+      { target, expiresAt: expiry, validUntil: expiry, now, facts: [syntheticFact()] });
   }));
 }
 
@@ -215,7 +218,10 @@ export default {
     }
     return receiptOf(ctx, plan, plan.origin ?? 'https://' + definition.id + '.example.invalid');
   },
-  async observe(ctx, request) { return { present: false, resourceKey: definition.id + ':' + sha({ target: request.target }).slice(0, 16), identity: null, revision: null }; },
+  async observe(ctx, request) {
+    const resourceKey = definition.id + ':' + sha({ target: request.target }).slice(0, 16);
+    return { present: servers.has(resourceKey), resourceKey, identity: null, revision: null };
+  },
   async verify(ctx, receipt) { mark('proof'); return ctx.verifyChallenge(receipt?.readback?.origin ?? receipt?.origin ?? '', receipt?.readback?.target ?? ''); },
   async remove(ctx,receipt) { mark('stop');
     const handle = receipt?.readback?.ownedHandle;

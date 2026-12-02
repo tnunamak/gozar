@@ -2,7 +2,7 @@
 
 SPDX-License-Identifier: Apache-2.0
 
-Give a local service an HTTPS address a remote client can reach, or a private route inside your Tailscale network. Gozar can use Tailscale Funnel, Tailscale Serve, localhost.run, your own HTTPS proxy, or a selected LAN interface.
+Give a local service an HTTPS address a remote client can reach, or a private route on your tailnet or LAN. Gozar supports Tailscale Funnel and Serve, localhost.run, tunnl.gg, ngrok HTTPS, Cloudflare named tunnels, your own HTTPS proxy, and a selected LAN interface.
 
 **Will it fit your app?** You need Linux or macOS with Node.js 22.13 or newer, a local service on a port you choose, and a client that reaches it over the internet, your tailnet or your LAN. Windows is not supported: every route answers `unsupported`. Gozar adds no authentication to your app.
 
@@ -14,7 +14,7 @@ npx --package=@tnunamak/gozar@0.5.11 gozar demo-server --port 18765
 
 Then, in a second terminal, run the [route example](#route-by-requirement) (replace `18765` with your own service's port). It asks the catalog for a route that meets the app's requirements (`reach: 'internet'`, `'tailnet'` or `'lan'`), shows the chosen provider's disclosure and the exact local target, and creates the route only after you approve it. Every provider, including the temporary localhost.run, tunnl.gg, LAN and Tailscale sessions, runs on the same session runtime. A provider that needs setup reports it in the catalog; it is never reported as unable to start. Only share an address once Gozar verifies it; the address can change or expire. **Gozar does not add authentication to your app.** The route checks do not test your app's sign-in or requests. For your own HTTPS address, you keep responsibility for the proxy, DNS, TLS and their cleanup.
 
-There are three paths. **A quick session:** a route request with `usage: { kind: 'session' }`, a temporary address that lasts 15 minutes in the example. **A persistent service:** a [service route](#keep-an-existing-service-address) behind your own HTTPS proxy, with no expiry. **Gozar inside an app:** [Route by requirement](#route-by-requirement), where the app states what it needs and Gozar lists the providers that meet it. MCP is supported, but not required.
+Use a [session](#share-a-local-service) for a temporary address or an [attached route](#embed-gozar-in-your-app) that lives while your app runs. A [durable route](docs/service-routes.md#durable-routes-gozar-owned) keeps a Gozar-managed Tailscale address across restarts. A [service route](#keep-an-existing-service-address) tracks an address behind your own HTTPS proxy. Apps can request any supported [route by requirement](#route-by-requirement), with or without MCP.
 
 ## Install
 
@@ -38,11 +38,11 @@ The examples below use npx with an explicit package, so they do not require a gl
 
 The npm package includes the compiled WASM core and JavaScript bindings. You do not need Rust or wasm-bindgen to use it.
 
-Providers have their own prerequisites: localhost.run needs OpenSSH; Tailscale needs a signed-in client and permission for the selected route.
+localhost.run needs OpenSSH. tunnl.gg needs `ssh`, `ssh-keygen`, and a registered installation key. Tailscale needs a signed-in client with permission for the selected route. Cloudflare named tunnels need `cloudflared` and `bash` on PATH.
 
 ## Share a local service
 
-Start your own service on port 3000 and request a session route for it with the [route example](#route-by-requirement), or with `npx --package=@tnunamak/gozar@0.5.11 gozar ensure --query-file FILE` and `npx --package=@tnunamak/gozar@0.5.11 gozar expose --query-file FILE --approval-file FILE` (see the command table there). Review the displayed provider and exact local target. Approve only the route you want. localhost.run, tunnl.gg and the ngrok HTTPS edge terminate TLS and can read your traffic; for sensitive data, use Tailscale Funnel, which ends TLS on this computer, or your own proxy. Gozar allocates the route when its provider is ready, announces the exact address to the host, waits for the host's exact acknowledgment where the host declared one, and checks only that address before publishing it; outside-client verification can require additional setup.
+Start your service on port 3000 and request a session with the [route example](#route-by-requirement) or with `npx --package=@tnunamak/gozar@0.5.11 gozar expose --query-file FILE --approval-file FILE`. Review the displayed provider and exact local target before approving. localhost.run, tunnl.gg and the ngrok HTTPS edge terminate TLS and can read your traffic. Tailscale Funnel terminates TLS on this computer. Gozar allocates the route when its provider is ready, announces the exact address to the host, waits for acknowledgment if the host requires it, and checks that address before publishing it. Outside-client verification can require additional setup.
 
 ```sh
 npx --package=@tnunamak/gozar@0.5.11 gozar status --port 3000
@@ -62,7 +62,7 @@ npx --package=@tnunamak/gozar@0.5.11 gozar stop --port 3000
 | LAN | Selected local network | Explicit non-loopback interface and firewall approval. **HTTP only**; not a public HTTPS route. |
 | Your HTTPS proxy | Clients that reach your configured proxy | You own DNS, TLS, reverse proxy, service uptime and cleanup. Gozar verifies the route, but does not deploy your proxy. |
 | ngrok HTTPS edge | Public internet | **Attached routes only** (the route lives while your app runs). Needs the optional `@ngrok/ngrok` package, an agent authtoken and the assigned development domain or another domain your plan permits. The edge can read traffic. Saved inputs establish presence, not account validity or verified routing. |
-| Cloudflare named tunnel | Public internet | Attached connector. Managed setup uses a scoped API token to provision an owned tunnel and hostname. Existing-tunnel setup uses its run token, HTTPS origin and local gate port. The edge can read traffic. Stopping a route keeps the remote tunnel/DNS/token; setup cleanup is separate, and DNS removal is an owner step. |
+| Cloudflare named tunnel | Public internet | Attached connector with `cloudflared` and `bash` on PATH. Managed setup uses a scoped API token to provision an owned tunnel and hostname. Existing-tunnel setup uses its run token, HTTPS origin and local gate port. The edge can read traffic. Stopping a route keeps the remote tunnel, DNS and token. Setup cleanup is separate, and the owner removes DNS records. |
 | ngrok TLS and TCP passthrough | Detect-only in 0.5 | Raw execution is deferred so the HTTP(S) embedding contract ships together. Local detection does not establish account permission. |
 
 `docs/providers.md` lists every provider the registry ships, with its reach, address stability and cost. Use `gozar catalog --query-file FILE --json` to inspect candidates before making changes. A visible candidate does not prove login, permission, correct routing, client reachability or address stability. For a long-running origin that Gozar must not manage, use [service routes](docs/service-routes.md). For a Tailscale origin that Gozar creates and keeps fixed across restarts, use [durable routes](docs/service-routes.md#durable-routes-gozar-owned).
@@ -267,6 +267,10 @@ handle only to the trusted host. Setup requires the provider, current revision
 and the offered action's setup approval. Use persisted configuration drafts for
 editing or rotation while an older runtime is retained. Inventory polling can be cold or stale and never probes; request `refresh: true` when you need a fresh provider observation. See [polling reads](docs/embedding-contract.md#cached-polling-reads-052).
 
+For an action with a `step`, use `runSetupAction` to start or advance the approved operation, `readSetupOperation` to see its current step, and `cancelSetupOperation` to stop or reconcile it. See [provider setup](docs/design/provider-setup.md).
+
+Use `@tnunamak/gozar/testing` to exercise your integration with synthetic providers and local effects. See [testing effects](docs/testing-effects.md).
+
 Recatalog the exact query before starting. Show the selected candidate's complete
 `consent` snapshot: `{scope,consentFactsDigest,facts,disclosures}`. Show every
 consent fact and typed disclosure; a display-only fact does not grant authority.
@@ -305,6 +309,68 @@ credential backend and host capabilities.
 and is rejected with `invalid_input`. See [proof and cleanup boundaries](docs/proof-and-cleanup-0.4.md)
 before treating older helper evidence as structured route verification.
 
+### Host configuration and extensions
+
+Catalog and route responses use schemaVersion 2; requests still use 1. Read
+`candidate.availability[usage.kind]` before offering an executable choice:
+`detect-only` means Gozar can inspect it but cannot create it. Prerequisites carry
+observed states and fixes independently of setup and route proof.
+
+Render `candidate.configuration.inputRequirements` generically. Its `values` are non-secret
+read-back; `credentials` reports presence only. Use the same factory's
+`storeSecret({home,owner,providerId,inputId,scopeId,expectedConfigurationRevision,bytes})`
+and send its returned handle to the approved, revision-bound `runSetupAction`.
+Use draftId for staged edits while a runtime retains applied configuration.
+
+Render `facts` by group and show every `affectsConsent` row before approval. New
+facts require no app changes. Unknown rows include a reason; `needs-provider-call`
+never means false. Compute with typed reach, traffic, address, cost, availability,
+prerequisites and proof; use fact rows for additional display details.
+
+Route views include `routeState`, verification checks/time/expiry, route expiry,
+recorded host configuration, cleanup state and actions. Expiry can be explicitly
+unknown. A detected address is not a verified route. See the
+[migration guide](docs/migration-0.4.md) and the shipped
+[remote access example](examples/remote-access-screen.mjs), which accepts exactly
+`--fakes` or `--detect` and never creates a real route.
+
+
+Configure one choice with descriptor prompts before opening it:
+
+```sh
+./node_modules/.bin/gozar configure --query-file query.json --provider-id ID --json
+```
+
+This project-local command requires an installed package; no global executable is assumed.
+Secret terminal input is hidden and stored by Gozar. No provider credential belongs in argv,
+an environment variable, an approval file or a support transcript. `configure`
+collects inputs and does not open a route. The explicit-action alternative is
+`gozar setup ACTION_ID --prompt --query-file query.json --provider-id ID --approval-file approval.json`.
+See [the opt-in operator walk](docs/live-provider-walk.md) for the stored-credential
+HTTPS flow and cleanup responsibilities.
+
+A trusted extension loads through `createGozar({manifest, root})`. A manifest has
+`providers: [{id, module, definition}]`, with files below `root/providers/`.
+Definitions carry open facts and input requirements derived from setup actions.
+The module implements the [adapter contract](packages/gozar-node/adapter-contract.d.ts).
+An optional `prepareProof` supplies an attempt-bound proof session and protocol
+address schemes; this requires no provider branch in core or renderer. CLI route
+commands accept `--registry-file FILE [--registry-root DIR]` for the same seam.
+Modules execute with the host's authority; load only trusted code.
+
+The installed fixture command creates a random extension using only package
+exports, collects a fake credential through CLI prompts, runs a non-HTTP nonce
+proof and checks forwarding, status, idempotent stop and independent cleanup:
+
+```sh
+node node_modules/@tnunamak/gozar/examples/provider-lifecycle-fixture.mjs
+```
+
+Its JSON reports events, facts, input requirements and the observed resource
+ledger. It uses no provider service or real credential. Raw TCP/TLS proof establishes
+initial transport to Gozar's boundary, not application identity or login. Status
+retains the original proof time/expiry when safe reproof is unavailable.
+
 ## Try the echo server
 
 Start the echo server (`gozar demo-server --port 18765`) and expose it with the [route example](#route-by-requirement). Once Gozar verifies the route, connect an MCP client to its `/mcp` URL. The demo has no application authentication: call its `echo` tool with `{"echo":"hello"}`, and it returns your text and an instance nonce. To end the route:
@@ -319,7 +385,7 @@ Press Ctrl+C to stop the demo server. The demo is not a safe template for a real
 
 To inspect available providers without creating anything, ask the catalog with the same request an `expose` would use (`gozar catalog --query-file FILE --json`). Set `reach` to `internet` for a hosted client, `tailnet` for an authorized Tailscale client, or `lan` for a client on a local network. The catalog lists every candidate with its eligibility, its disclosure and any setup step still needed; ordering follows the user's provider preference (`gozar preference`).
 
-tunnl.gg needs OpenSSH (`ssh` and `ssh-keygen`). Gozar creates an Ed25519 identity under its home directory (`GOZAR_HOME`, or `~/.local/state/gozar`) on first approved use and reuses it for later sessions. Register that key with a free tunnl.gg account for stable mode; Gozar does not enroll it automatically. Keys that already had a stable URL before November 19, 2026 are exempt only until December 1, 2026. A relay host-key change can rotate the URL. See the [provider policy](https://tunnl.gg/stable-urls). Anonymous random URLs are a different mode and are not used by this connector. The key-bound relay permits one active route per installation key. Gozar refuses a second start that uses the same key and reports the holding port and its stop command. Retry after that session has stopped and its owned process cleanup is confirmed; Gozar does not queue the start. Gozar coordinates sessions in the same home. If you copy the key into another home, those processes cannot coordinate and a new route can interrupt the existing one. An announced address change withdraws this route.
+tunnl.gg needs OpenSSH (`ssh` and `ssh-keygen`). Gozar creates an Ed25519 identity under its home directory (`GOZAR_HOME`, or `~/.local/state/gozar`) on first approved use and reuses it for later sessions. Register that key with a free tunnl.gg account for stable mode; Gozar does not enroll it automatically. A relay host-key change can rotate the URL. See the [provider policy](https://tunnl.gg/stable-urls). Anonymous random URLs are a different mode and are not used by this connector. The key-bound relay permits one active route per installation key. Gozar refuses a second start that uses the same key and reports the holding port and its stop command. Retry after that session has stopped and its owned process cleanup is confirmed; Gozar does not queue the start. Gozar coordinates sessions in the same home. If you copy the key into another home, those processes cannot coordinate and a new route can interrupt the existing one. An announced address change withdraws this route.
 
 For your own HTTPS proxy, register a [service route](#keep-an-existing-service-address). A temporary session through an external origin is no longer a separate command.
 
@@ -390,72 +456,12 @@ Gozar uses a Rust planning core compiled to WASM, a Node.js process to perform e
 ```sh
 cargo test -p gozar-core
 cargo build -p gozar-core --bin gozar-core-json
+npm ci
 node --test --test-concurrency=2 test/adapters/*.test.mjs test/e2e/*.test.mjs test/node/*.test.mjs
 node crates/gozar-core/tests/golden.cjs
 node crates/gozar-core/tests/operational-golden.mjs
 node crates/gozar-core/tests/public-relay-golden.mjs
+node crates/gozar-core/tests/shared-hooks-golden.mjs
 ```
 
 The [live provider harness](harness/README.md) checks a real MCP call, streaming and cleanup. These development tools are not required for npm use.
-
-### Embedding state (0.4)
-
-Catalog and route responses use schemaVersion 2; requests still use 1. Read
-`candidate.availability[usage.kind]` before offering an executable choice:
-`detect-only` means Gozar can inspect it but cannot create it. Prerequisites carry
-observed states and fixes independently of setup and route proof.
-
-Render `candidate.configuration.inputRequirements` generically. Its `values` are non-secret
-read-back; `credentials` reports presence only. Use the same factory's
-`storeSecret({home,owner,providerId,inputId,scopeId,expectedConfigurationRevision,bytes})`
-and send its returned handle to the approved, revision-bound `runSetupAction`.
-Use draftId for staged edits while a runtime retains applied configuration.
-
-Render `facts` by group and show every `affectsConsent` row before approval. New
-facts require no app changes. Unknown rows include a reason; `needs-provider-call`
-never means false. Compute with typed reach, traffic, address, cost, availability,
-prerequisites and proof; use fact rows for additional display details.
-
-Route views include `routeState`, verification checks/time/expiry, route expiry,
-recorded host configuration, cleanup state and actions. Expiry can be explicitly
-unknown. A detected address is not a verified route. See the
-[migration guide](docs/migration-0.4.md) and the shipped
-[remote access example](examples/remote-access-screen.mjs), which accepts exactly
-`--fakes` or `--detect` and never creates a real route.
-
-
-Configure one choice with descriptor prompts before opening it:
-
-```sh
-./node_modules/.bin/gozar configure --query-file query.json --provider-id ID --json
-```
-
-This project-local command requires an installed package; no global executable is assumed.
-Secret terminal input is hidden and stored by Gozar. No provider credential belongs in argv,
-an environment variable, an approval file or a support transcript. `configure`
-collects inputs and does not open a route. The explicit-action alternative is
-`gozar setup ACTION_ID --prompt --query-file query.json --provider-id ID --approval-file approval.json`.
-See [the opt-in operator walk](docs/live-provider-walk.md) for the stored-credential
-HTTPS flow and cleanup responsibilities.
-
-A trusted extension loads through `createGozar({manifest, root})`. A manifest has
-`providers: [{id, module, definition}]`, with files below `root/providers/`.
-Definitions carry open facts and input requirements derived from setup actions.
-The module implements the [adapter contract](packages/gozar-node/adapter-contract.d.ts).
-An optional `prepareProof` supplies an attempt-bound proof session and protocol
-address schemes; this requires no provider branch in core or renderer. CLI route
-commands accept `--registry-file FILE [--registry-root DIR]` for the same seam.
-Modules execute with the host's authority; load only trusted code.
-
-The installed fixture command creates a random extension using only package
-exports, collects a fake credential through CLI prompts, runs a non-HTTP nonce
-proof and checks forwarding, status, idempotent stop and independent cleanup:
-
-```sh
-node node_modules/@tnunamak/gozar/examples/provider-lifecycle-fixture.mjs
-```
-
-Its JSON reports events, facts, input requirements and the observed resource
-ledger. It uses no provider service or real credential. Raw TCP/TLS proof establishes
-initial transport to Gozar's boundary, not application identity or login. Status
-retains the original proof time/expiry when safe reproof is unavailable.

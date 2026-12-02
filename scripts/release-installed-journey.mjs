@@ -200,6 +200,10 @@ export function installedStepFailed(result){
   result.drainTimedOut||result.cleanup?.state==='unconfirmed');
 }
 
+export function completeFixtureScreen(screen){
+ return typeof screen==='string'&&screen.startsWith('Remote access\n')&&
+  /^Host inputs: [^\r\n]+/m.test(screen)&&/^Choice: [^\S\r\n]*\S/m.test(screen);
+}
 export function completeFixtureLifecycle(lifecycle){
  return lifecycle?.fixtureOnly===true&&typeof lifecycle.providerId==='string'&&lifecycle.providerId.startsWith('fixture-')&&
   lifecycle.proof?.status==='verified'&&lifecycle.cleanup?.state==='confirmed'&&
@@ -257,7 +261,7 @@ export async function runInstalledJourney(input,{run=runProcess}={}){
   report.members=[...members].map(([path,body])=>({path,sha256:digest(body),bytes:body.length}));
   report.optionalDependenciesAbsent=optionalNames;
   const screen=await step('screen',process.execPath,[join(installed,'examples/remote-access-screen.mjs'),'--fakes']);
-  if(!screen.startsWith('Remote access\n')||!screen.includes('Host inputs:')||!screen.includes('Choice:'))throw new Error('Unknown screen outcome');
+  if(!completeFixtureScreen(screen))throw new Error('Unknown screen outcome');
   const raw=await step('lifecycle',process.execPath,[join(installed,'examples/provider-lifecycle-fixture.mjs')]);
   const lifecycle=JSON.parse(raw);report.lifecycle=lifecycle;await save();
   if(!completeFixtureLifecycle(lifecycle))throw new Error('Unknown or incomplete lifecycle outcome; cleanup debt retained');

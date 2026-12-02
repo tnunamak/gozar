@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile,writeFile,stat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
-import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {compileTypes} from './type-compiler.mjs';
 import {createEmbeddingServices} from '../../packages/gozar-node/embedding-services.mjs';
 import {bundledLineage,PUBLISHED_REGISTRY_IDS} from '../../packages/gozar-node/registry-lineage.mjs';
 import {createRouteApi} from '../../packages/gozar-node/route-api.mjs';
@@ -329,7 +329,6 @@ test('public inventory preserves unavailable earlier setup recovery details',asy
 });
 
 test('public recovery declarations enforce the request and both inventory branches',async t=>{
- const compiler=process.env.GOZAR_TSC||'tsc';
  const home=await mkdtemp(join(homedir(),'.tmp','g-upgrade-types-'));
  t.after(()=>rm(home,{recursive:true,force:true}));
  const consumer=join(home,'consumer.mts');
@@ -359,12 +358,9 @@ function project(row:ProviderInventory,error:GozarThrownError){
 const arbitrary:ConfigurationMigrationReason='fixture-not-a-migration-reason';
 void [result,project,arbitrary];
 `);
- await new Promise((resolve,reject)=>execFile(compiler,
+ await compileTypes(
   ['--strict','--noEmit','--skipLibCheck','--module','NodeNext','--moduleResolution','NodeNext',consumer],
-  {timeout:15_000},(error,stdout,stderr)=>error?reject(new Error(String(stdout)+String(stderr),{cause:error})):resolve())).catch(error=>{
-   if(error.cause?.code==='ENOENT')return t.skip('TypeScript compiler is not installed');
-   throw error;
-  });
+  {timeout:15_000});
 });
 
 test('earlier draft cleanup also removes default-store draft-owned files',async t=>{

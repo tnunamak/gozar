@@ -34,7 +34,16 @@ export default async function () {
   const run = async ({ wait = 'verified', ...deps } = {}) => openSessionRoute(await approve(wait), { adapters: [stubAdapter('stub-b')], redeem: tokens.redeem, consentBinding: tokens.consentBinding, platform: 'linux',
     readContext, controllerModule: module, leaseExpiryMs: 1500, heartbeatMs: 200, startTimeoutMs: 30_000, ...deps });
   const directory = join(home, `port-${port}`);
-  const controller = async () => { const identity = JSON.parse(await readFile(join(directory, 'control.json'), 'utf8').catch(() => 'null')); return identity; };
+  let lastIdentity = null;
+  const controller = async () => {
+    try {
+      const identity = JSON.parse(await readFile(join(directory, 'control.json'), 'utf8'));
+      if (Number.isSafeInteger(identity?.pid) && identity.pid > 0 && typeof identity.startIdentity === 'string' && identity.startIdentity) {
+        lastIdentity = identity;
+      }
+    } catch { /* A missing or incomplete record does not discard the previously observed process identity. */ }
+    return lastIdentity;
+  };
   const alive = async () => { const identity = await controller(); return Boolean(identity?.pid) && await processIdentity(identity.pid) === identity.startIdentity; };
   t.after(async () => { const identity = await controller(); if (identity?.pid && await processIdentity(identity.pid) === identity.startIdentity) { try { process.kill(identity.pid, 'SIGKILL'); } catch { /* gone */ } } });
   return { home, run, approve, directory, alive, controller };

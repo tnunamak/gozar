@@ -245,6 +245,32 @@ test('expose of an attached route is held by the CLI process: stdin closing ends
   assert.ok(after.code === 'route_not_found' || after.state === 'released', 'the route is gone after the lease ends');
 });
 
+test('attached expose exits unsuccessfully when stdin closes and removal is unconfirmed', async () => {
+  const view = { handle: { kind: 'attached', id: 'fixture', generation: 1 } };
+  const home = world.root;
+  const query = fixtures.valid.find(item => item.shape === 'Query').value;
+  const queryFile = await privateFile(join(home, 'cleanup-query.json'), { ...query, home });
+  const approvalFile = await privateFile(join(home, 'cleanup-approval.json'), {
+    kind: 'route', candidateToken: 'fixture', disclosureRevision: 'fixture', consentFactsDigest: 'fixture',
+  });
+  const lines = [], errors = [];
+  const stdin = new PassThrough();
+  const api = {
+    expose: async () => view,
+    closeRoute: async request => {
+      assert.deepEqual(request, { home, handle: view.handle, mode: 'remove' });
+      return { ...view, cleanup: { state: 'unconfirmed' } };
+    },
+  };
+  const code = await routeMain(['expose', '--query-file', queryFile, '--approval-file', approvalFile, '--json'], {
+    api, stdin, stdout: { write: line => lines.push(line) },
+    stderr: { write: line => { errors.push(line); if (line.includes('Close stdin')) stdin.end(); } },
+  });
+  assert.deepEqual(lines.map(line => JSON.parse(line)), [view]);
+  assert.equal(code, 1);
+  assert.match(errors.join(''), /cleanup.*unconfirmed/i);
+});
+
 test('red: expose without an approval file cannot publish, whatever else is passed', async t => {
   const w = await fakeRegistry(world, t);
   const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });

@@ -112,6 +112,7 @@ export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJ
   if(removeWhileSuspended){
    const afterSuspend=writes;
    const removed=await api.closeRoute({home,handle:suspended.handle,mode:'remove'});
+   assert.equal(removed.state,'released','the immediate public response is terminal');
    assert.equal(removed.cleanup.state,'confirmed');
    assert.equal(removed.published,null);
    assert.deepEqual(removed.handle,route.handle);

@@ -30,6 +30,7 @@ function validate(node, value, defs, path = '$') {
       case 'properties': if (kinds.object(value)) for (const [name, sub] of Object.entries(node.properties)) if (Object.hasOwn(value, name)) errors.push(...validate(sub, value[name], defs, `${path}.${name}`)); break;
       case 'additionalProperties': if (kinds.object(value)) for (const name of Object.keys(value)) if (!Object.hasOwn(node.properties ?? {}, name)) { if (node.additionalProperties === false) errors.push(`${path}: unknown property ${name}`); else errors.push(...validate(node.additionalProperties, value[name], defs, `${path}.${name}`)); } break;
       case 'items': if (Array.isArray(value)) value.forEach((item, i) => errors.push(...validate(node.items, item, defs, `${path}[${i}]`))); break;
+      case 'contains': if (Array.isArray(value) && !value.some(item => validate(node.contains, item, defs, path).length === 0)) errors.push(`${path}: no matching item`); break;
       case 'oneOf': { const hits = node.oneOf.filter(sub => validate(sub, value, defs, path).length === 0).length; if (hits !== 1) errors.push(`${path}: matches ${hits} oneOf branches`); break; }
       case 'anyOf': if (!node.anyOf.some(sub => validate(sub, value, defs, path).length === 0)) errors.push(`${path}: matches no anyOf branch`); break;
       case 'not': if (!validate(node.not, value, defs, path).length) errors.push(`${path}: matches forbidden schema`); break;

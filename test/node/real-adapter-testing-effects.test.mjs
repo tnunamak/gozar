@@ -7,6 +7,9 @@ import {readFile} from 'node:fs/promises';
 import {createTestingGozar} from '@tnunamak/gozar/testing';
 import {scratch,query} from './route-schema-check.mjs';
 async function exercise(t,transport,{buffered=false,processRuntime=false,denyCode,retainOnClose=false,acknowledge=false}={}){
+ const fixtureSecret=processRuntime
+  ? Buffer.from(JSON.stringify({a:'fixture-account',t:'fixture-tunnel',s:'synthetic-canary'})).toString('base64')
+  : 'synthetic-canary';
  let harness;t.after(()=>harness?.close());
  const home=await scratch(t),owner='fixture-owner',ledger=new Map(),acknowledgments=[];let serial=0,allowClose=!retainOnClose;
  const effects=[
@@ -41,7 +44,7 @@ async function exercise(t,transport,{buffered=false,processRuntime=false,denyCod
  const inventory=await api.listProviders({home,owner});const provider=inventory.providers.find(p=>p.transport===transport&&p.availability.attached.state!=='unsupported'&&p.configuration.inputRequirements.some(i=>i.kind==='https-origin')===processRuntime);assert.ok(provider);
  let config=provider.configuration;
  for(const requirement of config.inputRequirements){const action=config.actions.find(a=>a.id===requirement.actionId);let input;
-  if(requirement.secret){const {handle}=await api.storeSecret({home,owner,providerId:provider.providerId,inputId:requirement.id,scopeId:config.scopeId,expectedConfigurationRevision:config.revision,bytes:new TextEncoder().encode('synthetic-canary')});input={secretHandle:handle};}else if(requirement.kind==='text'){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));input={value:String(port)};}else input={value:requirement.kind==='https-origin'?'https://fixture.example.invalid':'fixture.example.invalid'};
+  if(requirement.secret){const {handle}=await api.storeSecret({home,owner,providerId:provider.providerId,inputId:requirement.id,scopeId:config.scopeId,expectedConfigurationRevision:config.revision,bytes:new TextEncoder().encode(fixtureSecret)});input={secretHandle:handle};}else if(requirement.kind==='text'){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));input={value:String(port)};}else input={value:requirement.kind==='https-origin'?'https://fixture.example.invalid':'fixture.example.invalid'};
   config=(await api.runSetupAction({home,owner,providerId:provider.providerId,expectedConfigurationRevision:config.revision,actionId:action.id,...input,approval:{kind:'setup',digest:action.digest,disclosureRevision:action.disclosure.revision,consentFactsDigest:action.consent.consentFactsDigest}})).configuration;
  }
  const q=query({home,owner,operationId:'journaled-before-call',providerId:provider.providerId,usage:{kind:'attached'},target:'127.0.0.1:1',requirements:{reach:provider.reach,transport,payloadAccess:'allow-provider',address:'any',setup:'allow',protocols:[]}});
@@ -66,6 +69,7 @@ async function exercise(t,transport,{buffered=false,processRuntime=false,denyCod
  const replay=await api.expose(request);assert.equal(replay.state,'released',JSON.stringify({state:replay.state,cleanup:replay.cleanup,failure:await readFile(`${home}/attached/${route.handle.id}/failure.json`,'utf8').catch(()=>null)}));assert.equal(serial,1);
  assert.equal((await api.closeRoute({home,handle:route.handle,mode:'remove'})).cleanup.state,'confirmed');
  assert.doesNotMatch(JSON.stringify(harness.events),/synthetic-canary/);
+ assert.equal(JSON.stringify(harness.events).includes(fixtureSecret),false);
  assert.ok(harness.events.some(e=>e.kind==='network'&&e.operation===(transport==='https'?'fetch':'exchange')));
 }
 for(const transport of ['https'])test(`public testing harness runs shipped ${transport} adapter through controller and witnessed proof`,t=>exercise(t,transport));

@@ -180,6 +180,7 @@ test('registered reference survives creator loss: '+retry+' operation='+operatio
     await assert.rejects(lstat(join(directory,'control.sock')),{code:'ENOENT'});
     const again=await trusted.closeRoute({home,owner,handle,mode:'remove'});
     assert.equal(again.cleanup.state,'confirmed');assert.deepEqual(await counts(),ledger);
+    assert.equal(successes,1,'another close does not release the same reference twice');
     await assert.rejects(commit(foreignScope,fd),{code:'configuration_in_use'});
     assert.equal(app.listening,true);assert.equal(foreignApp.listening,true);assert.deepEqual(await counts(),ledger);
   }catch(error){primary=error;}

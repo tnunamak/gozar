@@ -637,7 +637,7 @@
       "https://ngrok.com/privacy"
     ],
     "protocols": {
-      "sse/streamableHttp": "true. the attached controller (packages/gozar-node/attached-route.mjs, runAttachedController) forwards the SDK listener to a gate it runs in front of the app. Before it reports a published origin it runs the same timed-SSE validation as recipe routes (gate.verify with sse) through the public origin. Frames must arrive unbuffered and in order, or the listener is closed and the route fails with verification_failed. Red test: test/adapters/ngrok-attached-validation.test.mjs",
+      "sse/streamableHttp": "The attached controller forwards the SDK listener to a gate in front of the app. When the app requests SSE, the controller checks frame timing and order through the public origin before reporting a published address. A failed check closes the listener and returns verification_failed. Test: test/adapters/ngrok-attached-validation.test.mjs",
       "oauthDcr": "oauthDcr: transport support is conditional on the configured app implementing client registration and authorization. A stable HTTPS origin preserves the configured authority but does not prove live OAuth DCR or application authorization."
     }
   }

@@ -942,17 +942,21 @@
               }
             },
             "candidateToken": {
-              "type": "string"
+              "type": "string",
+              "pattern": ".+"
             }
           }
         },
         {
-          "required": [
-            "candidateToken"
-          ],
           "properties": {
             "candidateToken": {
               "type": "null"
+            }
+          },
+          "not": {
+            "properties": {
+              "eligible": { "const": true },
+              "setup": { "properties": { "state": { "const": "ready" } } }
             }
           }
         }
@@ -1438,6 +1442,18 @@
               ]
             }
           },
+          "anyOf": [
+            { "properties": { "status": { "const": "unverified" } } },
+            {
+              "properties": {
+                "status": { "const": "verified" },
+                "checkedAt": { "type": "string", "pattern": ".+" },
+                "vantage": { "not": { "const": "none" } },
+                "checks": { "not": { "const": [] } },
+                "results": { "contains": { "properties": { "status": { "const": "passed" } } } }
+              }
+            }
+          ],
           "additionalProperties": false
         },
         "limits": {

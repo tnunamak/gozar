@@ -15,9 +15,10 @@ if (rawPath !== sanitizedPath) await writeFile(sanitizedPath, JSON.stringify(req
 assert.ok(request.authorization?.nonceRef && request.authorization.verifierRef && request.challenge?.nonce && request.serviceNonce && request.toolEcho);
 const base = new URL('./', import.meta.url);
 const source = async name => {
-  let text = await readFile(new URL(name, base), 'utf8');
-  text = text.slice(0, text.indexOf("if (process.argv[1]"));
-  return text.split('\n').filter(line => !line.startsWith('import ')).join('\n').replaceAll('export ', '');
+  const text = await readFile(new URL(name, base), 'utf8');
+  const entry = text.search(/^if \(process\.argv\[1\]/m);
+  const body = entry === -1 ? text : text.slice(0, entry);
+  return body.replace(/^import [^\n]*\n/gm, '');
 };
 const script = [
   "import assert from 'node:assert/strict';",
