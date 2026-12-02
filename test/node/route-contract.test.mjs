@@ -201,13 +201,13 @@ async function sourceCodes() {
   return { found, dynamic };
 }
 
-test('the error codes in the source equal the errorNormalization keys', async () => {
+test('source error codes and external transport errors have explicit normalization', async () => {
   const { found, dynamic } = await sourceCodes();
-  const keys = new Set(Object.keys(fixtures.errorNormalization));
+  const literalKeys = Object.entries(fixtures.errorNormalization).filter(([, entry]) => !entry.external).map(([code]) => code);
   const dynamicKeys = Object.entries(fixtures.errorNormalization).filter(([, entry]) => entry.dynamic).map(([code]) => code);
   const unmapped = unmappedCodes([...found], fixtures.errorNormalization, fixtures.frozenErrorCodes);
   assert.deepEqual(unmapped, [], `source codes have no errorNormalization entry and are not frozen: ${unmapped.join(', ')}`);
-  for (const code of keys) if (!found.has(code)) assert.ok(dynamicKeys.includes(code), `errorNormalization.${code} no longer appears in the source`);
+  for (const code of literalKeys) if (!found.has(code)) assert.ok(dynamicKeys.includes(code), `errorNormalization.${code} no longer appears in the source`);
   if (dynamicKeys.length) assert.ok(dynamic, 'dynamic state codes are listed but the source no longer throws refuse(<record>.state)');
 });
 

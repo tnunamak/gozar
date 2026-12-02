@@ -10250,7 +10250,8 @@
     },
     "ETIMEDOUT": {
       "target": "provider_unavailable",
-      "source": "tailscale-localapi.mjs",
+      "source": "Node transport error",
+      "external": true,
       "rule": "owner decision"
     },
     "provider_create_failed": {
