@@ -26,6 +26,7 @@ test('drop1a never overwrites an existing report and still prints the second att
     assert.deepEqual(firstReport.setupActions, []);
     assert.match(firstReport.error, /choose one of the five drop-1 modes/);
     assert.equal(JSON.parse(first.stdout).route, 'fixture-invalid');
+    assert.equal(JSON.parse(first.stdout).error, firstReport.error);
 
     const second = run();
     assert.ifError(second.error);
@@ -36,6 +37,7 @@ test('drop1a never overwrites an existing report and still prints the second att
     assert.equal(secondReport.route, 'fixture-invalid');
     assert.equal(secondReport.result, 'failed');
     assert.deepEqual(secondReport.setupActions, []);
+    assert.equal(secondReport.error, firstReport.error);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

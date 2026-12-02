@@ -83,3 +83,37 @@ test('the stop command a failure prints runs alone from a home with shell metach
   assert.deepEqual(journal.value.owned, {});
   assert.equal(journal.value.snapshot.phase, 'stopped');
 });
+
+test('allow in JSON mode requires explicit approval, even on a TTY', async t => {
+  const { directory } = await fixture(t, {});
+  const tty = 'data:text/javascript,' + encodeURIComponent("Object.defineProperty(process.stdin, 'isTTY', { value: true });");
+  const env = { ...process.env, GOZAR_HOME: directory };
+  const denied = spawnSync(process.execPath, ['--import', tty, cli, 'allow', '--route', 'example', '--json'], {
+    encoding: 'utf8', env, input: 'n\n', timeout: 5000,
+  });
+  assert.ifError(denied.error);
+  assert.equal(denied.status, 1, denied.stdout);
+  assert.match(JSON.parse(denied.stdout).error, /--yes/);
+  const approved = spawnSync(process.execPath, [cli, 'allow', '--route', 'example', '--json', '--yes'], {
+    encoding: 'utf8', env, timeout: 5000,
+  });
+  assert.ifError(approved.error);
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.equal(typeof JSON.parse(approved.stdout).consent, 'string');
+});
+
+test('route-filtered status reports an unreadable home as an inventory error', () => {
+  // The CLI itself is a regular file, so an attempted lookup below that path fails even as root.
+  const env = { ...process.env, GOZAR_HOME: cli };
+  const plain = spawnSync(process.execPath, [cli, 'status', '--json'], { encoding: 'utf8', env, timeout: 5000 });
+  const filtered = spawnSync(process.execPath, [cli, 'status', '--route', 'example', '--json'], { encoding: 'utf8', env, timeout: 5000 });
+  assert.ifError(plain.error);
+  assert.ifError(filtered.error);
+  assert.equal(plain.status, 1, plain.stdout);
+  assert.equal(filtered.status, 1, filtered.stdout);
+  for (const result of [plain, filtered]) {
+    const inventory = JSON.parse(result.stdout);
+    assert.equal(inventory.schemaVersion, 1);
+    assert.equal(typeof inventory.error, 'string');
+  }
+});
