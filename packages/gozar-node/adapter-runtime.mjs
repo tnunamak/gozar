@@ -271,9 +271,11 @@ const toAction = (action, disclosure) => {
 /** Reads `<definition file>`: `{ wraps?, adapter }`. `wraps` names the existing recipe definition it wraps. */
 function readDefinition(location) {
   const url = typeof location === 'string' ? pathToFileURL(location) : location;
-  const file = JSON.parse(readFileSync(url, 'utf8'));
-  const errors = definitionErrors(file.adapter);
-  if (errors.length) throw loadError(file.adapter?.id ?? '(unknown)', `invalid definition: ${errors.join('; ')}`);
+  let file;
+  try { file = JSON.parse(readFileSync(url, 'utf8')); }
+  catch { throw loadError('(unknown)', 'definition is not readable JSON'); }
+  const errors = definitionErrors(file?.adapter);
+  if (errors.length) throw loadError(file?.adapter?.id ?? '(unknown)', `invalid definition: ${errors.join('; ')}`);
   let wrapped = null;
   if (file.wraps) {
     if (!/^(\.\/|(\.\.\/)+)[A-Za-z0-9_.-]+\.definition\.json$/.test(file.wraps)) throw loadError(file.adapter.id, 'wraps must name an adapters/*.definition.json file');
