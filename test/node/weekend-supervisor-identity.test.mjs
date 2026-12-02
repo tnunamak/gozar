@@ -177,9 +177,10 @@ async function configure(api, q, candidate) {
     assert.ok(action?.consent, 'input has a current offered consent');
     let answer;
     if (input.secret) {
+      const token = Buffer.from(JSON.stringify({ a: 'fixture-account', t: 'fixture-tunnel', s: randomUUID() })).toString('base64');
       const stored = await api.storeSecret({ home: q.home, owner: q.owner, providerId, inputId: input.id,
         scopeId: draft.scopeId, expectedConfigurationRevision: draft.configuration.revision,
-        draftId: draft.draftId, bytes: new TextEncoder().encode('synthetic-account-' + randomUUID()) });
+        draftId: draft.draftId, bytes: new TextEncoder().encode(token) });
       answer = { secretHandle: stored.handle };
       draft = await api.readConfigurationDraft({ home: q.home, owner: q.owner, providerId, draftId: draft.draftId });
       action = draft.configuration.actions.find(row => row.id === input.actionId);

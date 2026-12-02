@@ -64,6 +64,31 @@ test('named provider setup actions identify the invalid field independently', as
     assert.deepEqual(cloudflareNamed.setupActions(facts).map(action => action.id), expected);
   }
 });
+test('named tunnel setup refuses input that is not a connector token', async () => {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const setup = value => cloudflareNamed.setup({
+    withSecret: async (_handle, use) => use(new TextEncoder().encode(value)),
+  }, 'token', 'fixture');
+  for (const input of ['plain synthetic input', encode({ a: 'account', t: 'tunnel' })]) {
+    const result = await setup(input);
+    assert.equal(result.state, 'blocked');
+    assert.equal(result.nextAction.id, 'token');
+  }
+  assert.deepEqual(await setup(encode({ a: 'account', t: 'tunnel', s: 'synthetic' })), { state: 'complete', nextAction: null });
+});
+
+test('an unknown named connector observation does not ask the owner to reinstall it', async () => {
+  const values = { token: 'synthetic-placeholder', origin: 'https://fixture.example', 'gate-port': '45443' };
+  const detect = available => cloudflareNamed.detect({ ...context({ values }), dispatchEffect: async () => ({ available }) });
+  const unknown = await detect(null);
+  assert.equal(unknown.state, 'unknown');
+  assert.deepEqual(cloudflareNamed.setupActions(unknown.facts), []);
+  const missing = await detect(false);
+  assert.equal(missing.state, 'action-required');
+  assert.deepEqual(cloudflareNamed.setupActions(missing.facts).map(action => action.id), ['install-connector', 'install-supervisor']);
+  assert.equal((await detect(true)).state, 'ready');
+});
+
 test('LAN does not treat an unavailable interface observation as an empty inventory', async () => {
   const unknown = await lan.detect({ ...context(), observeInterfaces: async () => { throw new Error('fixture observation unavailable'); } });
   assert.equal(unknown.state, 'unknown');
