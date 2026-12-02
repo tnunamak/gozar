@@ -84,7 +84,7 @@ const start = readme.lastIndexOf('```js\n', readme.indexOf(marker)) + 6;
 const snippet = readme.slice(start, readme.indexOf('\n```', start));
 
 const fakePackage = `
-import {appendFileSync} from 'node:fs';
+import {appendFileSync, readFileSync} from 'node:fs';
 const log = (name, arg) => appendFileSync(process.env.FAKE_LOG, JSON.stringify({name, arg}) + '\\n');
 export const catalogRoutes = async query => { log('catalogRoutes', query.owner);
   if (process.env.FAKE_CATALOG === 'fail') throw new Error('catalog down');
@@ -100,6 +100,9 @@ export const listRoutes = async arg => { log('listRoutes', arg.owner);
   return {routes: [{operationId: process.env.FAKE_OPERATION_ID, handle: 'h-1', cleanup: {state}, published: 'https://old.example'}]}; };
 export const expose = async arg => { log('expose', arg);
   if (process.env.FAKE_CATALOG !== 'ready') throw new Error('expose must not run on recovery');
+  const saved = JSON.parse(readFileSync(process.env.HOME + '/.gozar-route-example/demo-route.json', 'utf8'));
+  const intent = JSON.parse(saved.intent);
+  if (saved.operationId !== arg.operationId || intent.owner !== arg.owner || intent.target !== arg.target || intent.home !== arg.home) throw new Error('intent was not saved before expose');
   return {handle: 'fresh-handle', published: 'https://fresh.example.invalid'}; };
 export const watchRoutes = async function* () {};
 export const closeRoute = async arg => { log('closeRoute', arg); return {cleanup: {state: 'confirmed'}}; };

@@ -173,7 +173,7 @@ test('registered reference survives creator loss: '+retry+' operation='+operatio
     await assert.rejects(commit(scope,d),{code:'configuration_in_use'});
     assert.equal(successes,0);assert.deepEqual(await counts(),ledger);
     const released=await trusted.closeRoute({home,owner,handle,mode:'remove'});
-    assert.equal(released.cleanup.state,'confirmed');assert.ok(successes>0);
+    assert.equal(released.cleanup.state,'confirmed');assert.equal(successes,1,'trusted close releases the registered reference once');
     await commit(scope,d);
     // Recorded removal plus exact reference release finalize the controller: no lingering process, socket or route record.
     await until(async()=>alive(controller.pid),gone=>gone===false,Date.now()+10000);
