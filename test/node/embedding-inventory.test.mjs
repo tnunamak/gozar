@@ -132,12 +132,21 @@ test('admitted recipe idle limits agree with inventory while omission remains un
   ['zero',{idleTimeoutMs:0},0,{known:true,value:0}],
   ['unlimited',{idleTimeoutMs:null},null,{known:true,value:null}],
   ['omitted',{},null,{known:false,reason:'not-declared'}],
+  ['native',{idleTimeoutMs:6000},6000,{known:true,value:6000}],
  ];
  const adapters=[];
  for(const [name,fields] of cases){
   const id='idle-'+name;
   const fixture=await fakeRegistry({id,kinds:['durable'],reach:'lan',dir:home});
   const definition=join(fixture.root,fixture.manifest.providers[0].definition);
+  if (name === 'native') {
+   const document=JSON.parse(await readFile(definition,'utf8'));
+   delete document.wraps;
+   Object.assign(document.adapter,fields);
+   await writeFile(definition,JSON.stringify(document));
+   adapters.push(recipeAdapter({definition}));
+   continue;
+  }
   const wrappedFile=join(dirname(definition),'wrapped.definition.json');
   const wrapped=JSON.parse(await readFile(wrappedFile,'utf8'));
   delete wrapped.definition.idleTimeoutMs;

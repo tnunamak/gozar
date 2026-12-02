@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,7 +21,10 @@ test('every adapter fills availability and extensible facts without provider mut
       if (candidate.availability[usage.kind].state === 'detect-only') {
         assert.equal(candidate.setup.state,'detect-only'); assert.equal(candidate.eligible,false); assert.equal(candidate.candidateToken,null);
       }
-      assert.equal(candidate.facts.find(f=>f.id==='entitlement').reason,'needs-provider-call');
+      const entitlement = candidate.facts.find(f=>f.id==='entitlement');
+      assert.equal(entitlement.known,false);
+      assert.equal(entitlement.reason,candidate.providerId==='ngrok-tcp-passthrough'
+        ? 'local-setup-does-not-check-eligibility' : 'needs-provider-call');
     }
   }
 });
@@ -38,12 +42,29 @@ test('fake states cover every admitted kind with expiry, checks and cleanup as d
   const routes=fakeRouteScenarios(); assert.equal(routes.length,12);
   for(const route of routes) {
     assertShape('RouteView',route);
+    assert.ok(route.facts.some(fact=>fact.id==='gozar-testing-effects'&&fact.known&&!fact.affectsConsent));
     if(route.routeState==='verified') {assert.ok(route.verification.checkedAt);assert.equal(route.verification.validUntil.known,true);assert.ok(route.verification.results.every(r=>r.status==='passed'));}
     if(route.routeState==='expired') {assert.equal(route.published,null);assert.equal(route.verification.status,'unverified');}
     if(route.routeState==='cleanup-unconfirmed') assert.equal(route.cleanup.state,'unconfirmed');
   }
   const screen=renderScreen({candidates:[]},routes);
   for(const kind of ['session','attached','durable']) for(const state of ['detected','verified','expired','cleanup-unconfirmed']) assert.ok(screen.includes(`Route: ${kind} ${state}`));
+});
+
+test('a fake provider observes its exact running local listener until removal', async t => {
+  const registry = await fakeRegistry({ id: 'fake-listener-fixture', kinds: ['attached'], reach: 'this-device', transport: 'tcp', proofProtocol: 'echo' });
+  t.after(registry.cleanup);
+  const adapter = (await import(pathToFileURL(join(registry.root, registry.manifest.providers[0].module)).href)).default;
+  const context = { generation: 1 };
+  const request = { target: '127.0.0.1:9', usage: { kind: 'attached' } };
+  const plan = await adapter.plan(context, request);
+  const receipt = await adapter.create(context, plan);
+  try {
+    const observation = await adapter.observe(context, request);
+    assert.equal(observation.present, true);
+    assert.equal(observation.resourceKey, receipt.resourceKey);
+  } finally { await adapter.remove(context, receipt); }
+  assert.equal((await adapter.observe(context, request)).present, false);
 });
 
 test('session proof uses the recorded time, vantage and check results rather than the read clock', () => {

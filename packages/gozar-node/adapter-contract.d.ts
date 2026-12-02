@@ -47,6 +47,8 @@ export type AdapterDefinition = {
   id: string;
   label: string;
   capabilities: Properties;
+  /** Declared idle timeout in milliseconds. Null means no idle timeout. */
+  idleTimeoutMs?: number | null;
   facts?: Fact[];
   availability?: Availability;
   prerequisites?: {id: string; label: string; observation: string; actionId?: string}[];

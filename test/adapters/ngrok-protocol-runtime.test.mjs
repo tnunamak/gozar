@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { runAttachedController, controlAttached } from '../../packages/gozar-node/attached-route.mjs';
 import { createAttachedEffectContext } from '../../packages/gozar-node/adapter-runtime.mjs';
+import { catalogFactsFor } from '../../packages/gozar-node/catalog-facts.mjs';
 import { storeSecret } from '../../packages/gozar-node/secret-store.mjs';
 import { bindSetupValue } from '../../packages/gozar-node/adapter-configuration.mjs';
 import { createNgrokTcpAdapter } from '../../adapters/providers/ngrok-tcp-passthrough/index.mjs';
@@ -34,6 +35,17 @@ const relaySdk = () => {
     opened.push(listener); return listener;
   } };
 };
+
+test('locally configured ngrok TCP leaves provider eligibility unchecked', async () => {
+  const adapter = createNgrokTcpAdapter({ loadSdk: async () => ({ forward: () => assert.fail('detection must not allocate') }) });
+  const detection = await adapter.detect(ctx);
+  assert.equal(detection.state, 'ready');
+  const row = catalogFactsFor({ adapter, facts: detection.facts }).find(fact => fact.id === 'entitlement');
+  assert.equal(row.known, false);
+  assert.equal(row.value, null);
+  assert.equal(row.reason, 'local-setup-does-not-check-eligibility');
+  assert.equal(row.affectsConsent, false);
+});
 
 test('SDK fake carries real TCP proof through the SAME listener and removal is idempotent', async t => {
   const sdk = relaySdk(), adapter = createNgrokTcpAdapter({ loadSdk: async () => sdk });

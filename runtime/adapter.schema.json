@@ -44,6 +44,10 @@
         "needs": {
           "type": "string"
         },
+        "idleTimeoutMs": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
         "byUsage": {
           "description": "For a session or durable usage, the ports and needs line that replace the top-level ones in a candidate and a RouteView of that kind.",
           "type": "object",

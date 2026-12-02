@@ -109,10 +109,10 @@
       },
       {
         "id": "entitlement",
-        "label": "Account entitlement",
+        "label": "Provider eligibility for TCP",
         "value": null,
         "known": false,
-        "reason": "needs-provider-call",
+        "reason": "local-setup-does-not-check-eligibility",
         "group": "account",
         "affectsConsent": false,
         "source": "https://ngrok.com/pricing",

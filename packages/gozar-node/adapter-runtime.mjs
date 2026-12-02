@@ -22,6 +22,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { supportedPlatform } from './platform.mjs';
 import { bindConfiguration } from './adapter-configuration.mjs';
 
+const declaredIdleTimeout = (definition, wrapped) => (wrapped ?? definition).idleTimeoutMs;
+
 // Only declared provider copy and effective inspected properties belong on this surface.
 export function providerPresentation(adapter, properties) {
   const declared = adapter.definition;
@@ -34,7 +36,7 @@ export function providerPresentation(adapter, properties) {
   for (const key of ['name', 'address', 'summary', 'setup']) {
     human[key] = observeText(text(declared.copy?.human?.[key]) ?? text(wrapped?.copy?.human?.[key]));
   }
-  const idle = wrapped == null ? declared.idleTimeoutMs : wrapped.idleTimeoutMs;
+  const idle = declaredIdleTimeout(declared, wrapped);
   const stability = properties?.address?.stability;
   const account = properties?.needsAccount;
   return {
@@ -419,7 +421,7 @@ export function recipeAdapter({ definition: location, excludeActions = [], exter
     },
 
     async runtimeFacts() {
-      const idle = wrapped?.idleTimeoutMs ?? null;
+      const idle = declaredIdleTimeout(definition, wrapped) ?? null;
       return { properties: structuredClone(definition.capabilities), ingress: null,
         limits: { recommendedPollIntervalMs: idle ? Math.max(1000, Math.floor(idle / 2)) : 60000, idleTimeoutMs: idle } };
     },
