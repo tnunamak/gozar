@@ -41,6 +41,23 @@ async function runScoped(adapter, request, extra = {}) {
     { adapters: [adapter], platform: 'linux', readContext, embeddingServices, executeApprovedAction: async id => { extra.ran?.push(id); return { state: 'complete', nextAction: null }; } });
 }
 
+test('withSecret clears callback bytes after both success and rejection', async t => {
+  const home = await scratch(t);
+  const { handle } = await storeSecret({ home, value: 'synthetic-secret' });
+  let retained;
+  async function retain(bytes) {
+    assert.equal(new TextDecoder().decode(bytes), 'synthetic-secret');
+    retained = bytes;
+  }
+  await withSecret(home, handle, retain);
+  assert.ok(retained.every(byte => byte === 0));
+  await assert.rejects(withSecret(home, handle, async bytes => {
+    await retain(bytes);
+    throw new Error('synthetic callback refusal');
+  }), /synthetic callback refusal/);
+  assert.ok(retained.every(byte => byte === 0));
+});
+
 test('an approved gozar-runs action runs once through the adapter and returns a valid SetupActionResult', async t => {
   const home = await scratch(t), { adapter, state } = loginAdapter(), ran = [];
   const result = await runScoped(adapter, { home, actionId: 'login', approval: approvalOf(state.action) }, { ran });
