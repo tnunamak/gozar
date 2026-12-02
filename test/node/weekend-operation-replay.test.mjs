@@ -2,10 +2,10 @@
 // these do not claim provider integration, real publication or consent testing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readdir,readFile,mkdir,lstat} from 'node:fs/promises';
+import {mkdtemp,rm,readdir,readFile,mkdir,lstat,writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {withRouteOperation,recordOperationView,startingRoute,recordPendingReferenceCleanup,retryRecordedReferenceCleanup,listRecordedRoutes} from '../../packages/gozar-node/route-operations.mjs';
 
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
@@ -234,6 +234,33 @@ test('matching supplied reference records actual fixture removal and terminal re
  assert.equal(f.allocations.length,1);assert.equal(f.publications.length,1);
 });
 
+test('F-49ce203e an exact operation cleanup does not erase a sibling operation with unresolved recovery',async t=>{
+ const f=await fixture(t),changes={usage:{kind:'durable',routeId:'shared-example'}};
+ const first=await f.invoke(changes);
+ const released={...first,state:'released',published:null,cleanup:{state:'confirmed'}};
+ await recordOperationView({home:f.home,view:released,reference:{owner:f.request.owner,operationId:f.request.operationId}});
+ const sibling='uncertain-sibling';
+ await assert.rejects(f.invoke({...changes,operationId:sibling},{run:async handle=>{
+  assert.deepEqual(handle,first.handle);
+  throw Object.assign(missing(),{route:{...first,state:'uncertain',published:null,cleanup:{state:'unconfirmed'}}});
+ }}),{code:'provider_unavailable'});
+ const {routes}=await listRecordedRoutes({home:f.home,owner:f.request.owner});
+ assert.equal(routes.length,1);
+ assert.equal(routes[0].operationId,sibling);
+ assert.equal(routes[0].cleanup.state,'unconfirmed');
+ assert.equal(routes[0].published,null);
+});
+
+test('F-7e27aeea a newer live view cannot advance an operation with no committed durable reference',async t=>{
+ const f=await fixture(t),first=await f.invoke({usage:{kind:'durable',routeId:'missing-reference'}});
+ const handle={...first.handle,generation:2},view={...first,handle,state:'uncertain',published:null,cleanup:{state:'unconfirmed'}};
+ await recordOperationView({home:f.home,view,reference:{owner:f.request.owner,operationId:f.request.operationId,handle}});
+ const entry=(await readdir(join(f.home,'operations'))).find(name=>name.endsWith('.json'));
+ const journal=JSON.parse(await readFile(join(f.home,'operations',entry),'utf8'));
+ assert.deepEqual(journal.view.handle,first.handle);
+ assert.equal(journal.phase,'allocated');
+});
+
 test('committed durable generation dominates older awaited status', {timeout:10000},async t=>{
  const f=await fixture(t);
  const changes={usage:{kind:'durable',routeId:'durable-owned'}};
@@ -247,8 +274,11 @@ test('committed durable generation dominates older awaited status', {timeout:100
   const restored={...first,handle:{...first.handle,generation:2},
    origin:'https://restored.invalid',published:'https://restored.invalid',
    verification:{...first.verification,checkedAt:'2026-11-15T00:00:00.000Z'}};
-  // Trusted library recorder models an already committed restoration. This is
-  // a journal boundary, not a real durable-provider qualification.
+  // A committed durable generation is read from the route record before updating the operation journal.
+  await mkdir(join(f.home,'routes'),{mode:0o700});
+  const key=createHash('sha256').update(restored.handle.id).digest('hex');
+  await writeFile(join(f.home,'routes',key+'.json'),JSON.stringify({owner:f.request.owner,
+   operationId:f.request.operationId,generation:restored.handle.generation}),{mode:0o600});
   f.ledger.set(restored.handle.id,structuredClone(restored));
   await recordOperationView({home:f.home,view:restored,
    reference:{owner:f.request.owner,operationId:f.request.operationId,handle:restored.handle}});
