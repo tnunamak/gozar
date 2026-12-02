@@ -1650,21 +1650,22 @@ fn request_probe(out: &mut Output, a: &Adapter, url: String) -> Result<(), Strin
     Ok(())
 }
 pub fn start(out: &mut Output, cmd: &Value) {
+    if out.state.execution.is_some()
+        || out
+            .state
+            .pending
+            .values()
+            .any(|p| matches!(p.effect.operation.as_str(), "create" | "remove"))
+        || out
+            .state
+            .resources
+            .iter()
+            .any(|r| r.ownership == "owned" && r.cleanup != "removed")
+    {
+        event(out, "already-started");
+        return;
+    }
     let result = (|| -> Result<(), String> {
-        if out.state.execution.is_some()
-            || out
-                .state
-                .pending
-                .values()
-                .any(|p| matches!(p.effect.operation.as_str(), "create" | "remove"))
-            || out
-                .state
-                .resources
-                .iter()
-                .any(|r| r.ownership == "owned" && r.cleanup != "removed")
-        {
-            return Err("Session still owns resources or unresolved work".into());
-        }
         let a = out
             .state
             .adapters

@@ -1868,6 +1868,28 @@ fn starting_a_second_session_does_not_replace_a_pending_create_intent() {
 }
 
 #[test]
+fn refused_planned_start_preserves_the_pending_execution() {
+    let start = json!({"type": "start", "adapterId": "fixture", "consent": true});
+    let active = run(json!({
+        "command": start,
+        "requirements": {"clientReach": "this-device"},
+        "adapters": [{
+            "id": "fixture", "audience": "local", "ownership": "owned",
+            "planVersion": 1,
+            "admission": {"state": "admitted", "requiredFeatures": []},
+            "recipes": {"create": {"kind": "spawn", "program": "fixture-not-executed", "args": []}}
+        }]
+    }));
+    assert_eq!(active["snapshot"]["phase"], "persisting", "{}", active["snapshot"]["limitations"]);
+    assert!(active["state"]["execution"].is_object());
+    let refused = run(json!({"state": active["state"], "command": start}));
+    assert_eq!(refused["snapshot"], active["snapshot"]);
+    assert_eq!(refused["state"], active["state"]);
+    assert_eq!(refused["events"][0]["type"], "already-started");
+    assert_eq!(refused["effects"], json!([]));
+}
+
+#[test]
 fn active_session_refuses_discovery_without_replacing_its_pending_intent() {
     let before = run(json!({
         "command": {"type": "start", "adapterId": "fixture", "consent": true},
