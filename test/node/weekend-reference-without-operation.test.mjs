@@ -195,6 +195,18 @@ for(const kind of ['attached','session']) test(kind+' without operationId retain
       const listed=(await preparedReader.listRoutes({home:f.home,owner:q.owner})).routes.find(row=>row.handle.id===first.handle.id);
       assert.deepEqual(listed.handle,first.handle);
       assert.equal(listed.verification.status,'verified');
+      const watchAbort=new AbortController();
+      const events=preparedReader.watchRoutes({home:f.home,handle:first.handle,
+        signal:AbortSignal.any([watchAbort.signal,AbortSignal.timeout(5000)])});
+      try{
+        const {done,value}=await events.next();
+        assert.equal(done,false);
+        assert.equal(value.type,'snapshot');
+        assert.equal(value.sequence,0);
+        assert.deepEqual(value.route.handle,first.handle);
+        assert.equal(value.route.verification.status,'verified');
+        assert.equal(value.route.published,first.published);
+      }finally{watchAbort.abort();await events.return();}
       // Freshness must be witnessed before any sibling startup or reproof.
       assert.deepEqual(await counts(f),{start:1,proof:1});
       assert.deepEqual(await readFile(recordPath),recordBytes);
@@ -204,6 +216,8 @@ for(const kind of ['attached','session']) test(kind+' without operationId retain
       own.beforeRoutes(()=>rm(malformedPath,{force:true}));
       await assert.rejects(preparedReader.routeStatus(statusRequest),{code:'cleanup_debt'});
       await assert.rejects(preparedReader.listRoutes({home:f.home,owner:q.owner}),{code:'cleanup_debt'});
+      await assert.rejects(preparedReader.watchRoutes({home:f.home,handle:first.handle,
+        signal:AbortSignal.timeout(5000)}).next(),{code:'cleanup_debt'});
       assert.equal(await readFile(malformedPath,'utf8'),'{}');
       assert.deepEqual(await readFile(recordPath),recordBytes);
       assert.deepEqual(await readFile(tempPath),tempBytes);

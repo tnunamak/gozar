@@ -22,8 +22,10 @@ test('conservative canonical setup snapshot preserves unknown reason, labels and
  assert.equal(shown.consentFactsDigest,review.consentFactsDigest);
  assert.deepEqual(shown.disclosures,{action:data.action});
  assert.deepEqual(shown.facts,[{...data.facts[0],value:null}]);
+ const originalLabel=data.action.label;
  shown.disclosures.action.label='mutated host copy';
- assert.equal(review.canonicalInput.typedDisclosures.action.label,data.action.label);
+ assert.equal(review.canonicalInput.typedDisclosures.action.label,originalLabel);
+ assert.equal(data.action.label,originalLabel);
 });
 test('conservative canonical setup authority changes for each bound dimension',()=>{
  const base=input(),digest=setupConsentReview(base).consentFactsDigest;

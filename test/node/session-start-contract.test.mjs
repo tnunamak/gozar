@@ -90,6 +90,12 @@ test('red: wait verified on a start whose create fails rejects with a code, and 
   assert.equal(error.route.cleanup.state, 'unconfirmed', 'a failed create is unconfirmed, never confirmed absence');
   assert.equal(error.route.published, null);
   assert.ok(await world.alive(), 'unconfirmed creation retains the controller that can still clean up');
+  const controlPath=join(world.directory,'control.json');
+  const control=await readFile(controlPath);
+  try{
+    await writeFile(controlPath,'{');
+    assert.ok(await world.alive(),'the known controller remains detectable through a partial identity write');
+  }finally{await writeFile(controlPath,control);}
 });
 
 test('red: wait verified returns only when the session is usable, and keeps the controller', async t => {

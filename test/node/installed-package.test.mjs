@@ -202,6 +202,7 @@ console.log(JSON.stringify({ inventory, fixtureInventory, authorityInventory, in
   for (const [index, id] of ['fixture-opaque-inventory-a7','fixture-opaque-inventory-b8'].entries()) {
     const wrapped = index === 1;
     const versions = seen.authorityInventory[index];
+    assert.equal(versions.length, 3, 'each inventory includes the present, denied and unknown capability');
     for (const [variant, providers] of versions.entries()) {
       assert.deepEqual(providers.map(row => row.providerId), [id], 'lookup uses the exact unfamiliar provider ID');
       const provider = providers.find(row => row.providerId === id);
@@ -216,7 +217,10 @@ console.log(JSON.stringify({ inventory, fixtureInventory, authorityInventory, in
       assert.deepEqual(provider.needsAccount, known(false));
       const prereq = provider.prerequisites.find(row => row.id === 'runtime.attached');
       assert.ok(prereq, 'the real capability prerequisite survives serialization');
-      if (variant === 1) {
+      if (variant === 0) {
+        assert.equal(prereq.state, 'present');
+        assert.deepEqual(prereq.observation, known(true));
+      } else if (variant === 1) {
         assert.equal(prereq.state, 'denied');
         assert.deepEqual(prereq.observation, known(false));
       } else if (variant === 2) {
