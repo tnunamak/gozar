@@ -56,6 +56,13 @@ test('partial conservative custody: locked staged replacement retains presence a
     expectedConfigurationRevision: draft.configuration.revision},
     tx => tx.bindSecret('credential', replacement.handle));
   const ready = await services.readConfigurationDraft(scoped);
+  const readyClearActions = clearInputActions(ready.configuration);
+  assert.equal(readyClearActions.length, 1);
+  assert.deepEqual({kind: readyClearActions[0].kind, inputId: readyClearActions[0].inputId,
+    label: readyClearActions[0].label, disclosureRevision: readyClearActions[0].disclosure.revision},
+    {kind: 'clear-input', inputId: 'credential', label: 'Forget configured input', disclosureRevision: 'clear-input-v1'});
+  assert.match(readyClearActions[0].id, /^clear-input-[0-9a-f]{24}$/);
+  assert.match(readyClearActions[0].digest, /^sha256:[0-9a-f]{64}$/);
   const statePath = join(home, 'embedding-state.json');
   const diskBefore = await readFile(statePath, 'utf8');
   const rawReads = reads;
@@ -73,7 +80,7 @@ test('partial conservative custody: locked staged replacement retains presence a
     assert.deepEqual(view.configuration.credentials.credential, expected);
     assert.equal(view.configuration.revision, ready.configuration.revision);
     assert.equal(view.baseRevision, ready.baseRevision);
-    assert.deepEqual(clearInputActions(view.configuration), clearInputActions(ready.configuration));
+    assert.deepEqual(clearInputActions(view.configuration), readyClearActions);
     assert.equal(await readFile(statePath, 'utf8'), diskBefore);
     assert.equal(reads, rawReads, 'presence projection must not resolve raw bytes');
   }
