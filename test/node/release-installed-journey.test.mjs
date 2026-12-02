@@ -893,6 +893,7 @@ test('public-types argv distinguishes missing values, duplicate options and rela
 for(const [label,screen] of [
  ['wrong heading','Unexpected screen\nHost inputs: {}\nChoice: Fixture\n'],
  ['missing choice','Remote access\nHost inputs: {}\n'],
+ ['unnamed choice','Remote access\nHost inputs: {}\nChoice:    \n'],
 ])test('installed screen '+label+' fails before lifecycle starts',async t=>{
  const f=await fixture(t),stub=processStub(f);
  const run=async(command,args,options)=>{

@@ -5,7 +5,7 @@ import {gunzipSync} from 'node:zlib';
 import {spawnSync} from 'node:child_process';
 import {join,resolve,relative,isAbsolute,basename,dirname,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {completeFixtureLifecycle,installedStepFailed,optionalPackageNames} from './release-installed-journey.mjs';
+import {completeFixtureScreen,completeFixtureLifecycle,installedStepFailed,optionalPackageNames} from './release-installed-journey.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
@@ -102,8 +102,11 @@ export async function prepareReleaseHandoff({root,sourceSha,gateReceipt,outputDi
   const tarball=join(output,packed.filename),info=await lstat(tarball);
   if(!info.isFile()||info.isSymbolicLink())throw new Error('Archive must be regular');
   const bytes=await readFile(tarball);
+  let archivePackage;
+  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);});
+  if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version)throw new Error('Archive package identity does not match npm pack output');
   Object.assign(manifest,{status:'prepared-consumer-pending',tarball,sha256:hash(bytes),archiveBytes:bytes.length,
-   package:{name:packed.name,version:packed.version},members:inventory(bytes)});
+   package:{name:archivePackage.name,version:archivePackage.version},members});
   await save(manifestPath,manifest);return manifest;
  }catch(error){manifest.failure={message:error.message,code:error.code??null,result:error.result??null};await save(manifestPath,manifest);throw error;}
 }
@@ -128,7 +131,7 @@ function checkConsumer(receipt,manifest,archivePackage){
   seen.add(member.path);
  }
  const screen=receipt.steps[1].result.stdout;
- if(typeof screen!=='string'||!screen.startsWith('Remote access\n')||!screen.includes('Host inputs:')||!screen.includes('Choice:'))reject();
+ if(!completeFixtureScreen(screen))reject();
  let observed;
  try{observed=JSON.parse(receipt.steps[2].result.stdout);}catch{reject();}
  if(JSON.stringify(observed)!==JSON.stringify(receipt.lifecycle))reject();
@@ -144,6 +147,7 @@ export async function finalizeReleaseHandoff({manifestPath,consumerReceipt}){
  let archivePackage;
  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);});
  if(!archivePackage||JSON.stringify(members)!==JSON.stringify(manifest.members))throw new Error('Archive inventory changed');
+ if(archivePackage.name!==manifest.package?.name||archivePackage.version!==manifest.package?.version)throw new Error('Archive package identity does not match the handoff manifest');
  const gateBytes=await readFile(manifest.gateReceipt);
  if(hash(gateBytes)!==manifest.gateReceiptSha256)throw new Error('Host gate receipt changed');
  checkGate(JSON.parse(gateBytes),manifest.sourceSha);

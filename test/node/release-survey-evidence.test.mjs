@@ -63,22 +63,21 @@ test('queued or wrong-revision receipts do not satisfy completed reviews',()=>{
  assert.equal(result.hostAcceptance,'not-established');
  assert.equal(result.consumerAcceptance,'not-established');
 });
-test('parity receipts must qualify the exact candidate revision and raw inventory',()=>{
+test('all review receipts must qualify the exact candidate revision and raw inventory',()=>{
  const baseline=fixture();
  const candidate=assembleEvidence(baseline).candidate;
  const expected=createHash('sha256').update(JSON.stringify(candidate.files)).digest('hex');
  assert.equal(candidate.inventorySha256,expected);
  assert.match(candidate.inventoryDigestBasis,/sorted by path/);
- const id=REQUIRED_REVIEWS.find(id=>id.includes('data-parity'));
- const receipt={id,status:'completed',surveyRevision:SURVEY_REVISION,candidateRevision:baseline.candidate.revision,candidateInventorySha256:expected};
- const parity=input=>assembleEvidence({...input,receipts:[receipt]}).reviewPrerequisites.completed;
- assert.deepEqual(parity(baseline),[id]);
+ const receipts=REQUIRED_REVIEWS.map(id=>({id,status:'completed',surveyRevision:SURVEY_REVISION,candidateRevision:baseline.candidate.revision,candidateInventorySha256:expected}));
+ const completed=input=>assembleEvidence({...input,receipts}).reviewPrerequisites.completed;
+ assert.deepEqual(completed(baseline),REQUIRED_REVIEWS);
  const stale=fixture();stale.candidate.revision='d'.repeat(40);
- assert.deepEqual(parity(stale),[]);
+ assert.deepEqual(completed(stale),[]);
  const changed=fixture();changed.candidate.files['adapters/providers/custom/index.mjs']+='\n';
- assert.deepEqual(parity(changed),[]);
+ assert.deepEqual(completed(changed),[]);
  const reordered=fixture();reordered.candidate.files=Object.fromEntries(Object.entries(reordered.candidate.files).reverse());
- assert.deepEqual(parity(reordered),[id]);
+ assert.deepEqual(completed(reordered),REQUIRED_REVIEWS);
  assert.equal(assembleEvidence(reordered).candidate.inventorySha256,expected);
 });
 
