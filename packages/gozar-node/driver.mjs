@@ -82,6 +82,7 @@ export class EffectDriver {
     this.routeLineBuffers = new Map();
     this.routeOutputReady = new Set();
     this.forwarders = new Map();
+    this.openingForwarders = new Set();
     this.receipts = new Map();
     this.intentRecords = new Map();
     this.timers = new Map();
@@ -125,9 +126,11 @@ export class EffectDriver {
       while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
       return bytes.subarray(start);
     };
-    let output = suffix(chunk).toString('utf8');
-    // Malformed input can expand when Node replaces invalid bytes with U+FFFD.
-    if (Buffer.byteLength(output) > maxOutputBytes) output = suffix(Buffer.from(output)).toString('utf8');
+    const key = `${resource.id}\0${stream}`;
+    const frame = this.routeLineBuffers.get(key) ?? { buffer: '', dropping: false, decoder: new StringDecoder('utf8') };
+    this.routeLineBuffers.set(key, frame);
+    const text = frame.decoder.write(chunk);
+    const output = Buffer.byteLength(text) <= maxOutputBytes ? text : suffix(Buffer.from(text)).toString('utf8');
     const event = { sequence:++this.outputSequence, sessionId:this.sessionId, generation:resource.generation,
       adapterId:resource.adapterId, resourceId:resource.id, continuityRef:resource.continuityRef,
       effectId:effect.id, stream, observedAtMs:this.nowMs(), output };
@@ -136,9 +139,7 @@ export class EffectDriver {
       while (this.outputEvents.length > 128 || this.outputBytes > 32768) this.outputBytes -= Buffer.byteLength(this.outputEvents.shift().output);
     }
     if (this.onProcessOutput) {
-      const key = `${resource.id}\0${stream}`;
-      const frame = this.routeLineBuffers.get(key) ?? { buffer: '', dropping: false, decoder: new StringDecoder('utf8') };
-      for (const char of frame.decoder.write(chunk)) {
+      for (const char of text) {
         if (char === '\n') {
           const line = frame.buffer.endsWith('\r') ? frame.buffer.slice(0, -1) : frame.buffer;
           if (!frame.dropping && line.length <= 4096) {
@@ -150,7 +151,6 @@ export class EffectDriver {
           else frame.buffer += char;
         }
       }
-      this.routeLineBuffers.set(key, frame);
       try { this.onProcessOutput(event); } catch {}
     }
   }
@@ -706,6 +706,13 @@ export class EffectDriver {
       else await this.journal.removed(effect.resourceId);
       return { removed: true, resourceId: effect.resourceId };
     }
+    if (this.stopped) throw new Error('Session is stopping');
+    const opening = this.createForwarder(effect);
+    this.openingForwarders.add(opening);
+    try { return await opening; }
+    finally { this.openingForwarders.delete(opening); }
+  }
+  async createForwarder(effect) {
     if (effect.targetPort !== undefined && effect.targetPort !== this.targetPort) throw new Error('Forward target is outside approved port');
     if (effect.targetHost && effect.targetHost !== '127.0.0.1') throw new Error('Forward target must be loopback');
     const host = effect.bindAddress ?? '127.0.0.1';
@@ -745,6 +752,8 @@ export class EffectDriver {
   }
   async closeLocal() {
     this.stopped = true;
+    // A listener may already be accepting connections while its ownership write is pending.
+    await Promise.allSettled(this.openingForwarders);
     const failures = [];
     for (const [id, resource] of Object.entries(this.journal.value.owned)) {
       try {

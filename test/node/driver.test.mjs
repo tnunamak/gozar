@@ -428,6 +428,33 @@ test('owned loopback forwarder selects ephemeral port, serves exact target, remo
   assert.equal(Object.keys(journal.value.owned).length, 0);
 });
 
+test('stopping waits for a listening forwarder to finish saving its ownership', async t => {
+  const { driver, journal } = await fixture(t, {});
+  const own = journal.own.bind(journal);
+  const pendingWrite = Promise.withResolvers();
+  const releaseWrite = Promise.withResolvers();
+  journal.own = async entry => {
+    pendingWrite.resolve();
+    await releaseWrite.promise;
+    await own(entry);
+  };
+  const opening = driver.forward({ operation: 'create', generation: 1 });
+  await pendingWrite.promise;
+  const server = [...driver.forwarders.values()][0];
+  assert.ok(server.listening);
+  const closing = driver.closeLocal();
+  try {
+    releaseWrite.resolve();
+    await opening;
+    assert.deepEqual(await closing, []);
+    assert.equal(server.listening, false);
+    assert.deepEqual(journal.value.owned, {});
+  } finally {
+    releaseWrite.resolve();
+    await driver.closeLocal();
+  }
+});
+
 test('LAN bind needs exact interface and explicit firewall prerequisite', async t => {
   const recipe = { kind: 'local-forwarder', bindAddress: '0.0.0.0' };
   const { driver } = await fixture(t, { create: recipe });
@@ -573,6 +600,19 @@ test('complete output lines preserve UTF-8 characters split between pipe chunks'
   driver.processOutput(effect, resource, 'stdout', output.subarray(8));
 
   assert.deepEqual(lines, [['stderr', 'other stream'], ['stdout', 'caf\u00e9 \ud83d\ude00']]);
+});
+
+test('retained process diagnostics preserve UTF-8 across independently split streams', async t => {
+  const { driver } = await fixture(t, {});
+  driver.observeProcessOutput = true;
+  const resource = { id: 'diagnostic-fixture', generation: 1, adapterId: 'example' };
+  const bytes = Buffer.from('café');
+  driver.processOutput({ id: 'stdout-1' }, resource, 'stdout', bytes.subarray(0, 4));
+  driver.processOutput({ id: 'stderr-1' }, resource, 'stderr', Buffer.from('other'));
+  driver.processOutput({ id: 'stdout-2' }, resource, 'stdout', bytes.subarray(4));
+  const events = driver.readProcessOutput();
+  assert.equal(events.filter(row => row.stream === 'stdout').map(row => row.output).join(''), 'café');
+  assert.equal(events.find(row => row.stream === 'stderr').output, 'other');
 });
 
 test('startup output is retained but only ready resources emit complete route lines', () => {
@@ -732,10 +772,9 @@ test('a chunk received with no observers does not consume a diagnostic sequence'
 });
 
 function makeOutputOnlyDriver() {
-  return Object.assign(Object.create(EffectDriver.prototype), {
-    sessionId: 'synthetic-session', observeProcessOutput: true, onProcessOutput: null,
-    outputEvents: [], outputBytes: 0, outputSequence: 0, nowMs: () => 100,
-  });
+  const driver = new EffectDriver({ adapters: [], journal: {}, sessionId: 'synthetic-session', observeProcessOutput: true });
+  driver.nowMs = () => 100;
+  return driver;
 }
 
 test('private-materialized process diagnostics never reach retention or callbacks', () => {
