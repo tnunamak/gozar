@@ -128,7 +128,7 @@ const failureFacts = failure => failure ? [{id: 'catalog-observation', label: 'R
 /**
  * The live provider observation: one detect with failure capture. This is the part a polling read pays
  * for; the cheap derivation that follows lives in `inspectionOf`, so a cached detection can be rebuilt
- * without ever touching the provider. A failing probe is an `unknown` state, never a thrown catalog error.
+ * without ever touching the provider. A failed probe can still explain an adapter's explicit setup requirement.
  */
 export async function detectAdapter(adapter, context, platform) {
   if (!supportedPlatform(platform)) return { state: 'unsupported', facts: null, probed: false, failure: null };
@@ -142,7 +142,9 @@ export async function detectAdapter(adapter, context, platform) {
   }
   try { detected = await adapter.detect(bindConfiguration(observedContext, adapter.id)); }
   catch (error) { return { state: 'unknown', facts: null, probed: true, failure: failure ?? catalogFailure(error) }; }
-  const state = failure ? 'unknown' : ['ready', 'action-required', 'unsupported', 'unknown'].includes(detected?.state) ? detected.state : 'unknown';
+  const declaredState = detected?.state;
+  const state = declaredState === 'action-required' || (!failure && ['ready', 'unsupported'].includes(declaredState))
+    ? declaredState : 'unknown';
   if (state === 'unknown') failure ??= catalogFailure(null);
   return { state, facts: detected?.facts ?? null, probed: true, failure };
 }
