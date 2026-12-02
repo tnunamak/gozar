@@ -16,7 +16,7 @@ async function fixture() {
   const home=await mkdtemp(join(tmpdir(),'gozar-public-installer-'));
   let registry,harness;
   const bytes=Buffer.from('PUBLIC_ARTIFACT_BODY_CANARY_1117');
-  const calls={fetch:[],execute:[]},errors=[];
+  const calls={fetch:[],execute:[]},errors=[],results=[];
   const entered=deferred(),released=deferred();
   let wrong=false,hold=false;
   const capabilities={'installer.execute':{known:true,value:true},'privilege.elevate':{known:true,value:true}};
@@ -53,10 +53,10 @@ async function fixture() {
       approval:{kind:'setup',digest:offered.digest,disclosureRevision:offered.disclosure.revision,
         consentFactsDigest:consent.consentFactsDigest}};
     const invoke=async()=>{
-      try{return await harness.gozar.runSetupAction(request);}
+      try{const result=await harness.gozar.runSetupAction(request);results.push(structuredClone(result));return result;}
       catch(error){errors.push({code:error.code,message:error.message,nextAction:error.nextAction,serialized:JSON.stringify(error)});throw error;}
     };
-    return {harness,bytes,calls,errors,capabilities,action,consent,request,invoke,entered,
+    return {harness,bytes,calls,errors,results,capabilities,action,consent,request,invoke,entered,
       wrong:()=>{wrong=true;},hold:()=>{hold=true;},release:()=>released.resolve(),
       close:async()=>{
         released.resolve();
@@ -69,7 +69,7 @@ async function fixture() {
   }
 }
 function privateBodiesStayPrivate(f) {
-  const visible=JSON.stringify({events:f.harness.events,errors:f.errors});
+  const visible=JSON.stringify({events:f.harness.events,errors:f.errors,results:f.results});
   for(const body of [f.bytes,Buffer.from('WRONG_ARTIFACT_BODY_CANARY_1117')]){
     assert.equal(visible.includes(body.toString()),false);
     assert.equal(visible.includes(body.toString('base64')),false);
