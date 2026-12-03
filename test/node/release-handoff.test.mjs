@@ -14,11 +14,11 @@ const sha='a'.repeat(40);
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const gitBlobId=bytes=>createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 const dryRunOutput=f=>JSON.stringify([{name:'@tnunamak/gozar',version:'0.4.0',files:[...(f.expectedMembers??Object.keys(f.sourceFiles)).map(path=>({path}))]}]);
-function archive(files={'package.json':'{"name":"@tnunamak/gozar","version":"0.4.0"}'}){
+function archive(files={'package.json':'{"name":"@tnunamak/gozar","version":"0.4.0"}'},modes={}){
  const parts=[];
  for(const [name,text] of Object.entries(files)){
   const body=Buffer.from(text),h=Buffer.alloc(512);
-  h.write('package/'+name);h.write('0000644\0',100);h.write('0000000\0',108);h.write('0000000\0',116);
+  h.write('package/'+name);h.write((modes[name]??'644').padStart(7,'0')+'\0',100);h.write('0000000\0',108);h.write('0000000\0',116);
   h.write(body.length.toString(8).padStart(11,'0')+'\0',124);h.write('00000000000\0',136);h.fill(32,148,156);h[156]=48;h.write('ustar\0',257);
   h.write([...h].reduce((n,b)=>n+b,0).toString(8).padStart(6,'0')+'\0 ',148);
   parts.push(h,body,Buffer.alloc((512-body.length%512)%512));
@@ -35,18 +35,22 @@ async function fixture(t){
  return {dir,root,gate,gateReceipt,outputDirectory:join(dir,'output'),bytes:archive(),
   sourceFiles:{'package.json':'{"name":"@tnunamak/gozar","version":"0.4.0"}'}};
 }
-function injected(f,{form='array',dirty=false,fault=false}={}){
+function injected(f,{form='array',dirty=false,fault=false,packVersion='0.4.0'}={}){
  const calls=[];
  return {calls,run:async(command,args,options)=>{
   calls.push({command,args,options});
   if(command==='git'){
+   if(args[0]==='cat-file'&&args[1]==='blob'){
+    const body=Object.values(f.sourceFiles).find(contents=>gitBlobId(Buffer.from(contents))===args[2]);
+    return {status:body===undefined?1:0,stdout:body??'',stderr:''};
+   }
    if(args[0]==='ls-tree')return {status:0,stdout:Object.entries(f.sourceFiles).map(([path,contents])=>`100644 blob ${gitBlobId(Buffer.from(contents))}\t${path}\0`).join(''),stderr:''};
    return {status:0,stdout:args.includes('rev-parse')?sha+'\n':dirty?' M changed\n':'',stderr:''};
   }
   if(args.includes('--dry-run'))return {status:0,stdout:dryRunOutput(f),stderr:''};
   if(fault)return {status:23,stdout:'pack stdout',stderr:'prepack failed'};
   await writeFile(join(f.outputDirectory,'gozar-0.4.0.tgz'),f.bytes);
-  const entry={filename:'gozar-0.4.0.tgz',name:'@tnunamak/gozar',version:'0.4.0'};
+  const entry={filename:'gozar-0.4.0.tgz',name:'@tnunamak/gozar',version:packVersion};
   return {status:0,stdout:JSON.stringify(form==='array'?[entry]:entry),stderr:''};
  }};
 }
@@ -69,9 +73,7 @@ test('ambiguous npm output is refused',()=>{
 });
 test('pack output with a different archive package version fails before handoff',async t=>{
  const f=await fixture(t);
- f.bytes=archive({'package.json':'{"name":"@tnunamak/gozar","version":"9.9.9"}'});
- f.sourceFiles['package.json']='{"name":"@tnunamak/gozar","version":"9.9.9"}';
- await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/archive package identity/i);
+ await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f,{packVersion:'9.9.9'}).run}),/archive package identity/i);
 });
 test('archive cannot claim sourceSha for bytes from a transient worktree edit',async t=>{
  const f=await fixture(t),sourcePath=join(f.root,'source.txt');
@@ -81,6 +83,10 @@ test('archive cannot claim sourceSha for bytes from a transient worktree edit',a
  const run=async(command,args,options)=>{
   if(command==='npm'&&args.includes('--dry-run'))return {status:0,stdout:dryRunOutput(f),stderr:''};
   if(command==='git'){
+   if(args[0]==='cat-file'&&args[1]==='blob'){
+    const body=Object.values(f.sourceFiles).find(contents=>gitBlobId(Buffer.from(contents))===args[2]);
+    return {status:body===undefined?1:0,stdout:body??'',stderr:''};
+   }
    if(args[0]==='ls-tree')return {status:0,stdout:Object.entries(f.sourceFiles).map(([path,contents])=>`100644 blob ${gitBlobId(Buffer.from(contents))}\t${path}\0`).join(''),stderr:''};
    return {status:0,stdout:args.includes('rev-parse')?sha+'\n':'',stderr:''};
   }
@@ -134,6 +140,10 @@ test('generated archive members cannot change during pack',async t=>{
  const run=async(command,args)=>{
   if(command==='npm'&&args.includes('--dry-run'))return {status:0,stdout:dryRunOutput(f),stderr:''};
   if(command==='git'){
+   if(args[0]==='cat-file'&&args[1]==='blob'){
+    const body=Object.values(f.sourceFiles).find(contents=>gitBlobId(Buffer.from(contents))===args[2]);
+    return {status:body===undefined?1:0,stdout:body??'',stderr:''};
+   }
    if(args[0]==='ls-tree')return {status:0,stdout:Object.entries(f.sourceFiles).map(([path,contents])=>`100644 blob ${gitBlobId(Buffer.from(contents))}\t${path}\0`).join(''),stderr:''};
    return {status:0,stdout:args.includes('rev-parse')?sha+'\n':'',stderr:''};
   }
@@ -198,9 +208,36 @@ for(const [entry,missing] of missingDeclarations)test(`WASM files entry ${entry}
  if(entry===directory+'/*.js')assert.deepEqual((await prepared).generatedMembers.map(member=>member.path),[directory+'/gozar_core.js']);
  else await assert.rejects(prepared,/required generated member/i);
 });
-for(const omit of [false,true])test('declared WASM package requires its fixed output set in npm membership: '+omit,async t=>{
+
+for(const field of ['files','bin'])test('committed policy wins over transient worktree '+field,async t=>{
+ const f=await fixture(t),path=join(f.root,'package.json');
+ const base={name:'@tnunamak/gozar',version:'0.4.0'};
+ const committed=field==='files'?{...base,files:[generatedDirectory]}:{...base,files:['helper.js']};
+ const transient=field==='files'?{...base,files:['other.txt']}:{...committed,bin:{helper:'helper.js'}};
+ f.sourceFiles['package.json']=JSON.stringify(committed);
+ await writeFile(path,f.sourceFiles['package.json']);
+ if(field==='bin'){
+  f.sourceFiles['helper.js']='fixture helper';
+  await writeFile(join(f.root,'helper.js'),f.sourceFiles['helper.js']);
+ }
+ f.bytes=archive(f.sourceFiles,field==='bin'?{'helper.js':'755'}:{});
+ const stub=injected(f);let afterInitialClean=false;
+ const run=async(command,args,options)=>{
+  if(command==='git'&&args[0]==='status'&&!afterInitialClean){
+   afterInitialClean=true;
+   await writeFile(path,JSON.stringify(transient));
+  }
+  if(command==='npm'&&args.includes('--dry-run'))await writeFile(path,f.sourceFiles['package.json']);
+  return stub.run(command,args,options);
+ };
+ await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run}),
+   field==='files'?/missing required generated member/i:/executable mode.*helper\.js/i);
+ assert.equal(await readFile(path,'utf8'),f.sourceFiles['package.json']);
+});
+for(const entry of [generatedDirectory+'/', 'packages/gozar-core', './packages/**']){
+for(const omit of [false,true])test('declared WASM package requires its fixed output set in npm membership: '+entry+' '+omit,async t=>{
  const f=await fixture(t),directory='packages/gozar-core/generated';
- const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[directory+'/']});
+ const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[entry]});
  await writeFile(join(f.root,'package.json'),pkg);f.sourceFiles['package.json']=pkg;
  await mkdir(join(f.root,directory),{recursive:true});
  const files={'package.json':pkg};
@@ -214,6 +251,7 @@ for(const omit of [false,true])test('declared WASM package requires its fixed ou
  if(omit)await assert.rejects(prepared,/required generated member/i);
  else assert.equal((await prepared).generatedMembers.length,5);
 });
+}
 test('tracked generated member appearing after snapshot has consistent finalization inventory',async t=>{
  const f=await fixture(t),path='packages/gozar-core/generated/tracked.json';
  f.sourceFiles[path]='tracked Git bytes';f.expectedMembers=Object.keys(f.sourceFiles);f.bytes=archive(f.sourceFiles);

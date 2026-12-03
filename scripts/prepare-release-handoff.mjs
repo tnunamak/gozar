@@ -65,6 +65,13 @@ function inventory(bytes,onPackage=()=>{},onMember=()=>{}){
  return members;
 }
 function gitBlobId(bytes){return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');}
+function coversGeneratedDirectory(entry){
+ if(typeof entry!=='string')return false;
+ const folder=entry.replace(/^\.\//,'').replace(/\/\*\*\/?$/,'').replace(/\/$/,'');
+ if(!folder||folder.split('/').some(part=>!part||part==='.'||part==='..')||
+    ['*','?','[',']','{','}','!','\\'].some(glob=>folder.includes(glob)))return false;
+ return folder===generatedPackageDirectory||generatedPackageDirectory.startsWith(folder+'/');
+}
 async function generatedArtifacts(root){
  const base=generatedPackageDirectory,files=new Map();
  async function walk(directory){
@@ -110,7 +117,7 @@ export async function prepareReleaseHandoff({root,sourceSha,gateReceipt,outputDi
  if(!(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)))throw new Error('Output must be outside source');
  const steps=[],env=environment();
  async function call(command,args){
-  const result=await run(command,args,{cwd:root,env});
+  const result=await run(command,args,{cwd:root,env:command==='git'?{...env,GIT_NO_REPLACE_OBJECTS:'1'}:env});
   steps.push({command,args,result});
   if(result.status!==0||result.signal||result.error){const error=new Error('Release subprocess failed');error.result={...result,error:result.error?String(result.error):undefined};throw error;}
   return result.stdout;
@@ -129,7 +136,22 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
    'ignored generated WASM package inputs are bound to their prepack snapshot, not Git blobs']};
  try{
   const generated=await generatedArtifacts(root);
-  const sourcePackage=await json(join(root,'package.json'));
+  const tree=(await call('git',['ls-tree','-r','-z','--full-tree',sourceSha])).split('\0');
+  const sourceBlobs=new Map();
+  for(const record of tree){
+   if(!record)continue;
+   const tab=record.indexOf('\t');
+   if(tab<0)throw new Error('Invalid source commit tree');
+   const [mode,type,object]=record.slice(0,tab).split(' ');
+   if(!mode||!['blob','commit'].includes(type)||!/^[a-f0-9]{40}$/.test(object??''))throw new Error('Invalid source commit tree');
+   if(type==='blob')sourceBlobs.set(record.slice(tab+1),{object,mode});
+  }
+  const packageBlob=sourceBlobs.get('package.json');
+  if(!packageBlob||!['100644','100755'].includes(packageBlob.mode))
+   throw new Error('Source commit package.json must be a tracked regular file');
+  const packageBytes=Buffer.from(await call('git',['cat-file','blob',packageBlob.object]),'utf8');
+  if(gitBlobId(packageBytes)!==packageBlob.object)throw new Error('Source commit package.json blob does not match its object ID');
+  const sourcePackage=JSON.parse(packageBytes);
   const dryRun=JSON.parse(await call('npm',['pack','--dry-run','--json','--ignore-scripts']));
   const dryRunEntries=Array.isArray(dryRun)?dryRun:Object.values(dryRun??{});
   if(dryRunEntries.length!==1||dryRunEntries[0]?.name!==sourcePackage.name||dryRunEntries[0]?.version!==sourcePackage.version||
@@ -137,8 +159,7 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   const expectedMembers=dryRunEntries[0].files.map(file=>file?.path);
   if(expectedMembers.some(path=>typeof path!=='string'||!path||path.startsWith('/')||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..'))||
      new Set(expectedMembers).size!==expectedMembers.length)throw new Error('Unknown or ambiguous npm dry-run membership');
-  if(Array.isArray(sourcePackage.files)&&sourcePackage.files.some(entry=>
-   typeof entry==='string'&&entry.replace(/^\.\//,'').replace(/\/$/,'').replace(/\/\*\*$/,'')===generatedPackageDirectory)){
+  if(Array.isArray(sourcePackage.files)&&sourcePackage.files.some(coversGeneratedDirectory)){
    for(const path of requiredGeneratedMembers){
     if(!generated.has(path)||!expectedMembers.includes(path))throw new Error(`Missing required generated member: ${path}`);
    }
@@ -158,16 +179,6 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   const binPaths=new Set(bins.filter(path=>typeof path==='string').map(path=>path.replace(/^\.\//,'')));
   const actualMembers=members.map(member=>member.path).sort(),expected=expectedMembers.slice().sort();
   if(JSON.stringify(actualMembers)!==JSON.stringify(expected))throw new Error('Archive membership differs from npm dry-run expectation');
-  const tree=(await call('git',['ls-tree','-r','-z','--full-tree',sourceSha])).split('\0');
-  const sourceBlobs=new Map();
-  for(const record of tree){
-   if(!record)continue;
-   const tab=record.indexOf('\t');
-   if(tab<0)throw new Error('Invalid source commit tree');
-   const [mode,type,object]=record.slice(0,tab).split(' ');
-   if(!mode||!['blob','commit'].includes(type)||!/^[a-f0-9]{40}$/.test(object??''))throw new Error('Invalid source commit tree');
-   if(type==='blob')sourceBlobs.set(record.slice(tab+1),{object,mode});
-  }
   for(const member of members){
    const generatedInput=generated.get(member.path),body=memberBodies.get(member.path);
    const sourceBlob=sourceBlobs.get(member.path);
@@ -188,7 +199,9 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
     throw new Error(`Archive member is missing from generated prepack snapshot: ${member.path}`);
    throw new Error(`Archive member does not match source commit blob: ${member.path}`);
   }
-  if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version)throw new Error('Archive package identity does not match npm pack output');
+  if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version||
+     archivePackage?.name!==sourcePackage.name||archivePackage?.version!==sourcePackage.version)
+    throw new Error('Archive package identity does not match npm pack output and the source commit');
   Object.assign(manifest,{status:'prepared-consumer-pending',tarball,sha256:hash(bytes),archiveBytes:bytes.length,
    package:{name:archivePackage.name,version:archivePackage.version},members,
    generatedMembers:members.filter(member=>member.path.startsWith(generatedPackageDirectory+'/'))});
