@@ -6,8 +6,8 @@ import { attachedScratch, scratch } from './route-schema-check.mjs';
 
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const fifo = () => { const hooks = []; return { hooks, after: hook => hooks.push(hook) }; };
-async function record(home, over = {}) {
-  const directory = join(home, 'attached', 'att_0000000000000001');
+async function record(home, over = {}, id = 'att_0000000000000001') {
+  const directory = join(home, 'attached', id);
   await mkdir(directory, { recursive: true });
   const file = join(directory, 'control.json');
   await writeFile(file, JSON.stringify({ pid: 123456, startIdentity: 'owned-start', nonce: 'synthetic', ...over }));
@@ -101,6 +101,18 @@ test('retirement timeout preserves home instead of claiming process absence', as
     await assert.rejects(t.hooks[0](), /did not retire/);
     assert.deepEqual(signals, [[123456, 'SIGKILL']]);
     await access(file);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('an invalid record does not prevent retirement of later authenticated controllers', async () => {
+  const t = fifo(), signals = []; let checks = 0;
+  const home = await attachedScratch(t, { identity: async () => ++checks === 1 ? 'owned-start' : null, signal: (...args) => signals.push(args) });
+  await record(home, { pid: 0, startIdentity: 'invalid' });
+  await record(home, {}, 'att_0000000000000002');
+  try {
+    await assert.rejects(t.hooks[0](), /invalid controller identity/);
+    assert.deepEqual(signals, [[123456, 'SIGKILL']]);
+    await access(home);
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 

@@ -760,6 +760,40 @@ for(const mode of ['timeout','overflow'])test('real inherited-pipe descendant is
   assert.equal(groupExists(child.pid),false);
  }finally{await retireGroup(child);}
 });
+test('group TERM reaches an owned descendant without parent forwarding',
+ {skip:process.platform==='win32'},async()=>{
+ let child;
+ const spawnOwned=(command,args,options)=>(child=spawn(command,args,{...options,detached:true}));
+ const worker=`process.on('SIGTERM',()=>{
+  process.stdout.write('DESCENDANT_TERM\\n',()=>process.exit(0));
+ });
+ process.send('ready');setInterval(()=>{},1000);`;
+ const source=`
+  const {spawn}=require('node:child_process');
+  const descendant=spawn(process.execPath,['-e',${JSON.stringify(worker)}],
+   {stdio:['ignore',process.stdout,process.stderr,'ipc']});
+  process.on('SIGTERM',()=>{process.stdout.write('PARENT_TERM\\n');});
+  descendant.once('message',()=>process.stdout.write('READY\\n'));
+  descendant.once('close',()=>process.exit(0));
+  setInterval(()=>{},1000);
+ `;
+ try{
+  const result=await bounded(runProcess(process.execPath,['-e',source],{timeoutMs:2000},{spawnProcess:spawnOwned}),5000);
+  assert.match(result.stdout,/^READY$/m);
+  assert.match(result.stdout,/^PARENT_TERM$/m);
+  assert.match(result.stdout,/^DESCENDANT_TERM$/m,'descendant received TERM directly');
+  assert.equal(result.timedOut,true);
+  assert.equal(result.overflow,false);
+  assert.equal(result.cleanup.scope,'process-group');
+  assert.equal(result.cleanup.state,'confirmed');
+  assert.equal(result.cleanup.groupId,child.pid);
+  assert.equal(groupExists(child.pid),false);
+ }finally{
+  // The parent reaps the only descendant before exiting.
+  if(child?.pid&&child.exitCode===null&&child.signalCode===null)await retireGroup(child);
+ }
+
+});
 test('real subprocess preserves UTF-8 split across separate stdout and stderr writes',async()=>{
  const source=`
   const out=Buffer.from('A€😀Z'),err=Buffer.from('é界');
