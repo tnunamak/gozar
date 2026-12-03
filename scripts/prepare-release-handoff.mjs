@@ -59,7 +59,7 @@ function inventory(bytes,onPackage=()=>{},onMember=()=>{}){
   if(![0,48].includes(type)||members.some(m=>m.path===path))throw new Error('Nonregular or duplicate archive member');
   members.push({path,bytes:size,sha256:hash(body)});
   if(path==='package.json')onPackage(body);
-  onMember(path,body);
+  onMember(path,body,number(h.subarray(100,108)));
  }
  if(!ended||pax||data.subarray(at).some(x=>x!==0)||!members.length)throw new Error('Invalid archive end');
  return members;
@@ -137,7 +137,8 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   const expectedMembers=dryRunEntries[0].files.map(file=>file?.path);
   if(expectedMembers.some(path=>typeof path!=='string'||!path||path.startsWith('/')||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..'))||
      new Set(expectedMembers).size!==expectedMembers.length)throw new Error('Unknown or ambiguous npm dry-run membership');
-  if(sourcePackage.files?.includes(generatedPackageDirectory+'/')){
+  if(Array.isArray(sourcePackage.files)&&sourcePackage.files.some(entry=>
+   typeof entry==='string'&&entry.replace(/^\.\//,'').replace(/\/$/,'').replace(/\/\*\*$/,'')===generatedPackageDirectory)){
    for(const path of requiredGeneratedMembers){
     if(!generated.has(path)||!expectedMembers.includes(path))throw new Error(`Missing required generated member: ${path}`);
    }
@@ -149,8 +150,12 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
   if(!info.isFile()||info.isSymbolicLink())throw new Error('Archive must be regular');
   const bytes=await readFile(tarball);
   let archivePackage;
-  const memberBodies=new Map();
-  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);},(path,body)=>memberBodies.set(path,body));
+  const memberBodies=new Map(),memberModes=new Map();
+  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);},(path,body,mode)=>{
+   memberBodies.set(path,body);memberModes.set(path,mode);
+  });
+  const bins=typeof sourcePackage.bin==='string'?[sourcePackage.bin]:Object.values(sourcePackage.bin??{});
+  const binPaths=new Set(bins.filter(path=>typeof path==='string').map(path=>path.replace(/^\.\//,'')));
   const actualMembers=members.map(member=>member.path).sort(),expected=expectedMembers.slice().sort();
   if(JSON.stringify(actualMembers)!==JSON.stringify(expected))throw new Error('Archive membership differs from npm dry-run expectation');
   const tree=(await call('git',['ls-tree','-r','-z','--full-tree',sourceSha])).split('\0');
@@ -161,13 +166,17 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
    if(tab<0)throw new Error('Invalid source commit tree');
    const [mode,type,object]=record.slice(0,tab).split(' ');
    if(!mode||!['blob','commit'].includes(type)||!/^[a-f0-9]{40}$/.test(object??''))throw new Error('Invalid source commit tree');
-   if(type==='blob')sourceBlobs.set(record.slice(tab+1),object);
+   if(type==='blob')sourceBlobs.set(record.slice(tab+1),{object,mode});
   }
   for(const member of members){
    const generatedInput=generated.get(member.path),body=memberBodies.get(member.path);
    const sourceBlob=sourceBlobs.get(member.path);
    if(sourceBlob){
-    if(sourceBlob!==gitBlobId(body))throw new Error(`Archive member does not match source commit blob: ${member.path}`);
+    if(sourceBlob.object!==gitBlobId(body))throw new Error(`Archive member does not match source commit blob: ${member.path}`);
+    // npm normalizes declared bins to executable even when Git stores them as 100644.
+    const executable=sourceBlob.mode==='100755'||binPaths.has(member.path);
+    if(((memberModes.get(member.path)&0o111)!==0)!==executable)
+     throw new Error(`Archive member executable mode does not match the source commit: ${member.path}`);
     continue;
    }
    if(generatedInput){

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,chmod,stat} from 'node:fs/promises';
+import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -91,6 +92,31 @@ test('archive cannot claim sourceSha for bytes from a transient worktree edit',a
  await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run}),/source commit|source blob/i);
  assert.equal(await readFile(sourcePath,'utf8'),'committed bytes');
 });
+
+for(const changed of [false,true])test('binds executable mode while allowing npm bin normalization: '+changed,async t=>{
+ const f=await fixture(t);
+ const info=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',bin:{gozar:'./bin.js'},files:['bin.js','helper.sh']});
+ f.sourceFiles={'package.json':info,'bin.js':'#!/usr/bin/env node\n','helper.sh':'#!/bin/sh\n'};
+ for(const [name,bytes] of Object.entries(f.sourceFiles))
+  await writeFile(join(f.root,name),bytes,{mode:0o644});
+ const stub=injected(f);
+ const npmConfig=join(f.dir,'empty.npmrc');
+ await writeFile(npmConfig,'');
+ const run=async(command,args,options)=>{
+  if(command==='git')return stub.run(command,args,options);
+  const flip=changed&&!args.includes('--dry-run'),helper=join(f.root,'helper.sh');
+  if(flip)await chmod(helper,0o755);
+  try{return spawnSync(command,args,{...options,encoding:'utf8',timeout:20000,env:{
+   ...options.env,HOME:f.dir,npm_config_userconfig:npmConfig,npm_config_cache:join(f.dir,'npm-cache'),
+  }});}
+  finally{if(flip)await chmod(helper,0o644);}
+ };
+ const prepared=prepareReleaseHandoff({...f,sourceSha:sha},{run});
+ if(changed)await assert.rejects(prepared,/archive.*executable mode.*helper\.sh/i);
+ else assert.equal((await prepared).status,'prepared-consumer-pending');
+ assert.equal((await stat(join(f.root,'helper.sh'))).mode&0o111,0);
+});
+
 test('generated package inputs are preserved when they match the prepack snapshot',async t=>{
  const f=await fixture(t),path='packages/gozar-core/generated/gozar_core_bg.wasm',artifact='wasm bytes';
  const generated=join(f.root,path);await mkdir(join(f.root,'packages/gozar-core/generated'),{recursive:true});
@@ -149,19 +175,28 @@ test('tracked file in generated directory is checked against its Git blob first'
  await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/source commit blob/i);
 });
 const generatedNames=['package.json','gozar_core.js','gozar_core.d.ts','gozar_core_bg.wasm','gozar_core_bg.wasm.d.ts'];
-for(const missing of generatedNames)test('declared WASM package refuses a member absent throughout packing: '+missing,async t=>{
- const f=await fixture(t),directory='packages/gozar-core/generated';
- const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[directory+'/']});
+const generatedDirectory='packages/gozar-core/generated';
+const missingDeclarations=[
+ ...generatedNames.map(missing=>[generatedDirectory+'/',missing]),
+ ...[generatedDirectory,'./'+generatedDirectory,'./'+generatedDirectory+'/',generatedDirectory+'/**',generatedDirectory+'/*.js']
+  .map(entry=>[entry,'gozar_core.d.ts']),
+];
+for(const [entry,missing] of missingDeclarations)test(`WASM files entry ${entry} with ${missing} absent throughout packing`,async t=>{
+ const f=await fixture(t),directory=generatedDirectory;
+ const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[entry]});
  await writeFile(join(f.root,'package.json'),pkg);f.sourceFiles['package.json']=pkg;
  await mkdir(join(f.root,directory),{recursive:true});
  const files={'package.json':pkg};
  for(const name of generatedNames){
   if(name===missing)continue;
-  const path=directory+'/'+name;files[path]='fixture '+name;
-  await writeFile(join(f.root,path),files[path]);
+  const path=directory+'/'+name,body='fixture '+name;
+  await writeFile(join(f.root,path),body);
+  if(entry!==directory+'/*.js'||name.endsWith('.js'))files[path]=body;
  }
  f.bytes=archive(files);f.expectedMembers=Object.keys(files);
- await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/required generated member/i);
+ const prepared=prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run});
+ if(entry===directory+'/*.js')assert.deepEqual((await prepared).generatedMembers.map(member=>member.path),[directory+'/gozar_core.js']);
+ else await assert.rejects(prepared,/required generated member/i);
 });
 for(const omit of [false,true])test('declared WASM package requires its fixed output set in npm membership: '+omit,async t=>{
  const f=await fixture(t),directory='packages/gozar-core/generated';
