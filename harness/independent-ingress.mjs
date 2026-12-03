@@ -34,10 +34,13 @@ export async function startIndependentIngress({ directory, target, recipe: fixtu
   let child, exited, stopping, startIdentity, args, outputFailure;
   let output = Buffer.alloc(0);
   const stopChild = () => stopping ??= (async () => {
-    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-    child.kill('SIGTERM');
-    const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
-    try { await exited; } finally { clearTimeout(timer); }
+    if (!child?.pid) return;
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      try { await exited; } finally { clearTimeout(timer); }
+    }
+    child.stdout.destroy(); child.stderr.destroy();
   })();
   const transcript = () => {
     // Decoding malformed UTF-8 can expand it, so cap the displayed bytes too.
@@ -56,7 +59,7 @@ export async function startIndependentIngress({ directory, target, recipe: fixtu
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     args = recipe.args.map(arg => arg.replaceAll('{gatePort}', String(server.address().port)).replaceAll('{privateKnownHostsPath}', knownHosts));
     child = spawn(recipe.program, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    exited = new Promise(resolve => child.once('close', resolve));
+    exited = new Promise(resolve => child.once('exit', resolve));
     const origin = await new Promise((resolve, reject) => {
       let settled = false;
       const finish = (error, origin) => {

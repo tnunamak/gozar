@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { startIndependentIngress } from '../../harness/independent-ingress.mjs';
@@ -71,4 +71,46 @@ test('independent ingress stops its child when output exceeds the byte limit aft
   assert.notEqual(await processIdentity(pid), startIdentity, 'excess-output fixture process was not cleaned up');
   assert.match(ingress.failure()?.message ?? '', /output limit/);
   assert.ok(Buffer.byteLength(ingress.transcript()) <= 2048);
+});
+
+
+test('ingress close does not wait for descendant-inherited pipes', async () => {
+  const base = process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests');
+  await mkdir(base, { recursive: true });
+  const directory = await mkdtemp(join(base, 'ingress-inherited-'));
+  const pidFile = join(directory, 'owned-descendant');
+  const target = await startDummy();
+  let ingress, stopping, pid, identity, watchdog;
+  const source = `
+    const {spawn}=require('node:child_process'),fs=require('node:fs');
+    const child=spawn(process.execPath,['-e',"process.send('ready');setInterval(()=>{},1000)"],
+      {stdio:['ignore',process.stdout,process.stderr,'ipc']});
+    child.once('message',()=>{fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));console.log('https://fixture.invalid');});
+    setInterval(()=>{},1000);
+  `;
+  try {
+    ingress = await startIndependentIngress({ directory, target: target.origin, recipe: {
+      program: process.execPath, args: ['-e', source], timeoutMs: 5000, maxOutputBytes: 4096,
+      parser: { constraints: { hostnamePattern: '^fixture\\.invalid$' } },
+    } });
+    pid = Number(await readFile(pidFile, 'utf8'));
+    assert.ok(Number.isSafeInteger(pid) && pid > 0);
+    identity = await processIdentity(pid);
+    assert.ok(identity);
+    stopping = ingress.close();
+    const result = await Promise.race([
+      stopping,
+      new Promise(resolve => { watchdog = setTimeout(() => resolve('inherited pipes still held'), 1000); }),
+    ]);
+    assert.notEqual(result, 'inherited pipes still held', 'close must settle after its direct child exits');
+    assert.equal(result.processGone, true);
+    assert.equal(await processIdentity(pid), identity, 'the inherited-pipe witness must still be alive');
+  } finally {
+    clearTimeout(watchdog);
+    if (identity && await processIdentity(pid) === identity) process.kill(pid, 'SIGKILL');
+    if (stopping) await stopping;
+    else if (ingress) await ingress.close();
+    await target.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

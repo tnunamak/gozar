@@ -211,8 +211,8 @@ finally {
       ['sentinel', async () => { if (sentinel && sentinel.exitCode === null && sentinel.signalCode === null) { const exited = once(sentinel, 'exit'); sentinel.kill('SIGTERM'); await exited; } }],
       ['independent-ingress', async () => {
         if (!ingress) return;
-        report.independentIngress.fixtureCleanup = await ingress.close();
-        report.independentIngress.transcript = ingress.transcript();
+        try { report.independentIngress.fixtureCleanup = await ingress.close(); }
+        finally { report.independentIngress.transcript = ingress.transcript(); }
         const failure = ingress.failure();
         if (failure) throw failure;
       }],
