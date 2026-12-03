@@ -88,3 +88,31 @@ test('outside receipt deposit retries absent and partial JSON within its deadlin
   }), error => error === denied);
   assert.equal(time, 0);
 });
+
+
+test('outside receipt deadline bounds a stalled read and requests cancellation', async () => {
+  let signal, finish, watchdog;
+  const read = (_path, options) => { signal = options.signal; return new Promise(resolve => { finish = resolve; }); };
+  try {
+    const result = await Promise.race([
+      pollOutsideReceipt('synthetic', { read, timeoutMs: 20 }),
+      new Promise(resolve => { watchdog = setTimeout(() => resolve('read still pending'), 1000); }),
+    ]);
+    assert.equal(result, undefined, 'a stalled read must not outlive the receipt deadline');
+    assert.equal(signal.aborted, true);
+    finish('{"late":true}');
+  } finally { clearTimeout(watchdog); }
+});
+
+test('outside receipt deadline preserves an earlier parse failure when the next read stalls', async () => {
+  let reads = 0, watchdog;
+  try {
+    await assert.rejects(Promise.race([
+      pollOutsideReceipt('synthetic', {
+        timeoutMs: 20, intervalMs: 1,
+        read: async () => ++reads === 1 ? '{' : new Promise(() => {}),
+      }),
+      new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('read still pending')), 1000); }),
+    ]), SyntaxError);
+  } finally { clearTimeout(watchdog); }
+});

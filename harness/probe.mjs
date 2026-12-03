@@ -10,11 +10,22 @@ export async function pollOutsideReceipt(path, {
   timeoutMs = 15_000, intervalMs = 250,
 }) {
   const deadline = now() + timeoutMs;
+  const expired = Symbol('receipt deadline');
   let lastParseError;
   while (now() < deadline) {
-    let body;
-    try { body = await read(path, 'utf8'); }
+    const controller = new AbortController();
+    let body, timer;
+    try {
+      body = await Promise.race([
+        read(path, { encoding: 'utf8', signal: controller.signal }),
+        new Promise(resolve => {
+          timer = setTimeout(() => { resolve(expired); controller.abort(); }, Math.max(0, deadline - now()));
+        }),
+      ]);
+    }
     catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    finally { clearTimeout(timer); }
+    if (body === expired) break;
     if (now() >= deadline) break;
     if (body !== undefined) {
       try { return JSON.parse(body); }
