@@ -138,9 +138,9 @@ export function createDetectionCache({ now = Date.now, ttlMs = 15_000 } = {}) {
     if (explicit) {
       const started = entry.generation;
       const done = await startRefresh(entry, key, detect, admission);
-      // A displaced read (a mutation dropped the entry while it awaited) is never served.
+      // An invalidation can retire both the probe and the configuration it observed.
       if (entries.get(key) !== entry || entry.generation !== started)
-        return { saved, detection: { checkedAt: null, fresh: false, refreshing: false }, inspection: declaredUnknown(scope.adapter) };
+        return { saved: await readConfiguration(), detection: { checkedAt: null, fresh: false, refreshing: false }, inspection: declaredUnknown(scope.adapter) };
       if (done) live = inspectionOf(entry.adapter, done.observation, entry.platform);
     }
     if (entry.projection === null)

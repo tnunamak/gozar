@@ -24,7 +24,7 @@ export async function storeSecret({ home, value }) {
   const directory = await secretDirectory(home, true);
   const handle = `sec_${randomBytes(16).toString('hex')}`;
   const file = await open(join(directory, handle), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); bytes.fill(0); }
+  try { await file.writeFile(bytes); await file.sync(); } finally { bytes.fill(0); await file.close(); }
   return { handle };
 }
 

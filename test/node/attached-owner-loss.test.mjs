@@ -42,6 +42,8 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   const seen = { removes: [], gatePort: null, closes: 0, forwardingOpenAtRemove: null, release: null };
   let release;
   const hang = new Promise(resolve => { release = resolve; });
+  let releaseClose;
+  const closePending = new Promise(resolve => { releaseClose = resolve; });
   const adapter = stubAdapter('fake-owner-loss', { caps: properties() });
   adapter.mode = removal;
   adapter.create = async (ctx, plan) => {
@@ -64,6 +66,7 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
         if (closeFailure === 'throw') throw new Error('synchronous close refusal');
         if (closeFailure === 'reject') return Promise.reject(new Error('asynchronous close refusal'));
         if (closeFailure === 'hang') return new Promise(() => {});
+        if (closeFailure === 'late') return closePending.then(() => new Promise(resolve => proofServer.close(resolve)));
         return new Promise(resolve => proofServer.close(resolve));
       },
     }); };
@@ -92,7 +95,7 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   run.catch(() => {});
   const cleanup = async () => { // only a failing run gets here with a live controller: make it finishable
     if (settled) return;
-    adapter.mode = 'ok'; closeFailure = null; release();
+    adapter.mode = 'ok'; closeFailure = null; release(); releaseClose();
     await controlAttached(directory, { type: 'close', handleId: handle.id, generation: 1 }, 2_000).catch(() => {});
     await controlAttached(directory, { type: 'finalize-removal', handleKind: 'attached', handleId: handle.id, generation: 1 }, 2_000).catch(() => {});
     await Promise.race([run.catch(() => {}), sleep(2_000)]);
@@ -109,7 +112,7 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   else await until(async () => (await json(join(directory, 'state.json')).catch(() => null))?.phase, phase => phase === 'usable');
   assert.equal(await accepts(seen.gatePort), true, 'forwarding is open while the owner holds the lease');
   const foreignBefore = await accepts(foreignPort);
-  return { adapter, clock, seen, run, directory, handle, bootstrap, foreignPort, foreignBefore, release, isSettled: () => settled,
+  return { adapter, clock, seen, run, directory, handle, bootstrap, foreignPort, foreignBefore, release, releaseClose, isSettled: () => settled,
     expire: () => { clock.t += 60_000; } };
 }
 const exitBounded = run => Promise.race([run, sleep(EXIT_BOUND_MS).then(() => { throw new Error('controller outlived its owner past the teardown bound'); })]);
@@ -288,6 +291,39 @@ test('owner loss: late removal success cannot erase unconfirmed local forwarding
   assert.equal(state.phase, 'uncertain');
   assert.match(state.lastView.cleanup.message, /local forwarding/i);
   assert.deepEqual(state.resourceRemoval.handle, s.handle, 'remote removal milestone remains separate');
+});
+
+test('owner loss: late local closure clears only local uncertainty', async t => {
+  for (const [removal, managedReference, remaining] of [
+    ['debt', false, /provider still holds/],
+    ['ok', true, /configuration reference/],
+    ['ok', false, null],
+  ]) {
+    const s = await scenario(t, { forwarding: 'proof-session', removal, managedReference, closeFailure: 'late' });
+    const read = () => json(join(s.directory, 'state.json'));
+    s.expire();
+    const pending = await until(read, state => /local forwarding/i.test(state.lastView.cleanup.message ?? ''));
+    assert.equal(pending.lastView.cleanup.state, 'unconfirmed');
+    assert.equal(await accepts(s.seen.gatePort), true);
+    s.releaseClose();
+    await exitBounded(s.run);
+    const settled = await read();
+    if (remaining) {
+      assert.equal(settled.lastView.cleanup.state, 'unconfirmed');
+      assert.match(settled.lastView.cleanup.message, remaining);
+      assert.equal(settled.phase, 'uncertain');
+      assert.equal(Boolean(settled.resourceRemoval), removal === 'ok');
+    } else {
+      assert.equal(settled.phase, 'released');
+      assert.equal(settled.lastView.cleanup.state, 'confirmed');
+    }
+    assert.deepEqual(settled.handle, s.handle);
+    assert.ok(settled.receipt);
+    assert.equal(s.seen.closes, 1);
+    assert.equal(s.seen.removes.length, 1);
+    assert.equal(await accepts(s.seen.gatePort), false);
+    assert.equal(await accepts(s.foreignPort), true);
+  }
 });
 
 test('owner loss: a late proof session records its failed close without inventing a removal', async t => {

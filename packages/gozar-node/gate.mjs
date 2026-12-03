@@ -13,6 +13,9 @@ export function validateLifetimeMs(value) {
 export const STRIPPED_FORWARDING_HEADERS = Object.freeze(['x-forwarded-for', 'forwarded', 'x-real-ip', 'x-forwarded-host']);
 export const NORMALISED_HEADER = 'x-forwarded-for';
 
+const portConflicts = new WeakSet();
+export const isGatePortConflict = error => portConflicts.has(error);
+
 export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = () => {}, listenPort = 0 } = {}) {
   validateLifetimeMs(lifetimeMs);
   let secretPath = `/.gozar-${randomBytes(24).toString('hex')}`;
@@ -62,7 +65,9 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(listenPort, '127.0.0.1', resolve); });
   } catch (error) {
     if (error?.code === 'EADDRINUSE') {
-      throw gozarError('provider_unavailable', 'Local connector port is already in use', null, { code: 'gate_port_in_use' });
+      const conflict = gozarError('provider_unavailable', 'Local connector port is already in use', null, { code: 'gate_port_in_use' });
+      portConflicts.add(conflict);
+      throw conflict;
     }
     throw error;
   }

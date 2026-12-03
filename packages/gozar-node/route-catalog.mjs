@@ -178,8 +178,8 @@ export function inspectionOf(adapter, detection, platform) {
 }
 
 /**
- * Read-only observation of one adapter. A failing probe is an `unknown` state, never a thrown catalog error;
- * on a platform other than Linux nothing is probed and the adapter is `unsupported`.
+ * Read-only observation of one adapter. A handled probe failure can preserve `action-required`;
+ * other probe failures produce `unknown`. Unsupported platforms skip the probe.
  */
 export async function inspectAdapter(adapter, context, platform) {
   if (!supportedPlatform(platform)) return { ...{ adapter, properties: adapter.definition.capabilities, actions: [] }, state: 'unsupported', facts: null, probed: false };

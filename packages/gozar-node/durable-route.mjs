@@ -746,6 +746,8 @@ export async function ensureRoute(request, deps) {
       const entry = durableEntry(adapters, record.adapterId);
       const { capability } = entry;
       if (record.state === 'suspending') {
+        if (record.cleanupDebt)
+          throw refuse('uncertain', 'The last pause could not be confirmed. Retry the pause or remove the route before resuming.');
         await removeListener(dir, record, adapters, ctx, { suspend: true });
         record = await load(dir, routeId);
       }
@@ -822,7 +824,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
   const keep = async (reason, providerRemoved = false) => {
     const cleanupDebt = { reason, port: pin?.port ?? null };
     await save(dir, { ...record, cleanupDebt });
-    if (suspend) throw refuse(reason === 'address_changed' ? reason : 'uncertain', `Cannot suspend: ${reason}; the rule was left in place`);
+    if (suspend) throw refuse(reason === 'address_changed' ? reason : 'uncertain', `Could not confirm the pause (${reason}). The route is no longer shown as available.`);
     return { removed: false, providerRemoved, cleanupDebt };
   };
   if (!pin) return keep('missing-ownership-receipt');
@@ -869,7 +871,14 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     if (['uncertain', 'address_changed'].includes(current.state)) throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
     if (facet.slots(observed.snapshot, { target: record.target }).find(item => item.slot === record.intent.port)?.adoptOnly)
       throw refuse('address_changed', 'Cannot suspend an adopt-only port: Gozar cannot restore its rule; leave it running or release it');
-    await removeListener(dir, record, adapters, ctx, { suspend: true });
+    try {
+      await removeListener(dir, record, adapters, ctx, { suspend: true });
+    } catch (error) {
+      const pending = await load(dir, routeId);
+      if (pending?.state !== 'suspending' || pending.cleanupDebt) throw error;
+      await save(dir, { ...pending, cleanupDebt: { reason: 'pause-outcome-unconfirmed', port: (pending.receipt ?? pending.intent).port } });
+      throw refuse('uncertain', "The route is no longer shown as available because Gozar couldn't verify the provider outcome.");
+    }
     record = await load(dir, routeId);
     return { schemaVersion: 1, route: view(record) };
   });
@@ -1052,7 +1061,7 @@ export async function adoptRoute(request, deps) {
 // --- Status ---
 
 // Re-observe and re-verify every durable record. A route verified while nothing is published yet
-// is published under the reservation lock; nothing else changes.
+// is published under the reservation lock. Explicit checks can also renew an expiring lease.
 export async function statusRoutes({ routeId, home = defaultHome(), canonical = false } = {}, deps) {
   if (routeId !== undefined) routeIdValue(routeId);
   // `deps.observe` is the watch's read: under a declared host boundary it proves nothing (see lastProofs).
@@ -1099,13 +1108,32 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
     }
     if (current.state === 'usable' && record.origin === null && !observing) {
       // First successful verification after a crash or a failed check: publish it durably.
-      const published = await reserved(home, async locked => {
-        const fresh = await load(locked, record.routeId);
-        if (!fresh || fresh.generation !== record.generation || fresh.origin !== null || !fresh.receipt) return null;
-        return (await publish(locked, fresh, current.verification)).record;
-      }).catch(() => null);
-      if (published) record = published;
-      else current.state = 'unverified';
+      try {
+        const published = await reserved(home, async locked => {
+          const fresh = await load(locked, record.routeId);
+          if (!fresh || fresh.generation !== record.generation || ineligibleStates.includes(fresh.state) ||
+              await stopped(locked, record.routeId) || !fresh.receipt) return null;
+          if (fresh.origin !== null) return fresh;
+          return (await publish(locked, fresh, current.verification)).record;
+        });
+        if (published) {
+          record = published;
+          current.state = published.state;
+          current.verification = published.verification;
+        } else {
+          current.state = 'unverified';
+          current.verification = { ...current.verification, status: 'unverified' };
+          routes.push(view(record, current, extra));
+          continue;
+        }
+      } catch (error) {
+        current.state = 'unverified';
+        current.verification = { ...current.verification, status: 'unverified' };
+        if (error.code !== 'route_releasing') current.cleanupDebt = record.cleanupDebt ??
+          { reason: 'publication-write-unconfirmed', message: 'Gozar could not confirm saving the verified address. The provider rule may still be active.' };
+        routes.push(view(record, current, extra));
+        continue;
+      }
     }
     // The lease write is guarded again: a release that committed since the checks above must not be renewed.
     // Lease renewal is a provider write, so it belongs to an explicit check, never to an observation.

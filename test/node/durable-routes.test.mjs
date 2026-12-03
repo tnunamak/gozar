@@ -503,6 +503,30 @@ test('13. crash after the receipt, before verification: the next ensure verifies
   assert.equal(w.writes().length, 1);
 });
 
+test('a status publication write failure stays unverified and distinguishes retained rule debt', async t => {
+  const w = await world(t);
+  const port = w.app.address().port;
+  await close(w.app);
+  assert.equal((await w.ensure()).result.route.origin, null);
+  assert.ok((await w.record()).receipt);
+  const verifier = createServiceVerifier();
+  const app = http.createServer((req, res) => { if (!verifier(req, res)) res.end('app'); });
+  await listen(app, port);
+  t.after(() => close(app));
+
+  const writes = w.writes().length;
+  const { result } = await w.run('status', {}, { GOZAR_TEST_FAIL_PUBLICATION: '1' });
+  const [route] = result.routes;
+  assert.equal(route.state, 'unverified');
+  assert.equal(route.verification.status, 'unverified');
+  assert.equal(route.cleanupDebt?.reason, 'publication-write-unconfirmed');
+  assert.equal((await w.record()).origin, null);
+  assert.equal(w.writes().length, writes);
+  assert.equal((await w.run('status')).result.routes[0].state, 'usable');
+  assert.equal((await w.record()).origin, w.origin);
+  assert.equal(w.writes().length, writes);
+});
+
 test('14. release with a changed rule keeps cleanup debt and the record, and leaves the foreign rule untouched', async t => {
   const w = await world(t);
   await w.ensure();
@@ -1334,6 +1358,43 @@ test('34. S1 suspend deletes only its exact receipt with CAS; foreign edits and 
     }
     assert.deepEqual(await w.cliCalls(), []);
   }
+});
+
+test('a refused pause withdraws publication without allowing resume to remove the rule', async t => {
+  const w = await world(t);
+  await w.ensure();
+  const original = structuredClone(w.state.config);
+  w.state.beforePost = foreignRule(8443, 'http://127.0.0.1:9');
+  const writes = w.writes().length;
+  const refused = await suspend(w);
+  assert.equal(refused.error?.code, 'uncertain');
+  assert.match(refused.error?.message ?? '', /no longer shown as available/i);
+  assert.equal((await w.record()).state, 'suspending');
+  assert.equal((await w.record()).cleanupDebt?.reason, 'rule-changed');
+  assert.equal(w.writes().length, writes, 'the raced pause never wrote');
+
+  // The original rule can become observable again before a later resume.
+  w.edit(state => { state.config = structuredClone(original); });
+  const resume = await w.run('ensure', w.request);
+  assert.equal(resume.error?.code, 'uncertain');
+  assert.deepEqual(w.state.config, original);
+  assert.equal(w.writes().length, writes, 'resume may not perform the refused pause');
+});
+
+test('a failed readback after pause keeps uncertainty and blocks an implicit retry on resume', async t => {
+  const w = await world(t);
+  await w.ensure();
+  w.state.failReadback = true;
+  const writes = w.writes().length;
+  const failed = await suspend(w);
+  assert.equal(failed.error?.code, 'uncertain');
+  assert.match(failed.error?.message ?? '', /couldn't verify the provider outcome/i);
+  assert.equal((await w.record()).state, 'suspending');
+  assert.equal((await w.record()).cleanupDebt?.reason, 'pause-outcome-unconfirmed');
+  assert.equal(w.writes().length, writes + 1, 'the provider applied the removal');
+  const resume = await w.run('ensure', w.request);
+  assert.equal(resume.error?.code, 'uncertain');
+  assert.equal(w.writes().length, writes + 1);
 });
 
 test('35. S2 a suspended route keeps its pin, intent, consent and slot reservation', async t => {
