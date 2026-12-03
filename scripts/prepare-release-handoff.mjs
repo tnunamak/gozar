@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {readFile,writeFile,mkdir,lstat,realpath} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,lstat,realpath,readdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {spawnSync} from 'node:child_process';
@@ -8,6 +8,10 @@ import {pathToFileURL} from 'node:url';
 import {completeFixtureScreen,completeFixtureLifecycle,installedStepFailed,optionalPackageNames} from './release-installed-journey.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
+const generatedPackageDirectory='packages/gozar-core/generated';
+// The Node target from scripts/build-wasm.sh ships glue, types, WASM and CommonJS metadata.
+const requiredGeneratedMembers=['package.json','gozar_core.js','gozar_core.d.ts','gozar_core_bg.wasm','gozar_core_bg.wasm.d.ts']
+ .map(name=>generatedPackageDirectory+'/'+name);
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const save=(path,value)=>writeFile(path,JSON.stringify(value,null,2)+'\n',{mode:0o600});
 export function parsePackOutput(text){
@@ -21,7 +25,7 @@ export function parsePackOutput(text){
  if(basename(entry.filename)!==entry.filename||!entry.filename.endsWith('.tgz'))throw new Error('Unsafe npm archive filename');
  return entry;
 }
-function inventory(bytes,onPackage=()=>{}){
+function inventory(bytes,onPackage=()=>{},onMember=()=>{}){
  const data=gunzipSync(bytes,{maxOutputLength:256*1024*1024}),members=[];let at=0,pax=null,ended=false;
  const str=b=>b.toString().replace(/\0.*$/s,'');
  const number=b=>{const s=str(b).trim();if(!/^[0-7]*$/.test(s))throw new Error('Unsupported tar number');return parseInt(s||'0',8);};
@@ -55,9 +59,41 @@ function inventory(bytes,onPackage=()=>{}){
   if(![0,48].includes(type)||members.some(m=>m.path===path))throw new Error('Nonregular or duplicate archive member');
   members.push({path,bytes:size,sha256:hash(body)});
   if(path==='package.json')onPackage(body);
+  onMember(path,body,number(h.subarray(100,108)));
  }
  if(!ended||pax||data.subarray(at).some(x=>x!==0)||!members.length)throw new Error('Invalid archive end');
  return members;
+}
+function gitBlobId(bytes){return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');}
+function coversGeneratedDirectory(entry){
+ if(typeof entry!=='string')return false;
+ const folder=entry.replace(/^\.\//,'').replace(/\/\*\*\/?$/,'').replace(/\/$/,'');
+ if(!folder||folder.split('/').some(part=>!part||part==='.'||part==='..')||
+    ['*','?','[',']','{','}','!','\\'].some(glob=>folder.includes(glob)))return false;
+ return folder===generatedPackageDirectory||generatedPackageDirectory.startsWith(folder+'/');
+}
+async function generatedArtifacts(root){
+ const base=generatedPackageDirectory,files=new Map();
+ async function walk(directory){
+  let entries;
+  try{entries=await readdir(directory,{withFileTypes:true});}
+  catch(error){if(error.code==='ENOENT')return;throw error;}
+  for(const entry of entries){
+   const absolute=join(directory,entry.name),path=relative(root,absolute).split(sep).join('/'),info=await lstat(absolute);
+   if(info.isSymbolicLink())throw new Error(`Generated package input must be a regular file: ${path}`);
+   if(info.isDirectory())await walk(absolute);
+   else if(info.isFile()){
+    const bytes=await readFile(absolute);files.set(path,{bytes:bytes.length,sha256:hash(bytes)});
+   }else throw new Error(`Generated package input must be a regular file: ${path}`);
+  }
+ }
+ const directory=join(root,base);
+ let info;
+ try{info=await lstat(directory);}
+ catch(error){if(error.code==='ENOENT')return files;throw error;}
+ if(info.isSymbolicLink()||!info.isDirectory())throw new Error(`Generated package inputs must be a real directory: ${base}`);
+ await walk(directory);
+ return files;
 }
 function checkGate(gate,sourceSha){
  if(gate?.schemaVersion!==1||gate.kind!=='gozar-offline-host-gate'||gate.status!=='passed'||gate.sourceSha!==sourceSha||
@@ -81,7 +117,7 @@ export async function prepareReleaseHandoff({root,sourceSha,gateReceipt,outputDi
  if(!(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)))throw new Error('Output must be outside source');
  const steps=[],env=environment();
  async function call(command,args){
-  const result=await run(command,args,{cwd:root,env});
+  const result=await run(command,args,{cwd:root,env:command==='git'?{...env,GIT_NO_REPLACE_OBJECTS:'1'}:env});
   steps.push({command,args,result});
   if(result.status!==0||result.signal||result.error){const error=new Error('Release subprocess failed');error.result={...result,error:result.error?String(result.error):undefined};throw error;}
   return result.stdout;
@@ -93,20 +129,82 @@ export async function prepareReleaseHandoff({root,sourceSha,gateReceipt,outputDi
  await clean();
  await mkdir(output,{mode:0o700});
  const manifestPath=join(output,'manifest.json');
- const manifest={schemaVersion:1,kind:'gozar-release-handoff',status:'failed',sourceSha,root,gateReceipt:gatePath,gateReceiptSha256:hash(gateBytes),
+const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sourceSha,root,gateReceipt:gatePath,gateReceiptSha256:hash(gateBytes),
   outputDirectory:output,publishCommand:null,steps,
-  limits:['ngrok rows are detect-only; no credentialed/live-provider acceptance claimed','consumer journey unresolved until exact artifact PASS receipt','host receipts are trusted local evidence, not cryptographic attestations']};
+  sourceBinding:{schemaVersion:1,kind:'git-blobs-plus-generated-snapshot',sourceSha,generatedDirectory:generatedPackageDirectory},
+  limits:['ngrok rows are detect-only; no credentialed/live-provider acceptance claimed','consumer journey unresolved until exact artifact PASS receipt','host receipts are trusted local evidence, not cryptographic attestations',
+   'ignored generated WASM package inputs are bound to their prepack snapshot, not Git blobs']};
  try{
+  const generated=await generatedArtifacts(root);
+  const tree=(await call('git',['ls-tree','-r','-z','--full-tree',sourceSha])).split('\0');
+  const sourceBlobs=new Map();
+  for(const record of tree){
+   if(!record)continue;
+   const tab=record.indexOf('\t');
+   if(tab<0)throw new Error('Invalid source commit tree');
+   const [mode,type,object]=record.slice(0,tab).split(' ');
+   if(!mode||!['blob','commit'].includes(type)||!/^[a-f0-9]{40}$/.test(object??''))throw new Error('Invalid source commit tree');
+   if(type==='blob')sourceBlobs.set(record.slice(tab+1),{object,mode});
+  }
+  const packageBlob=sourceBlobs.get('package.json');
+  if(!packageBlob||!['100644','100755'].includes(packageBlob.mode))
+   throw new Error('Source commit package.json must be a tracked regular file');
+  const packageBytes=Buffer.from(await call('git',['cat-file','blob',packageBlob.object]),'utf8');
+  if(gitBlobId(packageBytes)!==packageBlob.object)throw new Error('Source commit package.json blob does not match its object ID');
+  const sourcePackage=JSON.parse(packageBytes);
+  const dryRun=JSON.parse(await call('npm',['pack','--dry-run','--json','--ignore-scripts']));
+  const dryRunEntries=Array.isArray(dryRun)?dryRun:Object.values(dryRun??{});
+  if(dryRunEntries.length!==1||dryRunEntries[0]?.name!==sourcePackage.name||dryRunEntries[0]?.version!==sourcePackage.version||
+     !Array.isArray(dryRunEntries[0]?.files))throw new Error('Unknown or ambiguous npm dry-run output');
+  const expectedMembers=dryRunEntries[0].files.map(file=>file?.path);
+  if(expectedMembers.some(path=>typeof path!=='string'||!path||path.startsWith('/')||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..'))||
+     new Set(expectedMembers).size!==expectedMembers.length)throw new Error('Unknown or ambiguous npm dry-run membership');
+  if(Array.isArray(sourcePackage.files)&&sourcePackage.files.some(coversGeneratedDirectory)){
+   for(const path of requiredGeneratedMembers){
+    if(!generated.has(path)||!expectedMembers.includes(path))throw new Error(`Missing required generated member: ${path}`);
+   }
+  }
+  await clean();
   const packed=parsePackOutput(await call('npm',['pack','--json','--ignore-scripts=false','--pack-destination',output]));
   await clean();
   const tarball=join(output,packed.filename),info=await lstat(tarball);
   if(!info.isFile()||info.isSymbolicLink())throw new Error('Archive must be regular');
   const bytes=await readFile(tarball);
   let archivePackage;
-  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);});
-  if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version)throw new Error('Archive package identity does not match npm pack output');
+  const memberBodies=new Map(),memberModes=new Map();
+  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);},(path,body,mode)=>{
+   memberBodies.set(path,body);memberModes.set(path,mode);
+  });
+  const bins=typeof sourcePackage.bin==='string'?[sourcePackage.bin]:Object.values(sourcePackage.bin??{});
+  const binPaths=new Set(bins.filter(path=>typeof path==='string').map(path=>path.replace(/^\.\//,'')));
+  const actualMembers=members.map(member=>member.path).sort(),expected=expectedMembers.slice().sort();
+  if(JSON.stringify(actualMembers)!==JSON.stringify(expected))throw new Error('Archive membership differs from npm dry-run expectation');
+  for(const member of members){
+   const generatedInput=generated.get(member.path),body=memberBodies.get(member.path);
+   const sourceBlob=sourceBlobs.get(member.path);
+   if(sourceBlob){
+    if(sourceBlob.object!==gitBlobId(body))throw new Error(`Archive member does not match source commit blob: ${member.path}`);
+    // npm normalizes declared bins to executable even when Git stores them as 100644.
+    const executable=sourceBlob.mode==='100755'||binPaths.has(member.path);
+    if(((memberModes.get(member.path)&0o111)!==0)!==executable)
+     throw new Error(`Archive member executable mode does not match the source commit: ${member.path}`);
+    continue;
+   }
+   if(generatedInput){
+    if(member.bytes!==generatedInput.bytes||member.sha256!==generatedInput.sha256)
+     throw new Error(`Archive member changed from generated prepack snapshot: ${member.path}`);
+    continue;
+   }
+   if(member.path.startsWith(generatedPackageDirectory+'/'))
+    throw new Error(`Archive member is missing from generated prepack snapshot: ${member.path}`);
+   throw new Error(`Archive member does not match source commit blob: ${member.path}`);
+  }
+  if(archivePackage?.name!==packed.name||archivePackage?.version!==packed.version||
+     archivePackage?.name!==sourcePackage.name||archivePackage?.version!==sourcePackage.version)
+    throw new Error('Archive package identity does not match npm pack output and the source commit');
   Object.assign(manifest,{status:'prepared-consumer-pending',tarball,sha256:hash(bytes),archiveBytes:bytes.length,
-   package:{name:archivePackage.name,version:archivePackage.version},members});
+   package:{name:archivePackage.name,version:archivePackage.version},members,
+   generatedMembers:members.filter(member=>member.path.startsWith(generatedPackageDirectory+'/'))});
   await save(manifestPath,manifest);return manifest;
  }catch(error){manifest.failure={message:error.message,code:error.code??null,result:error.result??null};await save(manifestPath,manifest);throw error;}
 }
@@ -139,7 +237,10 @@ function checkConsumer(receipt,manifest,archivePackage){
 const quote=value=>"'"+value.replace(/'/g,"'\\''")+"'";
 export async function finalizeReleaseHandoff({manifestPath,consumerReceipt}){
  const manifest=await json(manifestPath);
- if(manifest?.schemaVersion!==1||manifest.kind!=='gozar-release-handoff'||manifest.status!=='prepared-consumer-pending')throw new Error('Unknown handoff manifest');
+ if(manifest?.schemaVersion!==2||manifest.kind!=='gozar-release-handoff'||manifest.status!=='prepared-consumer-pending'||
+    manifest.sourceBinding?.schemaVersion!==1||manifest.sourceBinding.kind!=='git-blobs-plus-generated-snapshot'||
+    manifest.sourceBinding.sourceSha!==manifest.sourceSha||manifest.sourceBinding.generatedDirectory!==generatedPackageDirectory)
+  throw new Error('Unknown or unbound handoff manifest');
  const info=await lstat(manifest.tarball);
  if(!info.isFile()||info.isSymbolicLink())throw new Error('Archive must be regular');
  const bytes=await readFile(manifest.tarball);
@@ -147,6 +248,8 @@ export async function finalizeReleaseHandoff({manifestPath,consumerReceipt}){
  let archivePackage;
  const members=inventory(bytes,body=>{archivePackage=JSON.parse(body);});
  if(!archivePackage||JSON.stringify(members)!==JSON.stringify(manifest.members))throw new Error('Archive inventory changed');
+ if(JSON.stringify(members.filter(member=>member.path.startsWith(generatedPackageDirectory+'/')))!==JSON.stringify(manifest.generatedMembers))
+  throw new Error('Generated member inventory changed');
  if(archivePackage.name!==manifest.package?.name||archivePackage.version!==manifest.package?.version)throw new Error('Archive package identity does not match the handoff manifest');
  const gateBytes=await readFile(manifest.gateReceipt);
  if(hash(gateBytes)!==manifest.gateReceiptSha256)throw new Error('Host gate receipt changed');
