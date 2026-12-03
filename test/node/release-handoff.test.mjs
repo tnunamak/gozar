@@ -234,7 +234,7 @@ for(const field of ['files','bin'])test('committed policy wins over transient wo
    field==='files'?/missing required generated member/i:/executable mode.*helper\.js/i);
  assert.equal(await readFile(path,'utf8'),f.sourceFiles['package.json']);
 });
-for(const entry of [generatedDirectory+'/', 'packages/gozar-core', './packages/**']){
+for(const entry of [generatedDirectory+'/', 'packages/gozar-core', './packages/**', '.', './', '**', 'packages/*/generated', 'packages/*']){
 for(const omit of [false,true])test('declared WASM package requires its fixed output set in npm membership: '+entry+' '+omit,async t=>{
  const f=await fixture(t),directory='packages/gozar-core/generated';
  const pkg=JSON.stringify({name:'@tnunamak/gozar',version:'0.4.0',files:[entry]});

@@ -3,7 +3,7 @@ import {readFile,writeFile,mkdir,lstat,realpath,readdir} from 'node:fs/promises'
 import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {spawnSync} from 'node:child_process';
-import {join,resolve,relative,isAbsolute,basename,dirname,sep} from 'node:path';
+import {join,resolve,relative,isAbsolute,basename,dirname,sep,posix} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {completeFixtureScreen,completeFixtureLifecycle,installedStepFailed,optionalPackageNames} from './release-installed-journey.mjs';
 
@@ -67,10 +67,12 @@ function inventory(bytes,onPackage=()=>{},onMember=()=>{}){
 function gitBlobId(bytes){return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');}
 function coversGeneratedDirectory(entry){
  if(typeof entry!=='string')return false;
+ if(entry==='.'||entry==='./')return true;
  const folder=entry.replace(/^\.\//,'').replace(/\/\*\*\/?$/,'').replace(/\/$/,'');
  if(!folder||folder.split('/').some(part=>!part||part==='.'||part==='..')||
-    ['*','?','[',']','{','}','!','\\'].some(glob=>folder.includes(glob)))return false;
- return folder===generatedPackageDirectory||generatedPackageDirectory.startsWith(folder+'/');
+    folder.includes('\\')||folder.startsWith('!'))return false;
+ const parts=generatedPackageDirectory.split('/');
+ return parts.some((_,index)=>posix.matchesGlob(parts.slice(0,index+1).join('/'),folder));
 }
 async function generatedArtifacts(root){
  const base=generatedPackageDirectory,files=new Map();
