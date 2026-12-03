@@ -27,6 +27,11 @@ test('fresh tracking is generation one, repeats once, and removes metadata only'
   assert.equal(JSON.parse(await readFile(join(home,'services',file),'utf8')).generation,1);
   await assert.rejects(()=>removeService({home,origin:request.origin,expectedGeneration:0}),{code:'route_conflict'});
   assert.equal((await removeService({home,origin:request.origin,expectedGeneration:1})).removed,true);
+ const {route:replacement}=await addService({...request,target:'127.0.0.1:12346'});
+ assert.equal(replacement.generation,2);
+ await assert.rejects(()=>removeService({home,origin:request.origin,expectedGeneration:route.generation}),{code:'route_conflict'});
+ assert.equal((await listRecordedRoutes({home})).routes[0].handle.generation,replacement.generation);
+ assert.equal((await removeService({home,origin:request.origin,expectedGeneration:replacement.generation})).removed,true);
  });
 });
 // Pure projection controls; no actual proof or external application is asserted.

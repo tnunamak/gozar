@@ -63,8 +63,6 @@ function canonical(value) {
 
 /** What an adapter operation rejects with. Only the four frozen AdapterEffectError codes are used. */
 export function effectError(code, message) { return Object.assign(new Error(message), { code }); }
-const effectCodes = new Set(['precondition_failed', 'unsupported', 'provider_unavailable', 'setup_required']);
-const isEffectError = error => effectCodes.has(error?.code);
 /**
  * A failure the runtime itself decided, with a frozen consumer code and a next step (a port held by another route, unresolved
  * cleanup from an earlier session). It passes through `create` unmapped; every other thrown value is a provider failure.
@@ -74,10 +72,20 @@ export const runtimeFailure = error => Object.assign(error, { [RUNTIME_FAILURE]:
 // Provider codes map onto the frozen list (route contract revision 3 (f)). Anything else is a generic
 // provider failure: the provider's own message is never forwarded, so it cannot carry a secret.
 export function mapProviderError(error) {
-  if (isEffectError(error) || error?.[RUNTIME_FAILURE]) return error;
-  if (['provider_denied', 'provider_not_running'].includes(error?.code)) return effectError('setup_required', 'The provider needs an operator action before this can proceed');
-  if (error?.code === 'provider_unsupported') return effectError('unsupported', 'The provider does not support this operation');
-  return effectError('provider_unavailable', 'The provider operation failed');
+  if (error?.[RUNTIME_FAILURE]) return error;
+  switch (error?.code) {
+    case 'precondition_failed':
+      return effectError('precondition_failed', 'A provider precondition changed');
+    case 'setup_required':
+    case 'provider_denied':
+    case 'provider_not_running':
+      return effectError('setup_required', 'The provider needs an operator action before this can proceed');
+    case 'unsupported':
+    case 'provider_unsupported':
+      return effectError('unsupported', 'The provider does not support this operation');
+    default:
+      return effectError('provider_unavailable', 'The provider operation failed');
+  }
 }
 // A load failure is a Gozar fault: the frozen consumer code `internal_error`.
 const loadError = (id, message) => Object.assign(new Error(`Adapter ${id}: ${message}`), { code: 'internal_error', adapterId: id });
@@ -271,9 +279,11 @@ const toAction = (action, disclosure) => {
 /** Reads `<definition file>`: `{ wraps?, adapter }`. `wraps` names the existing recipe definition it wraps. */
 function readDefinition(location) {
   const url = typeof location === 'string' ? pathToFileURL(location) : location;
-  const file = JSON.parse(readFileSync(url, 'utf8'));
-  const errors = definitionErrors(file.adapter);
-  if (errors.length) throw loadError(file.adapter?.id ?? '(unknown)', `invalid definition: ${errors.join('; ')}`);
+  let file;
+  try { file = JSON.parse(readFileSync(url, 'utf8')); }
+  catch { throw loadError('(unknown)', 'definition is not readable JSON'); }
+  const errors = definitionErrors(file?.adapter);
+  if (errors.length) throw loadError(file?.adapter?.id ?? '(unknown)', `invalid definition: ${errors.join('; ')}`);
   let wrapped = null;
   if (file.wraps) {
     if (!/^(\.\/|(\.\.\/)+)[A-Za-z0-9_.-]+\.definition\.json$/.test(file.wraps)) throw loadError(file.adapter.id, 'wraps must name an adapters/*.definition.json file');

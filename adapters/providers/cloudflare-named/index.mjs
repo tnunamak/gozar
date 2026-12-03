@@ -27,6 +27,16 @@ function settings(config) {
   return fields.token && fields.origin && fields.port !== null ? fields : null;
 }
 
+function validTunnelToken(bytes) {
+  if (bytes.length > 65536) return false;
+  const text = new TextDecoder().decode(bytes).trim();
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(text)) return false;
+  try {
+    const token = JSON.parse(Buffer.from(text, 'base64').toString('utf8'));
+    return [token?.a, token?.t, token?.s].every(value => typeof value === 'string' && value.trim() !== '');
+  } catch { return false; }
+}
+
 const startConnector=({token})=>startTokenProcess({program:'cloudflared',args:['tunnel','--no-autoupdate','--metrics','127.0.0.1:0','run'],token});
 
 export function createNamedAdapter({ detectBinary = async () => findOnPath('cloudflared', process.env.PATH) !== null, startConnector: start = startConnector } = {}) {
@@ -45,12 +55,19 @@ export function createNamedAdapter({ detectBinary = async () => findOnPath('clou
     ];
     const install = action('install-connector', 'instructions', 'Install the connector', { instructions: 'Open the Cloudflare downloads page, select this host’s operating system and architecture, and install cloudflared on PATH. Package installation may require a host administrator. Refresh to check the executable.' });
     const supervisorAction=action('install-supervisor','instructions','Install the process supervisor',{instructions:'Install the bash package with the host package manager and ensure bash is on PATH. Ask the host administrator if installation requires privileges. Refresh to check the executable. Bash supervises the connector and passes its token through an anonymous pipe.'});
+    const observeProgram = async (ctx, program, fallback) => {
+      if (!ctx.dispatchEffect) return fallback();
+      const result = await ctx.dispatchEffect({ kind: 'process-runtime', operation: 'detect', input: { program } });
+      return typeof result?.available === 'boolean' ? result.available : null;
+    };
+    const observeBinary = ctx => observeProgram(ctx, 'cloudflared', detectBinary);
+    const observeSupervisor = ctx => observeProgram(ctx, 'bash', () => findOnPath('bash', process.env.PATH) !== null);
     const managed = managedCloudflareSetup(action, async ctx => {
-      const binary = ctx.dispatchEffect ? (await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'cloudflared'}})).available === true : await detectBinary();
-      const bash = ctx.dispatchEffect ? (await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'bash'}})).available === true : findOnPath('bash',process.env.PATH)!==null;
-      const dependency = !binary ? install : !bash ? supervisorAction : null;
+      const binary = await observeBinary(ctx);
+      const bash = await observeSupervisor(ctx);
+      const dependency = binary === false ? install : bash === false ? supervisorAction : null;
       if (!dependency) return null;
-      return { ...dependency, ...(!binary && { href: 'https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/' }),
+      return { ...dependency, ...(dependency === install && { href: 'https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/' }),
         step: { actor: 'owner', purpose: 'configure', verification: 'host', permission: { id: dependency.id, label: dependency.label } } };
     });
     const { initial, ...setup } = managed;
@@ -59,16 +76,19 @@ export function createNamedAdapter({ detectBinary = async () => findOnPath('clou
       configurationActions: () => [initial(), ...inputs],
       async detect(ctx) {
         if(!supportedPlatform(ctx.platform))return {state:'unsupported',facts:{platform:ctx.platform}};
-        const config=await ctx.configuration(null),binary=ctx.dispatchEffect?(await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'cloudflared'}})).available===true:await detectBinary();
-        const supervisor=ctx.dispatchEffect?(await ctx.dispatchEffect({kind:'process-runtime',operation:'detect',input:{program:'bash'}})).available===true:findOnPath('bash',process.env.PATH)!==null;
+        const config = await ctx.configuration(null);
+        const binary = await observeBinary(ctx);
+        const supervisor = await observeSupervisor(ctx);
         const { token, origin, port } = settingFields(config);
-        return { state: binary && supervisor && token && origin && port !== null ? 'ready' : 'action-required', facts: { detected: binary,supervisor,
+        const state = binary === null || supervisor === null ? 'unknown'
+          : binary && supervisor && token && origin && port !== null ? 'ready' : 'action-required';
+        return { state, facts: { detected: binary,supervisor,
           authSet: Boolean(token), originSet: Boolean(origin), portSet: port !== null } };
       },
-      setupActions: facts => facts?.platform && !supportedPlatform(facts.platform) ? [] : [...(!facts?.authSet ? [initial()] : []),...(facts?.detected ? [] : [install]),...(facts?.supervisor?[]:[supervisorAction]), ...(facts?.authSet ? [] : [inputs[0]]), ...(facts?.originSet ? [] : [inputs[1]]), ...(facts?.portSet ? [] : [inputs[2]])],
+      setupActions: facts => facts?.platform && !supportedPlatform(facts.platform) ? [] : [...(!facts?.authSet ? [initial()] : []),...(facts?.detected === false ? [install] : []),...(facts?.supervisor === false ? [supervisorAction] : []), ...(facts?.authSet ? [] : [inputs[0]]), ...(facts?.originSet ? [] : [inputs[1]]), ...(facts?.portSet ? [] : [inputs[2]])],
       async setup(ctx, id, handle) {
         if (id !== 'token') throw effectError('unsupported', 'This input is not a secret');
-        const valid = await ctx.withSecret(handle, async bytes => bytes.length <= 65536 && new TextDecoder().decode(bytes).trim().length>0);
+        const valid = await ctx.withSecret(handle, validTunnelToken);
         return { state: valid ? 'complete' : 'blocked', nextAction: valid ? null : inputs[0] };
       },
       async plan(ctx, request) {

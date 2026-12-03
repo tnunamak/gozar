@@ -31,7 +31,11 @@ export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = r
   assert.ok(listed.tools.some(tool => tool.name === toolName));
   const called = await rpc(3, 'tools/call', { name: toolName, arguments: { echo: toolEcho } });
   assert.notEqual(called.isError, true);
-  const toolResult = JSON.parse(called.content.find(item => item.type === 'text').text);
+  const text = Array.isArray(called.content) && called.content.find(item => item?.type === 'text')?.text;
+  assert.equal(typeof text, 'string', 'tool result must carry JSON text content');
+  let toolResult;
+  try { toolResult = JSON.parse(text); }
+  catch { assert.fail('tool result text is not valid JSON'); }
   assert.deepEqual(toolResult, { nonce, echo: toolEcho }, 'actual MCP tool result must match the fresh instance and echo challenge');
   const response = await get('/mcp', { headers: { accept: 'text/event-stream', 'mcp-protocol-version': '2025-03-26' } });
   assert.match(response.headers.get('content-type'), /^text\/event-stream/);
@@ -50,6 +54,7 @@ export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = r
         events.push({ ...message.params.data, receivedAt: Date.now() });
       }
     }
+    if (events.length >= 2) break;
   }
   const receipt = { origin, nonce, vantage, executorId, issuedAt, startedAt, finishedAt: Date.now(), tls: url.protocol === 'https:', identity: true, mcp: true, toolCall: true, toolResult, responses, events };
   validateReceipt(receipt, { origin, nonce, issuedAt, vantage, requireTls: url.protocol === 'https:' });

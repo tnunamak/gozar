@@ -38,6 +38,18 @@ test('exact terminal journal dominates a late active durable snapshot',async t=>
  assert.equal(listed.routes[0].verification.observedAt,null);
  assert.deepEqual(await listRecordedRoutes({home:f.home,owner:'other-owner'}),{routes:[]});
 });
+test('an unresolved sibling operation remains visible beside a terminal receipt',async t=>{
+ const f=await fixture(t),operationId='recover';
+ const entry=hash(JSON.stringify([f.owner,operationId]))+'.json';
+ await f.write(join(f.home,'operations',entry),{
+  schemaVersion:1,owner:f.owner,operationId,intentDigest:'fixture',phase:'recovery',
+  view:{...f.view,state:'uncertain',operationId,cleanup:{state:'unconfirmed'}},
+ });
+ const {routes}=await listRecordedRoutes({home:f.home,owner:f.owner});
+ assert.equal(routes.length,1);
+ assert.equal(routes[0].operationId,operationId);
+ assert.equal(routes[0].cleanup.state,'unconfirmed');
+});
 test('a terminal old generation cannot erase a newer retained generation',async t=>{
  const f=await fixture(t);
  await f.write(f.routePath,{...f.route,generation:3});

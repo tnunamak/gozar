@@ -57,6 +57,7 @@ function validate(schema, value, defs, path = '$') {
         }
         break;
       case 'items': if (Array.isArray(value)) value.forEach((item, i) => errors.push(...validate(schema.items, item, defs, `${path}[${i}]`))); break;
+      case 'contains': if (Array.isArray(value) && !value.some(item => validate(schema.contains, item, defs, path).length === 0)) errors.push(`${path}: no matching item`); break;
       case 'oneOf': {
         const hits = schema.oneOf.filter(sub => validate(sub, value, defs, path).length === 0).length;
         if (hits !== 1) errors.push(`${path}: matches ${hits} oneOf branches`);
@@ -121,6 +122,27 @@ test('valid catalog fixtures cover eligible, ineligible, macOS-unsupported, setu
   assert.ok(candidates.some(c => c.properties.traffic.providerCanReadPayload === null && c.properties.address.stability === 'unknown'));
 });
 
+test('only an eligible ready candidate carries a nonempty approval token', () => {
+  const candidate = fixtures.valid.find(item => item.shape === 'Candidate' && item.value.candidateToken).value;
+  assert.deepEqual(check('route-catalog', 'Candidate', candidate), []);
+  for (const candidateToken of [null, '']) {
+    assert.notDeepEqual(check('route-catalog', 'Candidate', { ...candidate, candidateToken }), []);
+  }
+  assert.notDeepEqual(check('route-catalog', 'Candidate', { ...candidate, eligible: false }), []);
+});
+
+test('verified route views carry a time, vantage and successful check', () => {
+  const route = structuredClone(fixtures.valid.find(item => item.shape === 'RouteView' && item.value.verification.subject).value);
+  route.verification.results = [{ check: 'nonce', status: 'passed' }];
+  assert.deepEqual(check('route-catalog', 'RouteView', route), []);
+  for (const invalid of [
+    { checkedAt: null }, { checkedAt: '' }, { vantage: 'none' }, { checks: [] },
+    { results: [] }, { results: [{ check: 'nonce', status: 'failed' }] },
+  ]) {
+    assert.notDeepEqual(check('route-catalog', 'RouteView', { ...route, verification: { ...route.verification, ...invalid } }), [], JSON.stringify(invalid));
+  }
+});
+
 test('every invalid fixture is rejected, names its shape and says why', () => {
   assert.ok(fixtures.invalid.length >= 7);
   for (const item of fixtures.invalid) {
@@ -179,13 +201,13 @@ async function sourceCodes() {
   return { found, dynamic };
 }
 
-test('the error codes in the source equal the errorNormalization keys', async () => {
+test('source error codes and external transport errors have explicit normalization', async () => {
   const { found, dynamic } = await sourceCodes();
-  const keys = new Set(Object.keys(fixtures.errorNormalization));
+  const literalKeys = Object.entries(fixtures.errorNormalization).filter(([, entry]) => !entry.external).map(([code]) => code);
   const dynamicKeys = Object.entries(fixtures.errorNormalization).filter(([, entry]) => entry.dynamic).map(([code]) => code);
   const unmapped = unmappedCodes([...found], fixtures.errorNormalization, fixtures.frozenErrorCodes);
   assert.deepEqual(unmapped, [], `source codes have no errorNormalization entry and are not frozen: ${unmapped.join(', ')}`);
-  for (const code of keys) if (!found.has(code)) assert.ok(dynamicKeys.includes(code), `errorNormalization.${code} no longer appears in the source`);
+  for (const code of literalKeys) if (!found.has(code)) assert.ok(dynamicKeys.includes(code), `errorNormalization.${code} no longer appears in the source`);
   if (dynamicKeys.length) assert.ok(dynamic, 'dynamic state codes are listed but the source no longer throws refuse(<record>.state)');
 });
 

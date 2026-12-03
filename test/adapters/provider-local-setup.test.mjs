@@ -64,6 +64,31 @@ test('named provider setup actions identify the invalid field independently', as
     assert.deepEqual(cloudflareNamed.setupActions(facts).map(action => action.id), expected);
   }
 });
+test('named tunnel setup refuses input that is not a connector token', async () => {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const setup = value => cloudflareNamed.setup({
+    withSecret: async (_handle, use) => use(new TextEncoder().encode(value)),
+  }, 'token', 'fixture');
+  for (const input of ['plain synthetic input', encode({ a: 'account', t: 'tunnel' })]) {
+    const result = await setup(input);
+    assert.equal(result.state, 'blocked');
+    assert.equal(result.nextAction.id, 'token');
+  }
+  assert.deepEqual(await setup(encode({ a: 'account', t: 'tunnel', s: 'synthetic' })), { state: 'complete', nextAction: null });
+});
+
+test('an unknown named connector observation does not ask the owner to reinstall it', async () => {
+  const values = { token: 'synthetic-placeholder', origin: 'https://fixture.example', 'gate-port': '45443' };
+  const detect = available => cloudflareNamed.detect({ ...context({ values }), dispatchEffect: async () => ({ available }) });
+  const unknown = await detect(null);
+  assert.equal(unknown.state, 'unknown');
+  assert.deepEqual(cloudflareNamed.setupActions(unknown.facts), []);
+  const missing = await detect(false);
+  assert.equal(missing.state, 'action-required');
+  assert.deepEqual(cloudflareNamed.setupActions(missing.facts).map(action => action.id), ['install-connector', 'install-supervisor']);
+  assert.equal((await detect(true)).state, 'ready');
+});
+
 test('LAN does not treat an unavailable interface observation as an empty inventory', async () => {
   const unknown = await lan.detect({ ...context(), observeInterfaces: async () => { throw new Error('fixture observation unavailable'); } });
   assert.equal(unknown.state, 'unknown');
@@ -72,6 +97,22 @@ test('LAN does not treat an unavailable interface observation as an empty invent
   const empty = await lan.detect(context({ interfaces: {} }));
   assert.equal(empty.state, 'action-required');
   assert.deepEqual(empty.facts.observedInterfaces, []);
+});
+
+test('LAN firewall approval is specific to the port shown to the owner', async () => {
+  const address = '192.168.50.8';
+  const first = await lan.observeSetup(context({ values: { interface: address }, localPort: 4321 }), operation);
+  assert.match(first.nextAction.help, /4321/);
+  const approved = first.nextAction.step.options[0].value;
+  const values = { interface: address, firewall: approved };
+  assert.equal((await lan.observeSetup(context({ values, localPort: 4321 }), operation)).state, 'complete');
+  const moved = context({ values, localPort: 9999 });
+  const next = await lan.observeSetup(moved, operation);
+  assert.equal(next.state, 'authorization-required');
+  const newApproval = next.nextAction.step.options[0].value;
+  assert.notEqual(newApproval, approved);
+  await assert.rejects(lan.executeSetup(moved, { action: next.nextAction, value: approved }), { code: 'candidate_stale' });
+  assert.equal((await lan.executeSetup(moved, { action: next.nextAction, value: newApproval })).state, 'complete');
 });
 
 for (const adapter of [localhost, tunnl]) {

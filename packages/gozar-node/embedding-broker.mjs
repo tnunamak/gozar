@@ -7,15 +7,16 @@ import {embeddingError} from './embedding-services.mjs';
 const endpointDebt=()=>Object.assign(new Error('Embedding broker endpoint cleanup remains unconfirmed'),{code:'cleanup_debt'});
 const allowed=new Set(['ping','dispatchEffect','acknowledgeOrigin','readConfiguration','resolveConfiguration','registerConfigurationUse','releaseConfigurationUse']);
 const same=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;const left=Buffer.from(a),right=Buffer.from(b);return left.length===right.length&&timingSafeEqual(left,right);};
-export async function startEmbeddingBroker({services,home,identity,onLoss=()=>{},dispatchEffect,acknowledgeOrigin}){
+export async function startEmbeddingBroker({services,home,identity,onLoss=()=>{},dispatchEffect,acknowledgeOrigin,socketDirectory}){
  home=await canonicalHome(home,true);identity??=await services.resolveIdentity({home});
- const endpoint=await allocateRuntimeSocket();
+ const endpoint=await allocateRuntimeSocket(socketDirectory);
  const descriptor={...identity,socketPath:endpoint.path,token:randomBytes(32).toString('hex')};
- const sockets=new Set();let closed=false,registered=false;
+ const sockets=new Set();let closed=false,registered=false,closeNotification;
+ const notifyLoss=async()=>onLoss(embeddingError('secret_backend_unavailable'));
  const admittedBoots=new Set();
  const server=net.createServer(socket=>{
   sockets.add(socket);socket.setEncoding('utf8');let buffer='';let queue=Promise.resolve();
-  socket.on('error',()=>{});socket.on('close',()=>{sockets.delete(socket);if(!closed)onLoss(embeddingError('secret_backend_unavailable'));});
+  socket.on('error',()=>{});socket.on('close',()=>{sockets.delete(socket);if(!closed)void notifyLoss().catch(()=>{});});
   socket.on('data',chunk=>{
    buffer+=chunk;if(buffer.length>1024*1024){socket.destroy();return;}
    let cut;while((cut=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,cut);buffer=buffer.slice(cut+1);
@@ -52,12 +53,14 @@ export async function startEmbeddingBroker({services,home,identity,onLoss=()=>{}
    admittedBoots.add(nextIdentity.bootId);
    for(const socket of sockets)socket.destroy();
    identity={...nextIdentity};Object.assign(descriptor,identity,{token:randomBytes(32).toString('hex')});
-   onLoss(embeddingError('secret_backend_unavailable'));return {...descriptor};
+   void notifyLoss().catch(()=>{});return {...descriptor};
   },async close(){
     const first=!closed;closed=true;
     for(const socket of sockets)socket.destroy();
-    if(first)onLoss(embeddingError('secret_backend_unavailable'));
+    if(first)closeNotification=notifyLoss().then(()=>({ok:true}),error=>({ok:false,error}));
     if((await endpoint.retire()).state!=='confirmed')throw endpointDebt();
+    const notification=await closeNotification;
+    if(!notification.ok)throw notification.error;
   }};
 }
 export async function connectEmbeddingBroker({descriptor,identity,onLoss=()=>{}}){

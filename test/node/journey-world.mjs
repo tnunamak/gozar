@@ -32,16 +32,11 @@ export async function journeyRoot() {
   return { root, certificate };
 }
 
-/** Runs one public API operation in a fresh child process; a kill by signal is reported, not thrown. */
-export function runner_(env) {
+/** Runs one public API operation in a fresh child. API refusals produce a reply and a successful exit. */
+export function runner_(env, execute = exec) {
   return async (operation, input) => {
-    try {
-      const { stdout } = await exec(process.execPath, ['--import', network, runner, operation, JSON.stringify(input)], { env, timeout: 60_000 });
-      return JSON.parse(stdout);
-    } catch (error) {
-      if (error.stdout) return JSON.parse(error.stdout);
-      throw error;
-    }
+    const { stdout } = await execute(process.execPath, ['--import', network, runner, operation, JSON.stringify(input)], { env, timeout: 60_000 });
+    return JSON.parse(stdout);
   };
 }
 

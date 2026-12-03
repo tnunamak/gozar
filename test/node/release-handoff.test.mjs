@@ -54,6 +54,11 @@ test('ambiguous npm output is refused',()=>{
  assert.throws(()=>parsePackOutput('[{},{}]'));
  assert.throws(()=>parsePackOutput('{"unexpected":true}'));
 });
+test('pack output with a different archive package version fails before handoff',async t=>{
+ const f=await fixture(t);
+ f.bytes=archive({'package.json':'{"name":"@tnunamak/gozar","version":"9.9.9"}'});
+ await assert.rejects(prepareReleaseHandoff({...f,sourceSha:sha},{run:injected(f).run}),/archive package identity/i);
+});
 for(const kind of ['unknown','wrong-sha','nonzero'])test('gate refuses '+kind+' before pack',async t=>{
  const f=await fixture(t),stub=injected(f);
  const gate=kind==='unknown'?{status:'passed'}:kind==='wrong-sha'?{...f.gate,sourceSha:'b'.repeat(40)}:{...f.gate,rust:{exitCode:1,failed:1,passed:0}};
@@ -111,6 +116,7 @@ test('actual installed journey qualifies its exact fixture archive without trans
    bad=>{bad.steps[2].result.stdout='{';},
    bad=>{bad.steps[1].result.stdout='Remote access\nChoice: Fixture';},
    bad=>{bad.steps[1].result.stdout='Remote access\nHost inputs: {}';},
+   bad=>{bad.steps[1].result.stdout='Remote access\nHost inputs: {}\nChoice: ';},
    bad=>{bad.installedBytes=false;},
    bad=>{bad.execution='injected-process-runner';},
    bad=>{bad.sourceShaProvenance='authenticated';},
