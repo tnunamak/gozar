@@ -39,11 +39,33 @@ try {
   if (values.route === 'lan') assert.ok(values['bind-address'] && values['firewall-ack'] === values['bind-address'], 'LAN requires the exact interface and matching scoped firewall approval');
   if (values.route === 'own-address') assert.equal(values['independent-ingress'], true, 'own-address harness requires a disposable independently owned ingress');
   if (!relayMode) { assert.ok(values['executor-id'], 'pin the trusted external executor identity'); assert.ok(values['cli-options'], 'remote mode requires the explicit trusted bridge arguments'); }
-  if (relayMode) await import('./public-relay-service.mjs');
   const extra = values['cli-options'] ? JSON.parse(await readFile(resolve(values['cli-options']), 'utf8')) : [];
-  assert.ok(Array.isArray(extra) && extra.every(value => typeof value === 'string'));
-  const reserved = ['--port', '--adapter', '--origin', '--client-reach', '--transport', '--yes', '--bind-address', '--firewall-ack'];
-  assert.ok(!extra.some(value => reserved.includes(value.split('=', 1)[0])), 'bridge options cannot override route, target or consent scope');
+  assert.ok(Array.isArray(extra) && extra.every(value => typeof value === 'string'), 'bridge options must be an array of strings');
+  let probeDirectory;
+  if (relayMode) {
+    assert.equal(extra.length, 0, 'bridge options require remote-executor mode');
+    await import('./public-relay-service.mjs');
+  } else {
+    const options = {
+      'probe-directory': { type: 'string' },
+      'probe-executor-id': { type: 'string' },
+      'probe-wait-ms': { type: 'string' },
+    };
+    let bridge;
+    try { bridge = parseArgs({ args: extra, options, tokens: true }); }
+    catch (cause) { throw new Error('Invalid bridge options', { cause }); }
+    assert.ok(bridge.tokens.every(token => token.kind === 'option' && !token.inlineValue && token.value &&
+      !token.value.startsWith('--')) && new Set(bridge.tokens.map(token => token.name)).size === bridge.tokens.length,
+    'bridge options require unique options and separate values');
+    assert.equal(bridge.values['probe-executor-id'], values['executor-id'], 'bridge executor identity must match the trusted executor');
+    assert.match(bridge.values['probe-executor-id'], /^[A-Za-z0-9_.:-]{1,128}$/, 'invalid bridge executor identity');
+    const wait = bridge.values['probe-wait-ms'];
+    if (wait !== undefined) assert.ok(/^\d+$/.test(wait) && Number(wait) >= 1000 && Number(wait) <= 600000, '--probe-wait-ms must be 1000..600000');
+    assert.ok(bridge.values['probe-directory'], 'Drop1a requires the private UUID/MAC probe-directory channel');
+    assert.ok(values['work-directory'], 'remote mode requires a retained work directory');
+    probeDirectory = resolve(bridge.values['probe-directory']);
+    assert.equal(probeDirectory, join(resolve(values['work-directory']), 'private-probes'), 'watch only this run’s owned private probe channel');
+  }
   await mkdir((process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests')), { recursive: true });
   directory = values['work-directory'] ? resolve(values['work-directory']) : await mkdtemp(join(process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests'), 'gz-drop1a-'));
   await mkdir(directory, { recursive: true }); report.directory = directory;
@@ -68,10 +90,6 @@ try {
     report.setupActions.push({ kind: 'fixture-ingress', origin: ingress.origin });
   }
   if (!relayMode) {
-    const probeDirectoryIndex = extra.indexOf('--probe-directory');
-    assert.ok(probeDirectoryIndex >= 0, 'Drop1a requires the private UUID/MAC probe-directory channel');
-    const probeDirectory = resolve(extra[probeDirectoryIndex + 1]);
-    assert.equal(probeDirectory, join(directory, 'private-probes'), 'watch only this run’s owned private probe channel');
     await mkdir(probeDirectory, { recursive: true, mode: 0o700 });
     let bundled = false;
     requestWatcher = watch(probeDirectory, (_event, filename) => {

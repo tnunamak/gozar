@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { command } from '../../harness/process.mjs';
 
 for (const route of ['tailscale-private', 'lan']) test(`${route} refuses a public relay substitute before live baseline or allocation`, async () => {
@@ -17,4 +20,34 @@ test('own-address refuses an unowned ingress substitute before any live work', a
   const report = JSON.parse(result.stdout);
   assert.match(report.error, /disposable independently owned ingress/);
   assert.deepEqual(report.commands, []); assert.equal(report.before, undefined);
+});
+
+test('Drop1a accepts only scoped bridge arguments before any live work', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'gozar-bridge-options-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const optionsPath = join(directory, 'options.json');
+  // A file in place of the run directory prevents acquiring a lock even on the old code.
+  const workDirectory = join(directory, 'blocked');
+  await writeFile(workDirectory, '');
+  const args = [fileURLToPath(new URL('../../harness/drop1a.mjs', import.meta.url)),
+    '--route', 'tailscale-private', '--proof-class', 'remote-executor',
+    '--executor-id', 'fixture-worker', '--cli-options', optionsPath, '--work-directory', workDirectory];
+  const supported = ['--probe-directory', join(workDirectory, 'private-probes'),
+    '--probe-executor-id', 'fixture-worker', '--probe-wait-ms', '30000'];
+  async function check(extra, expected) {
+    await writeFile(optionsPath, JSON.stringify(extra));
+    const result = await command(process.execPath, args, { env: { ...process.env, GOZAR_TEST_TMPDIR: directory } });
+    assert.equal(result.code, 1);
+    const report = JSON.parse(result.stdout);
+    assert.match(report.error, expected);
+    assert.deepEqual(report.commands, []);
+    assert.equal(report.before, undefined);
+  }
+  await check(supported, /EEXIST/);
+  for (const unwanted of [['--home', 'fixture-home'], ['--home=fixture-home'], ['--port=12345'],
+    ['--probe-executor-id', 'fixture-worker'], ['--'], ['--probe-request', 'other.json']]) {
+    await check([...supported, ...unwanted], /bridge options/i);
+  }
+  await check([...supported.slice(0, -1), 'too-long'], /--probe-wait-ms/);
+  await check([...supported.slice(0, 3), 'other-worker', ...supported.slice(4)], /executor identity/);
 });

@@ -24,7 +24,8 @@ export function validateDrop1aReceipt(envelope, request, { serviceNonce, toolEch
     assert.ok(event.receivedAt >= observed.startedAt && event.receivedAt <= observed.finishedAt);
     if (i) assert.ok(event.receivedAt - observed.gate.events[i - 1].receivedAt >= 80, 'gate SSE buffered');
   }
-  validateReceipt(observed.service, { origin: request.origin, nonce: serviceNonce, issuedAt: observed.startedAt, vantage: 'local', toolEcho, requireTls });
+  validateReceipt(observed.service, { origin: request.origin, nonce: serviceNonce, issuedAt: observed.startedAt,
+    expiresAtMs: request.authorization.expiresAtMs, vantage: 'local', toolEcho, requireTls, nowMs });
   assert.ok(observed.service.finishedAt <= observed.finishedAt);
   return receipt;
 }

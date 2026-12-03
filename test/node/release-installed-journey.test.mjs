@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,mkdir,rm,readFile,symlink} from 'node:fs/promises';
+import {mkdtemp,writeFile,mkdir,rm,readFile,readdir,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,dirname,sep} from 'node:path';
 import {gunzipSync,gzipSync} from 'node:zlib';
@@ -1073,4 +1073,53 @@ test('archive closure names missing provider definitions, notices and generated 
     files.delete(path);
   assert.throws(() => assertReleaseClosure(files, pkg, manifest, notices, ['generated/fixture.wasm']),
     { message: 'The package archive is missing: adapters/fixture.definition.json, third-party/fixture.txt, generated/fixture.wasm' });
+});
+
+async function lifecycleShutdownFixture(t) {
+ const dir=await mkdtemp(join(tmpdir(),'gozar-fixture-shutdown-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const packageDir=join(dir,'node_modules','@tnunamak','gozar'),bin=join(packageDir,'bin');
+ await mkdir(bin,{recursive:true});
+ await writeFile(join(dir,'provider-lifecycle-fixture.mjs'),await readFile(new URL('../../examples/provider-lifecycle-fixture.mjs',import.meta.url)));
+ await writeFile(join(dir,'remote-access-screen.mjs'),'export function renderScreen(){throw new Error("screen should not be reached");}\n');
+ await writeFile(join(packageDir,'package.json'),JSON.stringify({name:'@tnunamak/gozar',type:'module',exports:{'.':'./api.mjs','./testing':'./testing.mjs','./bin/gozar.mjs':'./bin/gozar.mjs'}}));
+ const marker=join(dir,'cleanup-marker');
+ await writeFile(join(packageDir,'testing.mjs'),
+  'import {writeFile} from "node:fs/promises"; export async function fakeRegistry(opts){return {root:opts.dir,manifest:{},async cleanup(){await writeFile('+JSON.stringify(marker)+',"registry attempted"); if(process.env.FIXTURE_FAULT==="cleanup") throw new Error("registry cleanup failed");}};}');
+ await writeFile(join(packageDir,'api.mjs'),[
+  'import net from "node:net";',
+  'export function createGozar(){return {async catalogRoutes(query){',
+  'const [host,port]=query.target.split(":");',
+  'await new Promise((resolve,reject)=>{const socket=net.connect(Number(port),host,resolve);socket.resume();socket.on("error",reject);});',
+  'throw new Error("primary fixture failure");',
+  '}};}',
+ ].join('\n'));
+ await writeFile(join(bin,'gozar.mjs'),[
+  'if(process.env.FIXTURE_FAULT==="timeout"){await new Promise(resolve=>setTimeout(resolve,12000));throw new Error("slow synthetic CLI unexpectedly finished");}',
+  'if(process.argv[2]==="catalog")console.log(JSON.stringify({candidates:[{candidateToken:null,providerId:"fixture",configuration:{actions:[{id:"credential",digest:"fixture",consent:{consentFactsDigest:"fixture"},disclosure:{revision:"fixture"}}]}}]}));',
+  'else console.log("{}");',
+ ].join('\n'));
+ function run(fault) {
+  return spawnSync(process.execPath,[join(dir,'provider-lifecycle-fixture.mjs')],{encoding:'utf8',
+   timeout:16000,env:{...process.env,HOME:dir,FIXTURE_FAULT:fault}});
+ }
+ return {dir,marker,run};
+}
+
+test('fixture CLI timeout kills its child and removes its home',async t=>{
+ const f=await lifecycleShutdownFixture(t),r=f.run('timeout');
+ assert.ifError(r.error);
+ assert.notEqual(r.status,0);
+ assert.match(r.stderr,/fixture CLI timed out/i);
+ assert.equal(await readFile(f.marker,'utf8'),'registry attempted');
+ assert.deepEqual(await readdir(join(f.dir,'.tmp')),[]);
+});
+
+test('fixture cleanup destroys owned sockets and removes home despite registry failure',async t=>{
+ const f=await lifecycleShutdownFixture(t),r=f.run('cleanup');
+ assert.ifError(r.error);
+ assert.notEqual(r.status,0);
+ assert.match(r.stderr,/primary fixture failure/);
+ assert.equal(await readFile(f.marker,'utf8'),'registry attempted');
+ assert.deepEqual(await readdir(join(f.dir,'.tmp')),[]);
 });

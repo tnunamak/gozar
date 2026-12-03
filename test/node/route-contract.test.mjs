@@ -86,6 +86,13 @@ test('both schemas parse, use only supported keywords and resolve every $ref', (
   }
 });
 
+test('adapter.schema.json root validates an adapter definition directly', () => {
+  const valid = fixtures.valid.find(item => item.shape === 'AdapterDefinition').value;
+  assert.deepEqual(validate(adapterSchema, valid, adapterSchema.$defs), []);
+  const invalid = [42, {}];
+  assert.deepEqual(invalid.filter(value => validate(adapterSchema, value, adapterSchema.$defs).length === 0), []);
+});
+
 test('request and response schema versions are explicit', () => {
   for (const shape of ['Query', 'Catalog', 'RouteView', 'GozarError', 'PreferenceRecord', 'SetupActionResult', 'WatchEvent', 'InspectLegacyRouteResult']) {
     assert.deepEqual(catalogSchema.$defs[shape].properties.schemaVersion, { const: ['Catalog','RouteView'].includes(shape) ? 2 : 1 }, shape);
