@@ -9,10 +9,11 @@ import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { once } from 'node:events';
 import { startDummy } from './dummy-server.mjs';
-import { probe } from './probe.mjs';
+import { pollOutsideReceipt, probe } from './probe.mjs';
 import { createProbeChallenge, executeTrustedProbe } from './probe-receipt.mjs';
 import { runFakeEffects } from './core-fixtures.mjs';
 import { command } from './process.mjs';
+import { acquireLiveLock } from './live-safety.mjs';
 import { loadCatalog } from '../packages/gozar-node/catalog.mjs';
 import { processIdentity } from '../packages/gozar-node/journal.mjs';
 
@@ -56,6 +57,20 @@ async function inspect() {
   return { routes, versions, interfaces: networkInterfaces(), limitations: ['Binary presence does not prove an authorized named Cloudflare tunnel or ngrok route.', 'No route mutation performed by inspect.', 'An explicit trusted remote executor or fresh external receipt is required for peer/public proof.'] };
 }
 async function live() {
+  const releaseLock = await acquireLiveLock(values['adapter-id'] ?? 'live');
+  let completed = false;
+  try {
+    await liveLocked();
+    completed = true;
+  } finally {
+    try { await releaseLock(); }
+    catch (error) {
+      if (completed) throw error;
+      report.lockReleaseError = error.stack;
+    }
+  }
+}
+async function liveLocked() {
   const modes = ['firstdrop-funnel', 'tailnet', 'localhost-run', 'lan', 'own-address', 'ngrok', 'named-cloudflare'].filter(key => values[key]);
   assert.equal(modes.length, 1, 'select exactly one explicit live mode');
   assert.ok(values['adapter-id'], '--adapter-id must name the admitted catalog record');
@@ -147,13 +162,10 @@ async function live() {
       assert.equal(result.code, 0, result.stderr); receipt = JSON.parse(result.stdout);
     } else if (values['outside-receipt']) {
       // An external verifier can consume the challenge and deposit a trusted receipt while the route is alive.
-      for (let attempt = 0; attempt < 60; attempt++) {
-        try { receipt = JSON.parse(await readFile(resolve(values['outside-receipt']), 'utf8')); break; }
-        catch (error) { if (error.code !== 'ENOENT') throw error; await new Promise(resolve => setTimeout(resolve, 250)); }
-      }
-      if (!receipt) { report.result = 'needs-validation'; report.missingPrecondition = `Fresh trusted receipt was not deposited at ${resolve(values['outside-receipt'])} within 15 seconds.`; }
+      receipt = await pollOutsideReceipt(resolve(values['outside-receipt']), { read: readFile });
+      if (receipt === undefined) { report.result = 'needs-validation'; report.missingPrecondition = `Fresh trusted receipt was not deposited at ${resolve(values['outside-receipt'])} within 15 seconds.`; }
     }
-    if (receipt) {
+    if (receipt !== undefined) {
       const verified = await executeTrustedProbe(request, { identity: values['outside-executor-id'], vantage, remote: true, execute: async () => receipt }, { requireTls: mode !== 'lan' });
       report.coreProbeReceipt = verified.probeReceipt;
       report.remote = receipt; report.outsideProof = true; report.evidence = 'real-cli-and-trusted-remote-receipt';

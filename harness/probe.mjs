@@ -2,6 +2,44 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
+const maxProbeDurationMs = 30_000;
+
+// The deposit may be visible before the verifier finishes writing its JSON.
+export async function pollOutsideReceipt(path, {
+  read, now = () => performance.now(), delay = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  timeoutMs = 15_000, intervalMs = 250,
+}) {
+  const deadline = now() + timeoutMs;
+  const expired = Symbol('receipt deadline');
+  let lastParseError;
+  while (now() < deadline) {
+    const controller = new AbortController();
+    let body, timer;
+    try {
+      body = await Promise.race([
+        read(path, { encoding: 'utf8', signal: controller.signal }),
+        new Promise(resolve => {
+          timer = setTimeout(() => { resolve(expired); controller.abort(); }, Math.max(0, deadline - now()));
+        }),
+      ]);
+    }
+    catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    finally { clearTimeout(timer); }
+    if (body === expired) break;
+    if (now() >= deadline) break;
+    if (body !== undefined) {
+      try { return JSON.parse(body); }
+      catch (error) {
+        lastParseError = error;
+      }
+    }
+    const remaining = deadline - now();
+    if (remaining > 0) await delay(Math.min(intervalMs, remaining));
+  }
+  if (lastParseError) throw lastParseError;
+  return undefined;
+}
+
 export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = randomUUID(), toolName = 'identity', request = fetch }) {
   // A caller label cannot move this fetch to another machine/network.
   const vantage = 'local', executorId = 'local-node';
@@ -61,15 +99,22 @@ export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = r
   return receipt;
 }
 
-export function validateReceipt(receipt, { origin, nonce, issuedAt, vantage, executorId, toolEcho, requireTls = true }) {
+export function validateReceipt(receipt, {
+  origin, nonce, issuedAt, expiresAtMs, vantage, executorId, toolEcho, requireTls = true, nowMs = Date.now(),
+}) {
   assert.equal(receipt.origin, origin); assert.equal(receipt.nonce, nonce); assert.equal(receipt.issuedAt, issuedAt, 'challenge timestamp mismatch');
   assert.equal(receipt.vantage, vantage, 'appropriate remote vantage required');
   if (vantage !== 'local') {
     assert.ok(executorId && executorId !== 'local-node', 'pin the trusted remote executor identity');
     assert.equal(receipt.executorId, executorId, 'trusted executor identity mismatch');
   } else assert.equal(receipt.executorId, 'local-node');
-  assert.ok(receipt.startedAt >= issuedAt && receipt.finishedAt >= receipt.startedAt && receipt.finishedAt <= Date.now() + 5000, 'fresh receipt required');
-  assert.ok(receipt.finishedAt - receipt.startedAt <= 30_000, 'bounded probe required');
+  const { startedAt, finishedAt } = receipt;
+  const current = expiresAtMs === undefined
+    ? finishedAt >= nowMs - maxProbeDurationMs
+    : nowMs < expiresAtMs && finishedAt < expiresAtMs;
+  assert.ok([issuedAt, startedAt, finishedAt].every(Number.isSafeInteger) &&
+    startedAt >= issuedAt && finishedAt >= startedAt && finishedAt <= nowMs + 5000 && current, 'fresh receipt required');
+  assert.ok(finishedAt - startedAt <= maxProbeDurationMs, 'bounded probe required');
   if (requireTls) { assert.equal(new URL(origin).protocol, 'https:'); assert.equal(receipt.tls, true); }
   assert.equal(receipt.identity, true); assert.equal(receipt.mcp, true); assert.equal(receipt.toolCall, true, 'actual MCP tool call required');
   assert.equal(receipt.toolResult?.nonce, nonce); assert.ok(typeof receipt.toolResult?.echo === 'string' && receipt.toolResult.echo.length > 0);

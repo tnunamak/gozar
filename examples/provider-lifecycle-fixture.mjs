@@ -15,8 +15,21 @@ function runCli(args, input) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cli, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
+    let timedOut = false;
     child.stdout.on('data', chunk => stdout += chunk); child.stderr.on('data', chunk => stderr += chunk);
-    child.once('error', reject); child.once('exit', code => code === 0 ? resolve({ stdout, stderr }) : reject(new Error(`Fixture CLI failed (${code}): ${stderr}`)));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+    }, 8000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (timedOut) reject(new Error('Fixture CLI timed out'));
+      else if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(`Fixture CLI failed (${code}): ${stderr}`));
+    });
+    child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
 }
@@ -33,10 +46,19 @@ function exchange(origin, bytes) {
 
 await mkdir(join(homedir(), '.tmp'), { recursive: true });
 const home = await mkdtemp(join(homedir(), '.tmp', 'gz-'));
-const app = net.createServer({allowHalfOpen:true}, socket => socket.pipe(socket));
-await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
-let registry, api, route;
+const sockets = new Set();
+const app = net.createServer({allowHalfOpen:true}, socket => {
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
+  socket.on('error', () => {});
+  socket.pipe(socket);
+});
+let registry, api, route, failed = false;
 try {
+  await new Promise((resolve, reject) => {
+    app.once('error', reject);
+    app.listen(0, '127.0.0.1', () => { app.removeListener('error', reject); resolve(); });
+  });
   const id = `fixture-${randomBytes(8).toString('hex')}`, secret = `canary-${randomBytes(24).toString('hex')}`;
   const disclosure = { revision: 'fixture-input', text: 'Fixture input only', links: [] };
   const facts = [false, 0, '', null].map((value, index) => ({ id: `novel-${index}`, label: `Novel ${index}`, value, known: index !== 3,
@@ -75,8 +97,18 @@ try {
   const output = JSON.stringify(result);
   if ([output, setup.stdout, setup.stderr].some(text => text.includes(secret))) throw new Error('Fixture secret escaped intake');
   console.log(output);
+} catch (error) {
+  failed = true;
+  throw error;
 } finally {
-  if (route && api) await api.closeRoute({ home, handle: route.handle, mode: 'remove' }).catch(() => {});
-  await new Promise(resolve => app.close(resolve));
-  await registry?.cleanup(); await rm(home, { recursive: true, force: true });
+  const errors = [];
+  const cleanup = async work => { try { await work(); } catch (error) { errors.push(error); } };
+  if (route && api) await cleanup(() => api.closeRoute({ home, handle: route.handle, mode: 'remove' }));
+  await cleanup(async () => {
+    for (const socket of sockets) socket.destroy();
+    if (app.listening) await new Promise((resolve, reject) => app.close(error => error ? reject(error) : resolve()));
+  });
+  await cleanup(() => registry?.cleanup());
+  await cleanup(() => rm(home, { recursive: true, force: true }));
+  if (!failed && errors.length) throw new AggregateError(errors, 'Fixture cleanup failed');
 }

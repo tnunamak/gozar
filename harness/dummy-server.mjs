@@ -32,14 +32,14 @@ export async function startDummy({ host = '127.0.0.1', port = 0, intervalMs = 25
       return;
     }
     if (mcpPath && req.method === 'POST') {
-      const body = [];
-      let bytes = 0;
-      for await (const chunk of req) {
-        bytes += chunk.length;
-        if (bytes > 16_384) { res.writeHead(413); return res.end(); }
-        body.push(chunk);
-      }
       try {
+        const body = [];
+        let bytes = 0;
+        for await (const chunk of req) {
+          bytes += chunk.length;
+          if (bytes > 16_384) { res.writeHead(413); return res.end(); }
+          body.push(chunk);
+        }
         const input = JSON.parse(Buffer.concat(body, bytes).toString('utf8'));
         if (!input || input.jsonrpc !== '2.0' || typeof input.method !== 'string') { res.writeHead(400); return res.end(); }
         if (!Object.hasOwn(input, 'id')) { res.writeHead(202); return res.end(); }
@@ -49,7 +49,12 @@ export async function startDummy({ host = '127.0.0.1', port = 0, intervalMs = 25
           : input.method === 'tools/call' && input.params?.name === toolName ? { content: [{ type: 'text', text: JSON.stringify({ nonce, echo: input.params.arguments?.echo }) }], structuredContent: { nonce, echo: input.params.arguments?.echo }, isError: false } : null;
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify(result ? { jsonrpc: '2.0', id: input.id, result } : { jsonrpc: '2.0', id: input.id, error: { code: -32601, message: 'Method not found' } }));
-      } catch { res.writeHead(400); return res.end(); }
+      } catch {
+        // An aborted body rejects the iteration above; the socket may already
+        // be gone, so answering is best-effort and must not reject the handler.
+        try { if (!res.headersSent && !res.destroyed) { res.writeHead(400); res.end(); } } catch {}
+        return;
+      }
     }
     res.writeHead(404); res.end();
   };

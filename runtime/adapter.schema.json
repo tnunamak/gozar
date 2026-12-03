@@ -3,6 +3,7 @@
   "$id": "https://github.com/tnunamak/gozar/runtime/adapter.schema.json",
   "title": "Gozar adapter definition v1",
   "description": "Properties, Reach and Disclosure are copies of the route-catalog.schema.json definitions; a test checks they stay equal.",
+  "$ref": "#/$defs/AdapterDefinition",
   "$defs": {
     "AdapterDefinition": {
       "type": "object",
