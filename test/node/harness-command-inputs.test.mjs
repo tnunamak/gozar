@@ -35,7 +35,11 @@ test('the harness rejects an equals-form reserved CLI option during validation',
   const report = join(dir, 'report.json');
   // This path makes workspace creation fail before any live effect, even if argument validation regresses.
   await assert.rejects(exec(process.execPath, [fileURLToPath(harness('drop1a.mjs')),
-    '--route', 'localhost-run', '--cli-options', options, '--report', report,
+    '--route', 'localhost-run', '--proof-class', 'remote-executor', '--executor-id', 'fixture-worker',
+    '--cli-options', options, '--report', report,
     '--work-directory', join(invalidParent, 'cannot-create')], { env: { ...process.env, GOZAR_TEST_TMPDIR: dir } }), { code: 1 });
-  assert.match(JSON.parse(await readFile(report, 'utf8')).error, /bridge options cannot override/);
+  const failure = JSON.parse(await readFile(report, 'utf8'));
+  assert.match(failure.error, /Invalid bridge options/);
+  assert.deepEqual(failure.commands, []);
+  assert.equal(failure.before, undefined);
 });

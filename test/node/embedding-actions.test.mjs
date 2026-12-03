@@ -2,7 +2,7 @@ import {test} from 'node:test';import assert from 'node:assert/strict';
 import {executeArtifact,capabilityPrerequisites} from '../../packages/gozar-node/embedding-prerequisites.mjs';
 import {bindingFor,cleanupRecovery} from '../../packages/gozar-node/embedding-projections.mjs';
 import {createEmbeddingServices} from '../../packages/gozar-node/embedding-services.mjs';
-import {offeredConfiguration,runEmbeddingSetup} from '../../packages/gozar-node/embedding-setup.mjs';
+import {offeredConfiguration,runEmbeddingSetup,clearConfigurationInput,clearInputActions} from '../../packages/gozar-node/embedding-setup.mjs';
 import {mkdtemp,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 test('artifact mismatch and unknown capability never execute',async()=>{let executions=0,fetches=0;const action={artifact:{url:'https://fixture.invalid/a',sha256:'0'.repeat(64),platform:process.platform,architecture:process.arch},effects:{writes:[],networkOrigins:['https://fixture.invalid'],requiresPrivilege:false,restartRequired:false}};const executor={fetchArtifact:async()=>{fetches++;return Buffer.from('wrong');},executeArtifact:async()=>executions++};await assert.rejects(executeArtifact(action,{hostCapabilities:{'installer.execute':{known:true,value:true}},executor}),{code:'artifact_integrity_failed'});assert.equal(fetches,1);await assert.rejects(executeArtifact(action,{executor}),{code:'unsupported'});assert.equal(fetches,1,'unknown capability must not fetch');assert.equal(executions,0);assert.equal(capabilityPrerequisites({requiredCapabilities:['custom']})[0].state,'unknown');});
 test('requested target never becomes observed binding; retained close action is explicit',()=>{assert.equal(bindingFor({target:'localhost:3'}).target.known,false);assert.equal(cleanupRecovery({state:'unconfirmed'},{kind:'attached'}).nextAction.id,'retry-close');assert.equal(cleanupRecovery({state:'confirmed'},{}).nextAction,null);});
@@ -60,4 +60,13 @@ test('setup reads its own draft and applied configuration for a dependency', asy
  assert.ok(reads.length>1);
  for(const read of reads)assert.deepEqual(read,expected);
  await assert.rejects(runEmbeddingSetup({...request,draftId:'missing'},deps),{code:'configuration_stale'});
+ const current=await services.readConfiguration({...scope,draftId});
+ const clear=clearInputActions(current).find(action=>action.inputId==='region');
+ reads.length=0;
+ await clearConfigurationInput({...request,inputId:'region',expectedConfigurationRevision:current.revision,
+  approval:{kind:'setup',digest:clear.digest,disclosureRevision:clear.disclosure.revision}},deps);
+ assert.deepEqual(reads[0],expected,'clear-input must read the dependency applied values');
+ for(const read of reads.slice(1))assert.deepEqual(read,[null,{region:'dependency-applied'}]);
+ assert.equal(await services.resolveConfiguration({...scope,draftId}),null);
+ assert.deepEqual(await services.resolveConfiguration({...scope,providerId:dependencyId}),{region:'dependency-applied'});
 });

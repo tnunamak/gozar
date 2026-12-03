@@ -74,7 +74,7 @@ export async function clearConfigurationInput(request,deps){
   const configuration=await tx.configuration();const action=clearInputActions(configuration).find(a=>a.inputId===request.inputId);
   if(!action||action.digest!==request.approval.digest||action.disclosure.revision!==request.approval.disclosureRevision)fail('candidate_stale');
   const read=await readContextFor(deps,request.home,deps.platform??process.platform);
-  const own={...read,providerConfiguration:()=>tx.resolveConfiguration()};const inspection=await inspectAdapter(adapter,own,deps.platform??process.platform);
+  const own={...read,providerConfiguration:tx.resolveConfiguration};const inspection=await inspectAdapter(adapter,own,deps.platform??process.platform);
   await deps.validateSetupApproval?.({request,action,adapter,configuration,inspection,readContext:own});tx.clearInput(request.inputId);
  });const offered=await offeredConfiguration(request,outcome.configuration,deps);
  return {...offered.configuration,...(offered.detection?{detection:offered.detection}:{})};
