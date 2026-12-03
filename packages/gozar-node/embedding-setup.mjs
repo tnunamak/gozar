@@ -7,6 +7,9 @@ import {checkValue} from './route-setup.mjs';
 import {embeddingError} from './embedding-services.mjs';
 import {executeArtifact} from './embedding-prerequisites.mjs';
 const fail=code=>{throw embeddingError(code);};
+const configurationScope=(request,providerId)=>({
+ home:request.home,owner:request.owner,providerId,draftId:providerId===request.providerId?request.draftId:undefined,
+});
 export async function runEmbeddingSetup(request,deps){
  const {embeddingServices:services}=deps;
  if(typeof request?.providerId!=='string'||!request.providerId||typeof request.expectedConfigurationRevision!=='string'||!request.actionId)fail('invalid_input');
@@ -14,12 +17,12 @@ export async function runEmbeddingSetup(request,deps){
  if(!request.approval?.digest||!request.approval?.disclosureRevision)fail('consent_required');
  const adapter=deps.adapters?.find(a=>a.id===request.providerId);if(!adapter)fail('candidate_stale');
  const platform=deps.platform??process.platform;const read=await readContextFor(deps,request.home,platform);
- const preview=await inspectAdapter(adapter,{...read,providerConfiguration:providerId=>services.resolveConfiguration({...request,providerId})},platform);
+ const preview=await inspectAdapter(adapter,{...read,providerConfiguration:providerId=>services.resolveConfiguration(configurationScope(request,providerId))},platform);
  const offered=preview.actions.find(a=>a.id===request.actionId);
  if(needsSetupOperation(offered))fail('setup_required');
  const nonMutating=['open-url','instructions','install-artifact'].includes(offered?.kind);
  const outcome=await services.mutateConfiguration(request,async tx=>{
-  const own=bindConfiguration({...read,providerConfiguration:()=>tx.resolveConfiguration()},adapter.id);
+  const own=bindConfiguration({...read,providerConfiguration:tx.resolveConfiguration},adapter.id);
   const item=await inspectAdapter(adapter,own,platform);
   const action=item.actions.find(a=>a.id===request.actionId);
   if(needsSetupOperation(action))fail('setup_required');
@@ -48,7 +51,7 @@ export async function runEmbeddingSetup(request,deps){
  // catalog revision sweep below reflects the new state and the next polling read awaits fresh detection.
  deps.detection?.invalidate({registryId:deps.registryId,home:request.home,owner:request.owner,providerId:request.providerId});
  return {schemaVersion:1,state:outcome.result.state,nextAction:needsSetupOperation(outcome.result.nextAction)?safeSetupAction(outcome.result.nextAction):outcome.result.nextAction??null,configuration:(await offeredConfiguration(request,outcome.configuration,deps)).configuration,configurationRevision:outcome.configuration.revision,scopeId:outcome.configuration.scopeId,catalogRevision:catalogRevisionOf(await Promise.all(deps.adapters.map(async a=>{
-  const scopedRead={...read,providerConfiguration:providerId=>services.resolveConfiguration({...request,providerId,draftId:providerId===request.providerId?request.draftId:undefined})};
+  const scopedRead={...read,providerConfiguration:providerId=>services.resolveConfiguration(configurationScope(request,providerId))};
   if(!deps.detection)return inspectAdapter(a,scopedRead,platform);
   const cached=await deps.detection.provider({scope:{registryId:deps.registryId,home:request.home,owner:request.owner,
    providerId:a.id,platform,adapter:a,draftId:a.id===request.providerId?request.draftId??null:null},
@@ -81,7 +84,7 @@ export async function clearConfigurationInput(request,deps){
 export async function offeredConfiguration(request,snapshot,deps,admission){
  const adapter=deps.adapters.find(a=>a.id===request.providerId);if(!adapter)fail('candidate_stale');
  const platform=deps.platform??process.platform;const read=await readContextFor(deps,request.home,platform);
- const scopedRead={...read,providerConfiguration:providerId=>deps.embeddingServices.resolveConfiguration({...request,providerId})};
+ const scopedRead={...read,providerConfiguration:providerId=>deps.embeddingServices.resolveConfiguration(configurationScope(request,providerId))};
  let inspection,detection=null;
  if(deps.detection){
   // The offered-action inspection runs on the cached detection: the draft scope keys it, a cold or

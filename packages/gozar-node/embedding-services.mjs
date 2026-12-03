@@ -293,7 +293,11 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
      config.revision=fresh();
     }
    },
-   resolveConfiguration:()=>c?resolvedValues(h,s,c,r.providerId):null,
+   resolveConfiguration:async (providerId=r.providerId)=>{
+    if(providerId===r.providerId)return c?resolvedValues(h,s,c,providerId):null;
+    // Reuse this transaction's state and lock for dependency reads.
+    return resolvedValues(h,s,await config(s,h,providerId,r.owner),providerId);
+   },
    configuration:()=>c?redacted(h,s,c):null,
    withSecret:async(inputId,handle,use)=>{
     assertCurrent();

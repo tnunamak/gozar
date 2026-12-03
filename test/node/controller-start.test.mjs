@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,11 +20,26 @@ async function scratch(t) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
 }
-// A process group leader like a detached controller. Only PIDs started here are ever signalled.
-function detachedChild(t, script = 'setInterval(()=>{},1000)') {
-  const child = spawn(process.execPath, ['-e', script], { detached: true, stdio: 'ignore' });
-  const exited = new Promise(resolve => child.once('exit', resolve));
-  t.after(async () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} await exited; });
+// These children lead detached groups and never spawn descendants.
+function detachedChild(t, script = 'setInterval(()=>{},1000)', stdio = 'ignore') {
+  const child = spawn(process.execPath, ['-e', script], { detached: true, stdio });
+  const record = once(child, 'spawn').then(() => recordController(child)).catch(() => null);
+  t.after(async () => {
+    const owned = await record;
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+    if (owned?.startIdentity) {
+      const outcome = await stopController(owned, { graceMs: 0, killWaitMs: 5000 });
+      assert.notEqual(outcome.state, 'unconfirmed', 'could not stop detached test controller');
+      if (outcome.state !== 'foreign' && child.exitCode === null && child.signalCode === null) {
+        await once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+      }
+    } else {
+      // Without a recorded identity, only the direct child handle may be signalled.
+      const closed = once(child, 'close', { signal: AbortSignal.timeout(5000) });
+      child.kill('SIGKILL');
+      await closed;
+    }
+  });
   return child;
 }
 const groupNow = pid => { try { process.kill(-pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };
@@ -48,7 +64,6 @@ async function failedStart(t, moduleSource, deps = {}) {
     controllerModule: module, leaseExpiryMs: 1500, heartbeatMs: 200, startTimeoutMs: 1500, ...deps }).then(() => assert.fail('the start should have failed'), failure => failure);
   const pid = error.controllerCleanup?.pid ?? error.cause?.controllerCleanup?.pid;
   assert.ok(pid, 'the start error names the controller it cleaned up');
-  t.after(() => { try { process.kill(-pid, 'SIGKILL'); } catch {} });
   return { error, pid };
 }
 const HANGING = 'export default () => new Promise(() => { setInterval(() => {}, 1000); });\n';
@@ -65,10 +80,9 @@ test('a controller that never acknowledges is stopped, with its process group, w
 test('a controller that ignores SIGTERM is killed after the grace period', async t => {
   // The grace period is stopController's own parameter; the controller start path uses its default, so this is asserted on the function.
   // The child says so once its SIGTERM handler is installed; a fixed sleep raced the interpreter's start-up under load.
-  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
-  const exited = new Promise(resolve => child.once('exit', resolve));
-  t.after(async () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} await exited; });
-  await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); });
+  const child = detachedChild(t, "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)",
+    ['ignore', 'pipe', 'ignore']);
+  await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
   const record = await recordController(child);
   const outcome = await stopController(record, { graceMs: 300, killWaitMs: 5000 });
   assert.equal(outcome.state, 'killed');
@@ -95,6 +109,18 @@ test('a live controller with a null identity is not mistaken for an exited one (
   const { error, pid } = await failedStart(t, HANGING, { identityRecorder: async () => null });
   assert.match(error.message, /did not start in time/, 'a null identity must not read as "controller exited"');
   assert.equal(await groupExists(pid), false);
+});
+
+test('fixture teardown sends no signal to the former group after the leader closes', async t => {
+  let cleanup;
+  const child = detachedChild({ after: callback => { cleanup = callback; } });
+  const closed = once(child, 'close');
+  child.kill('SIGKILL');
+  await closed;
+  // A group at this ID could now be a replacement. Record attempted signals without sending any.
+  const kill = t.mock.method(process, 'kill', () => true);
+  await cleanup();
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments), []);
 });
 
 test('a reused PID is not signalled', async t => {

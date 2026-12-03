@@ -209,7 +209,13 @@ finally {
     requestWatcher?.close(); if (requestTask) await requestTask;
     const finalizers = [
       ['sentinel', async () => { if (sentinel && sentinel.exitCode === null && sentinel.signalCode === null) { const exited = once(sentinel, 'exit'); sentinel.kill('SIGTERM'); await exited; } }],
-      ['independent-ingress', async () => { if (ingress) { report.independentIngress.transcript = ingress.transcript(); report.independentIngress.fixtureCleanup = await ingress.close(); } }],
+      ['independent-ingress', async () => {
+        if (!ingress) return;
+        report.independentIngress.fixtureCleanup = await ingress.close();
+        report.independentIngress.transcript = ingress.transcript();
+        const failure = ingress.failure();
+        if (failure) throw failure;
+      }],
       ['demo', async () => { if (dummy) await dummy.close(); }],
       ['live-lock', async () => { if (releaseLock) await releaseLock(); }],
     ];

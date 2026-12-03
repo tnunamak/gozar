@@ -13,6 +13,7 @@ import { pollOutsideReceipt, probe } from './probe.mjs';
 import { createProbeChallenge, executeTrustedProbe } from './probe-receipt.mjs';
 import { runFakeEffects } from './core-fixtures.mjs';
 import { command } from './process.mjs';
+import { acquireLiveLock } from './live-safety.mjs';
 import { loadCatalog } from '../packages/gozar-node/catalog.mjs';
 import { processIdentity } from '../packages/gozar-node/journal.mjs';
 
@@ -56,6 +57,20 @@ async function inspect() {
   return { routes, versions, interfaces: networkInterfaces(), limitations: ['Binary presence does not prove an authorized named Cloudflare tunnel or ngrok route.', 'No route mutation performed by inspect.', 'An explicit trusted remote executor or fresh external receipt is required for peer/public proof.'] };
 }
 async function live() {
+  const releaseLock = await acquireLiveLock(values['adapter-id'] ?? 'live');
+  let completed = false;
+  try {
+    await liveLocked();
+    completed = true;
+  } finally {
+    try { await releaseLock(); }
+    catch (error) {
+      if (completed) throw error;
+      report.lockReleaseError = error.stack;
+    }
+  }
+}
+async function liveLocked() {
   const modes = ['firstdrop-funnel', 'tailnet', 'localhost-run', 'lan', 'own-address', 'ngrok', 'named-cloudflare'].filter(key => values[key]);
   assert.equal(modes.length, 1, 'select exactly one explicit live mode');
   assert.ok(values['adapter-id'], '--adapter-id must name the admitted catalog record');

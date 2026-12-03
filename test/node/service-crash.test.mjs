@@ -1,15 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
 import { statusServices, removeService } from '../../packages/gozar-node/service.mjs';
+import { scratch } from './route-schema-check.mjs';
 
 // Crash after publication while the add operation still holds its mutation lock.
 test('controller crash releases its lock and preserves the registered route', async t => {
-  const home = await mkdtemp(join(homedir(), '.tmp', 'gozar-service-crash-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const home = await scratch(t);
   const origin = 'https://crash.example';
   const moduleUrl = new URL('../../packages/gozar-node/service.mjs', import.meta.url).href;
   const script = `
