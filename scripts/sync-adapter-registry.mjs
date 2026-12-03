@@ -103,7 +103,10 @@ async function sync() {
     }
     const wrapped = wrappedDocument.definition;
     const capabilities = data.adapter?.capabilities;
-    if (!capabilities?.address) continue;
+    if (!isRecord(capabilities?.address)) {
+      hardProblems.push(`${provider.id}: wrapped adapter lacks a valid capabilities address`);
+      continue;
+    }
     const ports = derivePorts(wrapped), proof = deriveProof(wrapped, capabilities.transport), ownership = deriveOwnership(wrapped);
     const durablePorts = deriveDurablePorts(wrapped);
     if (JSON.stringify(capabilities.address.ports) === JSON.stringify(ports) && JSON.stringify(capabilities.proof) === JSON.stringify(proof) && data.adapter.ownership === ownership &&
@@ -118,6 +121,7 @@ async function sync() {
     }
     const { needs, ...rest } = data.adapter, ordered = {};
     for (const [key, value] of Object.entries(rest)) { ordered[key] = value; if (key === 'label') { if (needs !== undefined) ordered.needs = needs; } }
+    if (needs !== undefined && !Object.hasOwn(ordered, 'needs')) ordered.needs = needs;
     data.adapter = ordered;
     data.adapter.ownership = ownership;
     proposedWrites.push([file, JSON.stringify(data, null, 2) + '\n']);

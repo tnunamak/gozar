@@ -181,3 +181,34 @@ test('both generators diagnose manifest failures without changing output', async
     });
   }
 });
+
+test('a generated rewrite preserves needs even when the adapter has no label', t => {
+  const f = fixture(t, [provider('alpha')], ['alpha.definition.json']);
+  wrappedProvider(f);
+  const path = f.file('alpha.definition.json');
+  const data = JSON.parse(readFileSync(path, 'utf8'));
+  data.adapter.needs = { confirmation: true };
+  writeFileSync(path, json(data));
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  const { adapter } = JSON.parse(readFileSync(path, 'utf8'));
+  assert.deepEqual(adapter.needs, data.adapter.needs);
+  assert.equal(Object.hasOwn(adapter, 'label'), false);
+  assert.deepEqual(adapter.capabilities.address.ports, [4101, 4102]);
+});
+
+test('a wrapped adapter with no address fails both modes without changing the registry', t => {
+  const f = fixture(t, [provider('alpha')], ['alpha.definition.json']);
+  wrappedProvider(f);
+  const path = f.file('alpha.definition.json');
+  const data = JSON.parse(readFileSync(path, 'utf8'));
+  delete data.adapter.capabilities.address;
+  writeFileSync(path, json(data));
+  const before = [path, f.manifest].map(file => readFileSync(file));
+  for (const flags of [['--check'], []]) {
+    const result = f.run(...flags);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /alpha: wrapped adapter lacks a valid capabilities address/);
+    assert.deepEqual([path, f.manifest].map(file => readFileSync(file)), before);
+  }
+});
