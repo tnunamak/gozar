@@ -103,10 +103,10 @@ async function zonesFor(call) {
 }
 
 export function managedCloudflareSetup(action, dependencies) {
-  const step = (id, kind, label, purpose, extra = {}, detail = {}) => action(id, kind, label, {
+  const step = (id, kind, label, purpose, extra = {}, detail = {}, address) => action(id, kind, label, {
     ...extra, step: { actor: kind === 'gozar-runs' ? 'machine' : 'owner', purpose, verification: 'provider',
       permission: { id, label }, ...detail },
-  });
+  }, address);
   const instruct = (id, label, purpose, instructions, extra = {}) => step(id, 'instructions', label, purpose, { instructions, ...extra });
   const source = (id, label, format, options) => step(id, 'provide-value', label, 'configure',
     { valueLabel: label, valueFormat: format, required: true }, options ? { options } : {});
@@ -225,7 +225,7 @@ export function managedCloudflareSetup(action, dependencies) {
         if (records.length) return reply('blocked', hostnameInput('Choose a hostname with no existing DNS record under ' + zone.name));
         const subject = { kind: 'tunnel', account, zone: zone.id, hostname, port, name: 'gozar-' + digest(operation.id).slice(0, 24) };
         return reply('pending', step('managed-create-tunnel', 'gozar-runs', 'Create a Cloudflare tunnel for ' + hostname, 'provision',
-          { help: 'The owned tunnel will use a loopback gate on port ' + port + '. Cloudflare terminates HTTPS.' }),
+          { help: 'The owned tunnel will use a loopback gate on port ' + port + '. Cloudflare terminates HTTPS.' }, {}, hostname),
         { intent: { kind: 'tunnel', label: 'Cloudflare tunnel for ' + hostname, subject } });
       }
 
@@ -234,7 +234,7 @@ export function managedCloudflareSetup(action, dependencies) {
       const wantedIngress = ingress(tunnel.subject);
       if (!sameIngress(result(await call('GET', path + '/configurations'))?.config?.ingress, wantedIngress)) {
         return reply('pending', step('managed-configure-tunnel', 'gozar-runs', 'Map ' + tunnel.subject.hostname + ' to loopback gate port ' + tunnel.subject.port,
-          'configure', {}, { resourceHandle: tunnel.id }));
+          'configure', {}, { resourceHandle: tunnel.id }, tunnel.subject.hostname));
       }
       if (!dns) {
         if (operation.resources.some(row => row.kind === 'dns' && row.identity)) return reply('blocked', instruct('missing-dns',

@@ -159,7 +159,7 @@ test('ngrok setup journey: auth, then reserved domain, then ready; expose opens 
   assert.deepEqual(candidate.setup.actions.filter(item => !item.step).map(item => item.id), ['reserved-domain'], 'only the missing legacy value is asked for');
   assert.equal(candidate.setup.state, 'action-required');
 
-  assert.equal((await provideValue(candidate, 'reserved-domain', DOMAIN)).state, 'complete');
+  assert.equal((await provideValue(candidate, 'reserved-domain', ORIGIN + '/settings')).state, 'complete');
   candidate = await candidateOf();
   assert.equal(candidate.setup.state, 'ready');
   assert.equal(typeof candidate.candidateToken, 'string');

@@ -3,7 +3,7 @@
 // One adapter is one directory plus one `{id, module, definition}` entry in adapters/manifest.json
 // `providers`. Types only: no runtime behaviour is declared here. Opaque effect, readback and
 // identity bodies stay provider-specific; core validates the envelope and the admission.
-import type { Action, Fact, Availability, Properties, RouteView, Ingress, Usage, Requirements, Disclosure,InputRequirement,HostCapabilityId } from './route-contract.js';
+import type { Action, Fact, Availability, Properties, RouteView, Ingress, Usage, Requirements, Disclosure,InputRequirement,HostCapabilityId,SetupPersonCopy } from './route-contract.js';
 
 export type AdapterState = 'ready' | 'action-required' | 'unsupported' | 'unknown';
 
@@ -47,6 +47,9 @@ export type AdapterDefinition = {
   id: string;
   label: string;
   capabilities: Properties;
+  person?: {title:string;line:string;sentenceName:string;reader:string};
+  notOfferedReason?: string;
+  setupCopy?: Record<string,{person:SetupPersonCopy;obtainUrl?:string}>;
   facts?: Fact[];
   availability?: Availability;
   prerequisites?: {id: string; label: string; observation: string; actionId?: string}[];

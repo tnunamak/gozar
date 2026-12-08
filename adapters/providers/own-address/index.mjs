@@ -7,7 +7,7 @@
 //   - a durable plan: the owner-run route kept as a service record.
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -70,7 +70,7 @@ export default recipeAdapter({
     const action = (id, kind, label, actor, verification, purpose, fields) => {
       const body = { id, kind, label, disclosure: definition.disclosure, ...fields,
         ...(purpose && { step: { actor, verification, purpose, permission: { id, label } } }) };
-      return { ...body, digest: sha(body) };
+      return { ...body, digest: sha(body), ...setupCopyFor(definition, id) };
     };
     const originFields = { valueLabel: 'HTTPS address', valuePlaceholder: 'https://app.example.com', valueFormat: 'https-origin', required: true };
     const originAction = action('origin', 'provide-value', 'Provide the HTTPS address you run', 'owner', 'host', 'configure', originFields);

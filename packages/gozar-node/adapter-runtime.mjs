@@ -35,6 +35,8 @@ export function providerPresentation(adapter, properties) {
   for (const key of ['name', 'address', 'summary', 'setup']) {
     human[key] = observeText(text(declared.copy?.human?.[key]) ?? text(wrapped?.copy?.human?.[key]));
   }
+  const person = Object.fromEntries(['title', 'line', 'sentenceName', 'reader']
+    .map(key => [key, observeText(text(declared.person?.[key]))]));
   const idle = wrapped == null ? declared.idleTimeoutMs : wrapped.idleTimeoutMs;
   const stability = properties?.address?.stability;
   const account = properties?.needsAccount;
@@ -44,6 +46,7 @@ export function providerPresentation(adapter, properties) {
   return {
     displayName: observeText(text(wrapped?.displayName) ?? text(declared.label)),
     human,
+    person,
     idleTimeoutMs: idle === null || (Number.isSafeInteger(idle) && idle >= 0)
       ? known(idle) : unknown('not-declared'),
     addressStability: stability === 'stable' || stability === 'ephemeral'
@@ -121,7 +124,15 @@ function validate(schema, value, defs, path = '$') {
       case 'enum': if (!schema.enum.some(item => isDeepStrictEqual(item, value))) errors.push(`${path}: not in enum`); break;
       case 'required': if (kinds.object(value)) for (const name of schema.required) if (!Object.hasOwn(value, name)) errors.push(`${path}: missing ${name}`); break;
       case 'properties': if (kinds.object(value)) for (const [name, sub] of Object.entries(schema.properties)) if (Object.hasOwn(value, name)) errors.push(...validate(sub, value[name], defs, `${path}.${name}`)); break;
-      case 'additionalProperties': if (kinds.object(value)) for (const name of Object.keys(value)) if (!Object.hasOwn(schema.properties ?? {}, name)) errors.push(`${path}: unknown property ${name}`); break;
+      case 'additionalProperties': {
+        if (!kinds.object(value) || schema.additionalProperties === true) break;
+        for (const [name, item] of Object.entries(value)) {
+          if (Object.hasOwn(schema.properties ?? {}, name)) continue;
+          if (schema.additionalProperties === false) errors.push(`${path}: unknown property ${name}`);
+          else errors.push(...validate(schema.additionalProperties, item, defs, `${path}.${name}`));
+        }
+        break;
+      }
       case 'items': if (Array.isArray(value)) value.forEach((item, index) => errors.push(...validate(schema.items, item, defs, `${path}[${index}]`))); break;
       case 'minimum': if (typeof value === 'number' && value < schema.minimum) errors.push(`${path}: below minimum`); break;
       case 'pattern': if (typeof value === 'string' && !new RegExp(schema.pattern).test(value)) errors.push(`${path}: pattern mismatch`); break;
@@ -278,10 +289,19 @@ function preflightProbes(recipes) {
   }));
 }
 
-const toAction = (action, disclosure) => {
-  const body = { id: action.id, kind: action.url ? 'open-url' : 'instructions', label: action.label, disclosure,
+// Setup copy lives with the way. Custom adapters can omit it and keep their existing fields.
+export function setupCopyFor(definition, id, address) {
+  if (!Object.hasOwn(definition.setupCopy ?? {}, id)) return {};
+  const copy = definition.setupCopy[id];
+  const person = { ...copy.person };
+  if (address !== undefined) person.title = person.title.replace('<address>', () => address);
+  return { ...copy, person };
+}
+
+const toAction = (action, definition) => {
+  const body = { id: action.id, kind: action.url ? 'open-url' : 'instructions', label: action.label, disclosure: definition.disclosure,
     ...(action.url ? { href: action.url } : { instructions: action.command ? `${action.reason} Run: ${action.command.join(' ')}` : action.reason }) };
-  return { ...body, digest: sha(body) };
+  return { ...body, digest: sha(body), ...setupCopyFor(definition, body.id) };
 };
 
 /** Reads `<definition file>`: `{ wraps?, adapter }`. `wraps` names the existing recipe definition it wraps. */
@@ -329,7 +349,7 @@ export function recipeAdapter({ definition: location, excludeActions = [], exter
   };
   const kinds = new Set(definition.supportedKinds);
   const durableRecipe = wrapped?.durableRecipe ?? null;
-  const allActions = (wrapped?.actions ?? []).map(action => toAction(action, definition.disclosure));
+  const allActions = (wrapped?.actions ?? []).map(action => toAction(action, definition));
   const shown = allActions.filter(action => !excludeActions.includes(action.id));
   const unsupported = what => effectError('unsupported', `${definition.id} does not support ${what}`);
 

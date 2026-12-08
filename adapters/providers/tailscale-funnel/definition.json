@@ -15,6 +15,177 @@
         ]
       }
     },
+    "person": {
+      "title": "Tailscale · public address",
+      "line": "Free account. Keeps the same address.",
+      "sentenceName": "Tailscale",
+      "reader": "Tailscale"
+    },
+    "setupCopy": {
+      "tailscale-setup": {
+        "person": {
+          "title": "Set up Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-install": {
+        "person": {
+          "title": "Install Tailscale",
+          "obtainHelp": "Download the Tailscale app for this computer.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://tailscale.com/download"
+      },
+      "tailscale-operator": {
+        "person": {
+          "title": "Let this app control Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-daemon": {
+        "person": {
+          "title": "Start Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-status": {
+        "person": {
+          "title": "Check Tailscale again",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-account": {
+        "person": {
+          "title": "Enter your Tailscale email",
+          "obtainHelp": "Use the email you sign in to Tailscale with.",
+          "fieldLabel": "Your Tailscale email"
+        }
+      },
+      "tailscale-tailnet": {
+        "person": {
+          "title": "Enter your Tailscale network name",
+          "obtainHelp": "Copy the network name that ends in .ts.net from the DNS page in Tailscale.",
+          "fieldLabel": "Your network name (ends in .ts.net)"
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/dns"
+      },
+      "tailscale-login": {
+        "person": {
+          "title": "Sign in to Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-existing-sign-in": {
+        "person": {
+          "title": "Finish signing in to Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-browser": {
+        "person": {
+          "title": "Approve the sign-in in your browser",
+          "obtainHelp": "The link comes from Tailscale and opens from this button.",
+          "fieldLabel": null
+        }
+      },
+      "tailscale-node-approval": {
+        "person": {
+          "title": "Ask your Tailscale admin to approve this computer",
+          "obtainHelp": "Open Machines in Tailscale and ask your admin to approve this computer.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/machines"
+      },
+      "tailscale-node": {
+        "person": {
+          "title": "Confirm this computer in Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": "This computer in Tailscale"
+        }
+      },
+      "tailscale-identity-mismatch": {
+        "person": {
+          "title": "Check you are signed in to the right Tailscale account",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-magicdns": {
+        "person": {
+          "title": "Turn on MagicDNS in Tailscale",
+          "obtainHelp": "Open the DNS page in Tailscale and turn on MagicDNS.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/dns"
+      },
+      "tailscale-https": {
+        "person": {
+          "title": "Turn on HTTPS in Tailscale",
+          "obtainHelp": "Open the DNS page in Tailscale and turn on HTTPS Certificates. The names you pick become public in certificate logs.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/dns"
+      },
+      "tailscale-funnel-policy": {
+        "person": {
+          "title": "Allow public addresses in Tailscale",
+          "obtainHelp": "Open the Funnel section in Access controls and choose \"Add Funnel to policy\".",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/acls"
+      },
+      "tailscale-allowed-port": {
+        "person": {
+          "title": "Free a port in Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "tailscale-client-proof": {
+        "person": {
+          "title": "Check the address from another device",
+          "obtainHelp": "Open the address from another device.",
+          "fieldLabel": null
+        }
+      },
+      "install": {
+        "person": {
+          "title": "Install Tailscale",
+          "obtainHelp": "Download the Tailscale app for this computer.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://tailscale.com/download"
+      },
+      "login": {
+        "person": {
+          "title": "Sign in to Tailscale",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "funnel-policy": {
+        "person": {
+          "title": "Allow public addresses in Tailscale",
+          "obtainHelp": "Open the Funnel section in Access controls and choose \"Add Funnel to policy\".",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/acls"
+      },
+      "https": {
+        "person": {
+          "title": "Turn on MagicDNS and HTTPS in Tailscale",
+          "obtainHelp": "Open the DNS page in Tailscale and turn on MagicDNS and HTTPS Certificates.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://login.tailscale.com/admin/dns"
+      }
+    },
     "capabilities": {
       "reach": "internet",
       "transport": "https",

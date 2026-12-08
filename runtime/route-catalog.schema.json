@@ -266,6 +266,16 @@
       },
       "additionalProperties": false
     },
+    "SetupPersonCopy": {
+      "type": "object",
+      "required": ["title", "obtainHelp", "fieldLabel"],
+      "properties": {
+        "title": { "type": "string" },
+        "obtainHelp": { "type": ["string", "null"] },
+        "fieldLabel": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
     "Action": {
       "type": "object",
       "required": [
@@ -327,6 +337,7 @@
         "required": {
           "type": "boolean"
         },
+        "person": { "$ref": "#/$defs/SetupPersonCopy" },
         "obtainUrl": {
           "type": "string"
         },
@@ -2910,6 +2921,7 @@
         "required": {
           "type": "boolean"
         },
+        "person": { "$ref": "#/$defs/SetupPersonCopy" },
         "obtainUrl": {
           "type": [
             "string",
@@ -3414,6 +3426,7 @@
         "required": {
           "type": "boolean"
         },
+        "person": { "$ref": "#/$defs/SetupPersonCopy" },
         "obtainUrl": {
           "type": "string"
         },

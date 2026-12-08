@@ -1,8 +1,8 @@
 // Exact listener custody survives startup failure, late allocation and uncertain close.
 import {randomUUID} from 'node:crypto';
-import {effectError} from '../../../packages/gozar-node/adapter-runtime.mjs';
+import {effectError,setupCopyFor} from '../../../packages/gozar-node/adapter-runtime.mjs';
 const debt=()=>({removed:false,debt:{code:'close_failed',reason:'listener-absence-unconfirmed',message:'The owned listener has not confirmed absence; retry cleanup.'}});
-export function safeListenerError(error,credentialAction){
+export function safeListenerError(error,credentialAction,definition={}){
  if(error?.code==='unsupported')return effectError('unsupported','The declared listener effect has no testing handler');
  const code=[error?.code,error?.error_code,error?.message].filter(v=>typeof v==='string').join(' ').match(/\bERR_NGROK_(8013|105|108)\b/)?.[1];
  const detail={
@@ -11,13 +11,14 @@ export function safeListenerError(error,credentialAction){
   '108':['The account agent/session allowance was reached. Close unused agents and check the account allowance.','https://dashboard.ngrok.com/agents'],
  }[code];
  const result=effectError(detail?'setup_required':'provider_unavailable',detail?.[0]??'The listener could not start. Check the connection, saved credential and account settings, then review setup and retry.');
- if(detail)result.nextAction={id:'check-listener-account',kind:'open-url',label:'Check account setup',href:detail[1],digest:`listener-account-${code}`,disclosure:{revision:'listener-account-1',text:'Open the provider dashboard; Gozar changes no account settings.',links:[]}};
+ const accountCopy=setupCopyFor(definition,'check-listener-account');
+ if(detail)result.nextAction={id:'check-listener-account',kind:'open-url',label:'Check account setup',href:detail[1],digest:`listener-account-${code}`,...accountCopy,...(accountCopy.person?.obtainHelp&&{obtainUrl:detail[1]}),disclosure:{revision:'listener-account-1',text:'Open the provider dashboard; Gozar changes no account settings.',links:[]}};
  if(code==='105'&&credentialAction)result.nextAction=structuredClone(credentialAction);
- if(!detail)result.nextAction={id:'review-listener-setup',kind:'instructions',label:'Review connection and setup',instructions:'Check the network connection, then review the saved credential and account settings before retrying.',digest:'listener-setup-review-1',disclosure:{revision:'listener-setup-review-1',text:'Gozar changes no provider settings.',links:[]}};
+ if(!detail)result.nextAction={id:'review-listener-setup',kind:'instructions',label:'Review connection and setup',instructions:'Check the network connection, then review the saved credential and account settings before retrying.',digest:'listener-setup-review-1',...setupCopyFor(definition,'review-listener-setup'),disclosure:{revision:'listener-setup-review-1',text:'Gozar changes no provider settings.',links:[]}};
  return result;
 }
 
-export function createListenerLifecycle({adapterId,timeoutMs=5000,startupTimeoutMs=30000}={}){
+export function createListenerLifecycle({adapterId,definition,timeoutMs=5000,startupTimeoutMs=30000}={}){
  const records=new Map(),removed=new Set();
  const key=receipt=>JSON.stringify(receipt);
  const bounded=async(action,ms=timeoutMs)=>{let timer;try{return await Promise.race([Promise.resolve().then(action),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('deadline')),Math.max(1,ms));})]);}finally{clearTimeout(timer);}};
@@ -37,7 +38,7 @@ export function createListenerLifecycle({adapterId,timeoutMs=5000,startupTimeout
  return {
   async open(ctx,plan,{sdk,options,credentialAction,normalizeOrigin=value=>new URL(value).origin}={}){
    await ctx.assertGeneration();
-   if(records.has(plan.resourceKey)||ctx.signal?.aborted)throw safeListenerError();
+   if(records.has(plan.resourceKey)||ctx.signal?.aborted)throw safeListenerError(undefined,undefined,definition);
    const receipt={schemaVersion:1,adapterId,resourceKey:plan.resourceKey,generation:ctx.generation,operationId:ctx.operationId??null,
     identity:{runtimeId:randomUUID(),origin:plan.origin??null,...(ctx.attemptId?{attemptId:ctx.attemptId}:{})},origin:plan.origin??null,readback:{...plan.readback}};
    const record={receipt,sdk,opening:true,listener:null,abandoned:false};records.set(plan.resourceKey,record);
@@ -57,7 +58,7 @@ export function createListenerLifecycle({adapterId,timeoutMs=5000,startupTimeout
     // Message text can select safe copy, but never supplies this negative ownership evidence.
     if(cause?.code==='ERR_NGROK_105'&&!record.opening&&!record.listener){records.delete(plan.resourceKey);removed.add(key(receipt));}
     else await clean(record);
-    const error=safeListenerError(cause,credentialAction);
+    const error=safeListenerError(cause,credentialAction,definition);
     error.cleanupReceipt=structuredClone(receipt);
     throw error;
    }finally{ctx.signal?.removeEventListener('abort',abort);}

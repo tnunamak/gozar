@@ -85,6 +85,7 @@ export type Action = {
   instructions?: string;
   secretLabel?: string;
   obtainUrl?: string;
+  person?: SetupPersonCopy;
   help?: string;
   /** For 'provide-value' only: a plain, non-secret input (a domain, an address). Answer it with runSetupAction `value`. */
   valueLabel?: string;
@@ -161,8 +162,9 @@ export type ConsentSnapshot=SetupConsentSnapshot|RouteConsentSnapshot;
 export type Availability = Record<Usage['kind'], { state: 'available' | 'detect-only' | 'unsupported'; reason: string }>;
 export type Prerequisite = { id: string; label: string; state: 'present' | 'missing' | 'unknown' | 'denied'|'unsupported';
   observation?:Observation<boolean|string>;observedAt: string|null; version: Observation<string>; remedy: Action | null };
+export type SetupPersonCopy = { title: string; obtainHelp: string | null; fieldLabel: string | null };
 export type InputRequirement = { id: string; actionId:string; label: string; kind: 'text' | 'domain' | 'https-origin'; secret: boolean; help: string;
-  required: boolean; obtainUrl: string | null; validation: 'syntax-only' };
+  required: boolean; obtainUrl: string | null; person?: SetupPersonCopy; validation: 'syntax-only' };
 export type Configuration = { revision:string;scopeId:string;inputRequirements: InputRequirement[]; values: Record<string,string>;
   credentials: Record<string,Observation<boolean>>; actions: Action[] };
 
@@ -610,6 +612,7 @@ export type ForwardSetupAction = {
   instructions: string | null;
   href: string | null;
   obtainUrl: string | null;
+  person?: SetupPersonCopy;
   disclosure: Disclosure | null;
   facts: Fact[];
   answer: ForwardAnswerSpec;

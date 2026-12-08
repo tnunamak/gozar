@@ -5,6 +5,56 @@
     "id": "localhost-run",
     "label": "localhost.run trial",
     "needs": "Needs the ssh command on this computer and outbound internet access. No account is needed.",
+    "person": {
+      "title": "verify-trial",
+      "line": "label \"Verify the public HTTPS trial\" / instructions \"From the intended client network, open the exact address <origin> and check the actual app through the route. … A TLS connection, warning-page dismissal or browser return does not complete verification. …\"",
+      "sentenceName": "Check the temporary address",
+      "reader": "The address is shown on this page. Open it from another network, such as your phone on mobile data."
+    },
+    "setupCopy": {
+      "ssh-install": {
+        "person": {
+          "title": "Install OpenSSH",
+          "obtainHelp": "Install OpenSSH with your system's package manager.",
+          "fieldLabel": null
+        }
+      },
+      "trial-consent": {
+        "person": {
+          "title": "Start the temporary address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "verify-trial": {
+        "person": {
+          "title": "Check the temporary address",
+          "obtainHelp": "The address is shown on this page. Open it from another network, such as your phone on mobile data.",
+          "fieldLabel": null
+        }
+      },
+      "reconnect-trial": {
+        "person": {
+          "title": "Get a new address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "reconcile-trial": {
+        "person": {
+          "title": "Finish stopping the address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "stop-trial": {
+        "person": {
+          "title": "Stop the address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      }
+    },
     "capabilities": {
       "reach": "internet",
       "transport": "https",

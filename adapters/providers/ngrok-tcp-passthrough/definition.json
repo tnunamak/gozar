@@ -4,6 +4,58 @@
     "id": "ngrok-tcp-passthrough",
     "label": "ngrok TCP passthrough",
     "needs": "Needs the optional ngrok SDK, saved auth token.",
+    "person": {
+      "title": "ngrok network address",
+      "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. The connection stays encrypted until it reaches this computer.",
+      "sentenceName": "ngrok",
+      "reader": "ngrok"
+    },
+    "setupCopy": {
+      "review-listener-setup": {
+        "person": {
+          "title": "Check your connection and setup",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "check-listener-account": {
+        "person": {
+          "title": "Check your ngrok account",
+          "obtainHelp": "Open your ngrok dashboard to check your account.",
+          "fieldLabel": null
+        }
+      },
+      "entitlement": {
+        "person": {
+          "title": "Check your ngrok plan allows this",
+          "obtainHelp": "Check your plan in the ngrok dashboard.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/"
+      },
+      "auth": {
+        "person": {
+          "title": "Paste your ngrok authtoken",
+          "obtainHelp": "Sign in to ngrok and copy the token under \"Your Authtoken\". No account yet? Sign up free at https://dashboard.ngrok.com/signup.",
+          "fieldLabel": "Your ngrok authtoken"
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/get-started/your-authtoken"
+      },
+      "install-sdk": {
+        "person": {
+          "title": "Add ngrok support to this app",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "install-proof-tool": {
+        "person": {
+          "title": "Install OpenSSL",
+          "obtainHelp": "Install OpenSSL with your system's package manager.",
+          "fieldLabel": null
+        }
+      }
+    },
     "capabilities": {
       "reach": "internet",
       "transport": "tcp",

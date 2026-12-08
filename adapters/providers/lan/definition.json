@@ -5,6 +5,98 @@
     "id": "lan",
     "label": "Local network",
     "needs": "Needs a network address on this computer that other devices on the same network can reach. Traffic is not encrypted.",
+    "person": {
+      "title": "Same Wi-Fi only",
+      "line": "Free. Your phone and computer need the same Wi-Fi.",
+      "sentenceName": "your Wi-Fi",
+      "reader": "Anyone on your Wi-Fi"
+    },
+    "setupCopy": {
+      "lan-setup": {
+        "person": {
+          "title": "Set up your Wi-Fi address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "interface": {
+        "person": {
+          "title": "Choose your Wi-Fi connection",
+          "obtainHelp": null,
+          "fieldLabel": "Wi-Fi connection"
+        }
+      },
+      "firewall": {
+        "person": {
+          "title": "Allow devices on your Wi-Fi to connect",
+          "obtainHelp": null,
+          "fieldLabel": "Connection to allow"
+        }
+      },
+      "allow-lan": {
+        "person": {
+          "title": "Check your computer lets other devices connect",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "observe-interface": {
+        "person": {
+          "title": "Connect this computer to your Wi-Fi",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "read-lan-settings": {
+        "person": {
+          "title": "Check the saved Wi-Fi settings",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "review-lan": {
+        "person": {
+          "title": "Your Wi-Fi address changed",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "verify-lan": {
+        "person": {
+          "title": "Check from another device on your Wi-Fi",
+          "obtainHelp": "Open the address from a phone on the same Wi-Fi.",
+          "fieldLabel": null
+        }
+      },
+      "reconcile-lan": {
+        "person": {
+          "title": "Finish stopping the Wi-Fi address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "stop-lan": {
+        "person": {
+          "title": "Stop the Wi-Fi address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "local-name": {
+        "person": {
+          "title": "Choose an address for your Wi-Fi",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "lan-tls": {
+        "person": {
+          "title": "Set up a trusted certificate for HTTPS",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      }
+    },
     "capabilities": {
       "reach": "lan",
       "transport": "http",

@@ -5,6 +5,16 @@
   "description": "Properties, Reach and Disclosure are copies of the route-catalog.schema.json definitions; a test checks they stay equal.",
   "$ref": "#/$defs/AdapterDefinition",
   "$defs": {
+    "SetupPersonCopy": {
+      "type": "object",
+      "required": ["title", "obtainHelp", "fieldLabel"],
+      "properties": {
+        "title": { "type": "string" },
+        "obtainHelp": { "type": ["string", "null"] },
+        "fieldLabel": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
     "AdapterDefinition": {
       "type": "object",
       "required": [
@@ -24,6 +34,32 @@
         },
         "label": {
           "type": "string"
+        },
+        "person": {
+          "type": "object",
+          "required": ["title", "line", "sentenceName", "reader"],
+          "properties": {
+            "title": { "type": "string" },
+            "line": { "type": "string" },
+            "sentenceName": { "type": "string" },
+            "reader": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "notOfferedReason": { "type": "string" },
+        "setupCopy": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["person"],
+            "properties": {
+              "person": {
+                "$ref": "#/$defs/SetupPersonCopy"
+              },
+              "obtainUrl": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
         },
         "capabilities": {
           "$ref": "#/$defs/Properties"
@@ -263,6 +299,7 @@
               "required": {
                 "type": "boolean"
               },
+              "person": { "$ref": "#/$defs/SetupPersonCopy" },
               "obtainUrl": {
                 "type": [
                   "string",

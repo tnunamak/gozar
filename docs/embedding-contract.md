@@ -33,6 +33,14 @@ are observations keyed by adapter-declared capability IDs. Artifact installation
 requires the host executor, current approval and a matching SHA-256 before any
 execution. Detection never installs software.
 
+Filter choices on `offered.known && offered.value`. A false value includes a
+reason. This describes what the current release offers. Use `availability` to
+show setup and device readiness. The four `person` observations supply the
+title, short description, sentence name and reader. Built-in setup actions and
+input requirements carry `person.title`, `person.obtainHelp` and
+`person.fieldLabel`. Use `obtainUrl` for the link when present. A custom adapter
+can omit its person-facing copy.
+
 `binding.target` is the observed forwarding target. A requested target cannot
 supply missing observation. Unknown mappings remain unknown. Unconfirmed cleanup
 has a next action that asks the host to call `closeRoute` again with the retained

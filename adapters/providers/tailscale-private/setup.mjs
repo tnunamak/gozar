@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { EffectDriver } from '../../../packages/gozar-node/driver.mjs';
-import { effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
 import { createProgramResolver } from '../_shared/tailscale-program.mjs';
 
@@ -95,7 +95,7 @@ export function tailscaleSetup(definition, wrapped, base) {
     const { href, browser, ...safe } = fields;
     const stable = { id, label, disclosure: definition.disclosure, ...safe,
       step: { actor, permission: { id, label: permission }, verification, purpose } };
-    return { ...stable, digest: sha([stable, browser ? null : href ?? null, subject]),
+    return { ...stable, digest: sha([stable, browser ? null : href ?? null, subject]), ...setupCopyFor(definition, id),
       ...(href ? { href } : {}), ...(browser ? { step: { ...stable.step, browser } } : {}) };
   };
   const instructions = (id, label, text, actor = 'owner', verification = 'host') =>

@@ -13,6 +13,14 @@ export function availabilityFor(definition) {
       ? { state: 'available', reason: 'admitted' } : { state: 'unsupported', reason: 'usage-not-supported' })]));
 }
 
+export function offeredFor(definition) {
+  if (definition.notOfferedReason) return { ...known(false), reason: definition.notOfferedReason };
+  const availability = Object.values(availabilityFor(definition));
+  if (availability.some(usage => usage.state === 'available')) return known(true);
+  const reason = availability.find(usage => usage.state === 'detect-only')?.reason ?? 'usage-not-supported';
+  return { ...known(false), reason };
+}
+
 export function prerequisitesFor(inspection, observedAt) {
   const { facts, adapter } = inspection;
   const actions = [...(inspection.missingActions ?? []), ...inspection.actions];
@@ -58,6 +66,7 @@ export function configurationFor(actions, saved, declared) {
     id: action.id, actionId: action.id, label: action.secretLabel ?? action.valueLabel ?? action.label,
     kind: action.valueFormat ?? 'text', secret: action.kind === 'provide-secret', help: action.help ?? action.label,
     required: action.required !== false, obtainUrl: action.obtainUrl ?? null, validation: 'syntax-only',
+    ...(action.person && { person: action.person }),
   }));
   // Saved observations are already redacted and independent of which actions are offered.
   const credentials = {

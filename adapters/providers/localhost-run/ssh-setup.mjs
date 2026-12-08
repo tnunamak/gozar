@@ -1,7 +1,7 @@
 // The two SSH trial recipes use the same OpenSSH prerequisite and trust policy.
 // The route controller owns the SSH process and its private session files.
 import { createHash } from 'node:crypto';
-import { effectError, recipeAdapter } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, effectError, recipeAdapter } from '../../../packages/gozar-node/adapter-runtime.mjs';
 
 const keygenProbe = {
   kind: 'spawn', program: 'ssh-keygen', args: ['-?'], timeoutMs: 5000, maxOutputBytes: 16384,
@@ -24,7 +24,7 @@ export function sshTrialAdapter({ definition: location, relay, warning = '', key
       const action = (id, label, actor, verification, purpose, instructions) => {
         const body = { id, kind: 'instructions', label, instructions, disclosure: definition.disclosure,
           step: { actor, verification, purpose, permission: { id, label } } };
-        return { ...body, digest: createHash('sha256').update(JSON.stringify(body)).digest('hex') };
+        return { ...body, digest: createHash('sha256').update(JSON.stringify(body)).digest('hex'), ...setupCopyFor(definition, id) };
       };
       const install = action('ssh-install', 'Install the OpenSSH client', 'administrator', 'host', 'configure',
         'Approve installation of the OpenSSH client with your operating system’s trusted software manager. On Linux, select the client package or ask the system administrator to install it. On macOS, restore the system OpenSSH tools if they are missing. ' +

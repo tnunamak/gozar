@@ -5,6 +5,70 @@
     "id": "own-address",
     "label": "Your own HTTPS address",
     "needs": "Needs an HTTPS address that you run yourself and that forwards to this service.",
+    "person": {
+      "title": "Your own address",
+      "line": "Needs a web address you already use.",
+      "sentenceName": "your own address",
+      "reader": "The server behind your address"
+    },
+    "setupCopy": {
+      "own-address-setup": {
+        "person": {
+          "title": "Set up your own address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "origin": {
+        "person": {
+          "title": "Enter your web address",
+          "obtainHelp": "Use the address people type to reach your site, starting with https://. Set it up with your own domain and web server first.",
+          "fieldLabel": "Your web address"
+        }
+      },
+      "map-adopted-origin": {
+        "person": {
+          "title": "Point your address at this computer",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "verify-adopted-origin": {
+        "person": {
+          "title": "Check your address from another network",
+          "obtainHelp": "Open the address from a device on another network, such as your phone on mobile data.",
+          "fieldLabel": null
+        }
+      },
+      "review-adopted-origin": {
+        "person": {
+          "title": "Your address changed",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "retain-infrastructure": {
+        "person": {
+          "title": "Your web server stays as it is",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "configure-origin": {
+        "person": {
+          "title": "Point your address at this computer",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "validate-origin": {
+        "person": {
+          "title": "Check your address from another network",
+          "obtainHelp": "Open the address from a device on another network, such as your phone on mobile data.",
+          "fieldLabel": null
+        }
+      }
+    },
     "capabilities": {
       "reach": "unknown",
       "transport": "https",
