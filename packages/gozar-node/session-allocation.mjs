@@ -40,8 +40,8 @@ export class SessionAllocation {
   }
 
   /**
-   * A relay that keeps its tunnel up can still give the route a new name (localhost.run does, within minutes). The consent and the proof cover one
-   * exact origin, so a different origin on the owned process's own output ends the route, as the process exiting would. It is never adopted.
+   * A relay can give the route a new name while its tunnel stays open. Consent and proof cover one exact origin, so a new origin
+   * announced by the owned process ends the route, just as a process exit does.
    * The core decides what counts as an origin: its own `owned-process-origin` transition reads the line with the create recipe's URL parser
    * and says whether it is a replacement. That transition runs here on a copy of the state and its result is dropped; only the verdict is used.
    * The same origin printed again, and any line the parser does not accept, change nothing.

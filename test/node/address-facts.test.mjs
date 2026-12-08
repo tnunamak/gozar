@@ -24,7 +24,7 @@ test('before an origin exists, the ports the way may use answer, then the defini
 });
 
 test('the note travels with an address that has or may have a port, word for word, and never with one that has none', () => {
-  assert.equal(PORT_NOTE, 'Some assistants do not accept an address with a port number.');
+  assert.equal(PORT_NOTE, 'Some apps cannot connect to an address with a port number.');
   assert.deepEqual(addressFacts({ ports: [443, 8443] }, 'https://a.example:8443'), { ports: [443, 8443], portInAddress: true, portNote: PORT_NOTE });
   assert.deepEqual(addressFacts({ ports: [443, 8443] }), { ports: [443, 8443], portInAddress: null, portNote: PORT_NOTE });
   assert.deepEqual(addressFacts({ ports: [443, 8443] }, 'https://a.example'), { ports: [443, 8443], portInAddress: false, portNote: null });

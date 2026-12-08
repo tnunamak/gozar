@@ -2,7 +2,7 @@
 // with the note Gozar writes for that, and whether the account the way needs is free. Pure: no IO, no provider ids.
 
 /** What a person reads beside an address that carries a port number. Gozar writes it; an app shows it as written. */
-export const PORT_NOTE = 'Some assistants do not accept an address with a port number.';
+export const PORT_NOTE = 'Some apps cannot connect to an address with a port number.';
 
 /**
  * Whether an address carries a port number other than 443. For a known origin, from the origin itself. Before a route has an
