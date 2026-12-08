@@ -25,9 +25,43 @@ export class SessionAllocation {
     this.hostLimitations = new Set();
     this.keyLease = null;
     this.heldProbe = null;
+    this.onProviderExit = onProviderExit;
+    this.rotated = false;
     this.driver = driver ?? new EffectDriver({ adapters, journal, sessionId, targetPort, origin, bindAddresses, firewallApproved,
-      // Told to the session controller, which decides what the loss means. Never awaited from the effect completion it must drain.
-      onExit: () => { if (!this.driver.stopped) setImmediate(() => Promise.resolve(onProviderExit ? onProviderExit() : this.shutdown()).catch(() => {})); } });
+      onExit: () => this.providerLost(),
+      onProcessOutput: row => this.observeRouteOutput(row) });
+  }
+
+  // Told to the session controller, which decides what the loss means. Never awaited from the effect completion it must drain.
+  providerLost() {
+    if (this.driver.stopped) return;
+    setImmediate(() => Promise.resolve(this.onProviderExit ? this.onProviderExit() : this.shutdown()).catch(() => {}));
+  }
+
+  /**
+   * A relay that keeps its tunnel up can still give the route a new name (localhost.run does, within minutes). The consent and the proof cover one
+   * exact origin, so a different origin on the owned process's own output ends the route, as the process exiting would. It is never adopted.
+   * The core decides what counts as an origin: its own `owned-process-origin` transition reads the line with the create recipe's URL parser
+   * and says whether it is a replacement. That transition runs here on a copy of the state and its result is dropped; only the verdict is used.
+   * The same origin printed again, and any line the parser does not accept, change nothing.
+   */
+  observeRouteOutput(row) {
+    const line = row.completeLine;
+    if (line === undefined || this.driver.stopped || this.rotated || !this.state) return;
+    const parser = this.adapters.find(item => item.id === row.adapterId)?.recipes?.create?.parser;
+    const prefix = parser?.kind === 'url' ? parser.prefix : undefined;
+    if (!prefix || !line.includes(prefix)) return;
+    // Candidate tokens only: a prefix up to the next space or escape. The core's parser alone accepts or refuses each one.
+    for (let at = line.indexOf(prefix); at !== -1; at = line.indexOf(prefix, at + 1)) {
+      const origin = line.slice(at).split(/[\s\u001b]/, 1)[0];
+      let verdict;
+      try {
+        verdict = this.step({ state: this.state, adapters: this.adapters, requirements: this.requirements, host: { ...this.driver.host, nowMs: this.driver.nowMs() },
+          command: { type: 'owned-process-origin', sessionId: this.sessionId, adapterId: row.adapterId, resourceId: row.resourceId, continuityRef: row.continuityRef,
+            allocationGeneration: row.generation, origin, line } });
+      } catch { continue; }
+      if (verdict.events?.some(item => item.type === 'route-change' || item.type === 'route-lost')) { this.rotated = true; this.providerLost(); return; }
+    }
   }
 
   // Only core transitions are serialized. Slow effects do not prevent a stop from fencing the allocation.
