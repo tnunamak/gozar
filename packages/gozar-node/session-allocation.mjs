@@ -25,6 +25,7 @@ export class SessionAllocation {
     this.hostLimitations = new Set();
     this.keyLease = null;
     this.heldProbe = null;
+    this.providerExitedBeforeAnnouncing = false;
     this.onProviderExit = onProviderExit;
     this.rotated = false;
     this.driver = driver ?? new EffectDriver({ adapters, journal, sessionId, targetPort, origin, bindAddresses, firewallApproved,
@@ -91,6 +92,8 @@ export class SessionAllocation {
   async dispatch(effect) {
     const completion = await this.driver.execute(effect);
     if (!completion.ok && completion.result?.code === 'needs-validation') this.hostLimitations.add(completion.result.detail);
+    // The provider process this session started ended before it announced anything, as a provider does when it refuses the listener.
+    if (!completion.ok && effect.operation === 'create' && typeof completion.result?.exitCode === 'number') this.providerExitedBeforeAnnouncing = true;
     const output = await this.apply(completion);
     await Promise.all(output.effects.map(next => this.schedule(next)));
   }
@@ -168,6 +171,7 @@ export class SessionAllocation {
     if (settled?.snapshot?.phase !== 'stopped' || settled.localCleanupFailures?.length || Object.keys(this.journal.value.owned ?? {}).length) return null;
     this.driver.stopped = false;
     this.heldProbe = null;
+    this.providerExitedBeforeAnnouncing = false;
     return this.command(command);
   }
 

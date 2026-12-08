@@ -63,7 +63,7 @@ test('red: providerId together with route is invalid_input, and an empty provide
 
 test('red: Funnel shows its ordered ports and a public proof with the tls and nonce checks', async t => {
   const { candidates: [funnel] } = await catalog(await withHome(t, { providerId: 'tailscale-funnel' }));
-  assert.deepEqual(funnel.properties.address.ports, [8443, 10000]);
+  assert.deepEqual(funnel.properties.address.ports, [443, 8443, 10000]);
   assert.equal(funnel.properties.proof.vantage, 'public');
   for (const check of ['tls', 'nonce']) assert.ok(funnel.properties.proof.checks.includes(check), check);
   assert.equal(funnel.eligible, true, 'a ready candidate is unchanged by the new fields');

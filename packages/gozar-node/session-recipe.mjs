@@ -206,9 +206,10 @@ export function sessionRecipeEffects({ adapter, readContext, request, handle, di
       // Another session holding this installation key is a route conflict the app can act on; it is refused before the provider is touched.
       const start = { type: 'start', adapterId: definition.id, consent: true };
       let started = await allocation.command(start).catch(error => { throw error?.code === 'route_conflict' ? refused(error) : error; });
-      // The preferred port was free when it was read but the provider refused it: something took it before the listener started.
+      // The preferred port was free when it was read, but the provider process exited before announcing: something took the port before
+      // the listener started. Any other failed start (a host error, a proof failure) is not retried.
       // Once every owned resource of that attempt is proven gone, start once more in the same session; the fresh read then picks the next free port.
-      if ((!allocation.heldProbe || !started.snapshot.candidate) && triedPreferredPort(started.snapshot, journal, providerPort)) {
+      if ((!allocation.heldProbe || !started.snapshot.candidate) && allocation.providerExitedBeforeAnnouncing && triedPreferredPort(started.snapshot, journal, providerPort)) {
         const again = await allocation.restart(start);
         if (again) started = again;
       }
