@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { supportedPlatform } from './platform.mjs';
 import { bindConfiguration } from './adapter-configuration.mjs';
+import { accountFreeOf, addressFacts } from './address-facts.mjs';
 
 // Only declared provider copy and effective inspected properties belong on this surface.
 export function providerPresentation(adapter, properties) {
@@ -37,6 +38,9 @@ export function providerPresentation(adapter, properties) {
   const idle = wrapped == null ? declared.idleTimeoutMs : wrapped.idleTimeoutMs;
   const stability = properties?.address?.stability;
   const account = properties?.needsAccount;
+  // The address this way would give, before any route has one: its port is decided at start when the way may use 443 and other ports.
+  const address = addressFacts(properties?.address ?? {});
+  const accountFree = accountFreeOf(properties);
   return {
     displayName: observeText(text(wrapped?.displayName) ?? text(declared.label)),
     human,
@@ -45,6 +49,10 @@ export function providerPresentation(adapter, properties) {
     addressStability: stability === 'stable' || stability === 'ephemeral'
       ? known(stability) : unknown('not-observed'),
     needsAccount: typeof account === 'boolean' ? known(account) : unknown('not-observed'),
+    accountFree: account === false ? unknown('no-account') : accountFree === null ? unknown('not-declared') : known(accountFree),
+    portInAddress: address.portInAddress !== null ? known(address.portInAddress)
+      : unknown(Array.isArray(properties?.address?.ports) && properties.address.ports.length ? 'decided-at-start' : 'not-declared'),
+    portNote: address.portNote,
   };
 }
 

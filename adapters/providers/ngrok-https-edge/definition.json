@@ -26,6 +26,7 @@
           "the assigned development domain is valid on Free; reserved ngrok-branded domains and bring-your-own domains have separate account entitlements",
           "the listener lives only while the host process runs"
         ],
+        "portInAddress": false,
         "ports": null
       },
       "cost": {

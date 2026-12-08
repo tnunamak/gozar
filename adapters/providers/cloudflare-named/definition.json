@@ -26,6 +26,7 @@
           "the existing tunnel service mapping must point to the configured local gate port",
           "DNS and the tunnel come from managed setup or an existing owner-managed configuration"
         ],
+        "portInAddress": false,
         "ports": null
       },
       "cost": {

@@ -308,7 +308,8 @@ export class EffectDriver {
       return { type: 'effect-result', effectId: effect.id, sessionId: effect.sessionId, generation: effect.generation, ok: true, result };
     } catch (error) {
       return { type: 'effect-result', effectId: effect.id, sessionId: effect.sessionId, generation: effect.generation,
-        ok: false, result: { ...(!dispatched ? { notApplied: true } : {}), code: error.code ?? 'blocked', detail: error.message } };
+        ok: false, result: { ...(!dispatched ? { notApplied: true } : {}), code: error.code ?? 'blocked', detail: error.message,
+          ...(typeof error.resourceId === 'string' ? { resourceId: error.resourceId, exitCode: error.exitCode ?? null, ...(error.ownership ? { ownership: error.ownership } : {}) } : {}) } };
     }
   }
   admitInspection(effect) {
@@ -463,7 +464,10 @@ export class EffectDriver {
       child.once('error', error => finish(error));
       handleClose = code => {
         if (settled && resource) this.onExit({ resourceId: resource.id, exitCode: code });
-        if (longRunning && !settled) finish(new Error('Owned process exited before its initial output was collected'));
+        // The process this driver owns ended before it said anything (a provider that refused the listener): the failure still names
+        // that owned process, so the core can record it, remove it and prove it gone, instead of holding an unattributed create.
+        if (longRunning && !settled) finish(Object.assign(new Error('Owned process exited before its initial output was collected'),
+          resource ? { exitCode: code, resourceId: resource.id, ...(effect.recipeRef ? { ownership: this.ownership(resource) } : {}) } : {}));
         else finish(null, code);
       };
       if (closeSeen) handleClose(closedCode);

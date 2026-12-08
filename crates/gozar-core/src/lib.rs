@@ -328,15 +328,16 @@ fn origin(value: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "{}://{}",
-        if value.starts_with("https://") {
-            "https"
-        } else {
-            "http"
-        },
-        authority
-    ))
+    let scheme = if value.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    // The scheme's default port is not part of an origin: https on 443 and http on 80 are written without it.
+    let authority = authority
+        .strip_suffix(if scheme == "https" { ":443" } else { ":80" })
+        .unwrap_or(authority);
+    Some(format!("{scheme}://{authority}"))
 }
 // JSON pointers support array indices, escaped keys, and a wildcard over arrays/objects.
 fn values_at<'a>(document: &'a Value, pointer: &str) -> Vec<&'a Value> {
@@ -1107,6 +1108,18 @@ mod stable_json_origin_tests {
         assert_eq!(
             origin("http://127.0.0.1:8080/x"),
             Some("http://127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            origin("https://device.example.ts.net:443"),
+            Some("https://device.example.ts.net".into())
+        );
+        assert_eq!(
+            origin("http://127.0.0.1:80/x"),
+            Some("http://127.0.0.1".into())
+        );
+        assert_eq!(
+            origin("http://example.com:443"),
+            Some("http://example.com:443".into())
         );
         assert_eq!(origin("https://user@example.com"), None);
         assert_eq!(origin("https://user:pass@example.com/"), None);

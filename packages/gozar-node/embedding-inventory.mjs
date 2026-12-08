@@ -33,11 +33,11 @@ export async function listProviders(request,deps={},admission){
    // adapter's static declaration when detection did not produce a snapshot.
    item??={adapter,properties:adapter.definition.capabilities??{},state:'unknown',actions:[],missingActions:[],live:false};
    inspections[index]=item;
-   const {displayName,human,addressStability,idleTimeoutMs,needsAccount}=providerPresentation(adapter,item.properties);
+   const {displayName,human,addressStability,idleTimeoutMs,needsAccount,accountFree,portInAddress,portNote}=providerPresentation(adapter,item.properties);
    const availability=Object.fromEntries(Object.keys(availabilityFor(adapter.definition)).map(kind=>[kind,
     {state:'unsupported',reason:'configuration_migration_required'}]));
    return {providerId:adapter.id,label:adapter.definition.label??adapter.id,reach:item.properties?.reach,
-    transport:item.properties?.transport,displayName,copy:{human},addressStability,idleTimeoutMs,needsAccount,
+    transport:item.properties?.transport,displayName,copy:{human},addressStability,idleTimeoutMs,needsAccount,accountFree,portInAddress,portNote,
     availability,prerequisites:[],configuration:{known:false,reason:'configuration_migration_required',migration:error.migration},facts:catalogFactsFor(item)};
   }
   inspections[index]=item;
@@ -58,8 +58,8 @@ export async function listProviders(request,deps={},admission){
   // The honest detection freshness this row was served from: its actual checked-at (null when nothing was
   // observed yet), whether it is fresh, and whether an explicit refresh is in flight. A
   // `refresh: true` request owns the probes and awaits them.
-  const {displayName,human,addressStability,idleTimeoutMs,needsAccount}=providerPresentation(adapter,properties);
-  const row={providerId:adapter.id,label:adapter.definition.label??adapter.id,reach:properties?.reach,transport:properties?.transport,displayName,copy:{human},addressStability,idleTimeoutMs,needsAccount,availability,prerequisites,configuration,facts:catalogFactsFor(item)};
+  const {displayName,human,addressStability,idleTimeoutMs,needsAccount,accountFree,portInAddress,portNote}=providerPresentation(adapter,properties);
+  const row={providerId:adapter.id,label:adapter.definition.label??adapter.id,reach:properties?.reach,transport:properties?.transport,displayName,copy:{human},addressStability,idleTimeoutMs,needsAccount,accountFree,portInAddress,portNote,availability,prerequisites,configuration,facts:catalogFactsFor(item)};
   if(detection)row.detection=detection;
   return row;
  }));

@@ -29,6 +29,7 @@
           "new installation keys must be registered to a free account",
           "a relay host-key change can rotate the URL"
         ],
+        "portInAddress": false,
         "ports": null
       },
       "cost": {

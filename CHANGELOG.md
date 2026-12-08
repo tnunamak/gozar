@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A Tailscale Funnel session publishes on 443 when nothing on the node serves it.** Its address then has no port number, which some assistants require. When something already serves 443, for the tailnet or the public, the session uses 8443, or 10000 when 8443 is in use too, as before. It never takes 443 from an existing listener. When tailscaled refuses 443 because another listener took it after the check, the session removes its exited watcher, proves it gone and starts once more on the next free port instead of failing. The consent text names both outcomes.
+- **Ways and routes say whether their address carries a port number, and whether their account is free.** Each provider row from `listProviders` carries `portInAddress`, `portNote` and `accountFree`; each route view's `properties.address` carries `portInAddress` and `portNote`, and `properties.accountFree`. `portNote` is "Some assistants do not accept an address with a port number." whenever the address has or may have a port, for an app to show as written.
+- An origin on its scheme's default port (`https://host:443`) is written without the port.
+- Funnel cleanup confirms the session's port is absent from every foreground session. A persistent rule on that port belongs to another owner, because a foreground watcher never writes one.
+
+### Fixed
+
+- A session on 443 narrows its port reservation to 443. The origin names no port there, so the reservation kept all three ports.
+- A provider watcher that exits before saying anything is recorded as the owned process it was, so it is removed and proven gone instead of leaving an unresolved create.
+
 ## 0.5.4
 
 ### Fixed

@@ -4,7 +4,7 @@
     "schemaVersion": 1,
     "id": "tailscale-funnel",
     "label": "Tailscale Funnel",
-    "needs": "Needs Tailscale installed and signed in on this computer, with Funnel allowed on your tailnet and port 8443 or 10000 free.",
+    "needs": "Needs Tailscale installed and signed in on this computer, with Funnel allowed on your tailnet and port 443, 8443 or 10000 free.",
     "byUsage": {
       "durable": {
         "needs": "Needs Tailscale installed and signed in on this computer, with Funnel allowed on your tailnet and port 443, 8443 or 10000 free.",
@@ -31,13 +31,14 @@
       },
       "address": {
         "stability": "stable",
-        "scope": "DNS name of this node plus a port: 8443, or 10000 when 8443 is in use, for a session; the first free port of 443, 8443 and 10000 for a durable route",
+        "scope": "DNS name of this node on the first free port of 443, 8443 and 10000; on 443 the address has no port number",
         "conditions": [
           "one of those ports must be unused and the node policy must allow it for Funnel",
           "the tailnet administrator must allow Funnel",
           "node and tailnet identity stay the same"
         ],
         "ports": [
+          443,
           8443,
           10000
         ]
@@ -71,8 +72,8 @@
       "durable"
     ],
     "disclosure": {
-      "revision": "disc-4404745e1ab7",
-      "text": "Publish this service over HTTPS on this device's Tailscale Funnel. A session uses port 8443, or port 10000 when 8443 is in use. A durable route uses the first free port of 443, 8443 and 10000. Existing listeners stay untouched. HTTPS, instance identity and timed SSE must pass before publication.",
+      "revision": "disc-3eb25f6ea43d",
+      "text": "Publish this service over HTTPS on this device's Tailscale Funnel, on the first free port of 443, 8443 and 10000. On 443 the address has no port number; when something on this device already serves 443, or takes it while the route starts, the route uses 8443 or 10000 and the address carries that port. Existing listeners stay untouched. HTTPS, instance identity and timed SSE must pass before publication.",
       "links": [
         {
           "rel": "terms",

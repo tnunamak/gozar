@@ -16,7 +16,7 @@
       "Public HTTPS and timed SSE require genuine intended-vantage instance proof before publication.",
       "This exact current capability-port key is source-shaped from installed 1.104.6; unknown policy formats deny safely.",
       "Foreground CLI watcher cleanup is owned by immutable process identity; any leftover or administrator-created mapping remains cleanup debt.",
-      "Some clients reject :8443; client compatibility is not implied by local status."
+      "Port 443 is used when nothing on this node serves it; otherwise the address carries :8443 or :10000, which some clients reject. Client compatibility is not implied by local status."
     ],
     "capabilityRecords": [
       {
@@ -63,7 +63,7 @@
       {
         "id": "funnel-policy",
         "label": "Ask the tailnet administrator to allow Funnel",
-        "reason": "Current node policy and port allowance must permit :8443.",
+        "reason": "Current node policy and port allowance must permit 443, 8443 and 10000.",
         "url": "https://login.tailscale.com/admin/acls"
       }
     ],
@@ -485,27 +485,6 @@
                   "op": "not",
                   "predicate": {
                     "op": "exists",
-                    "pointer": "/TCP/{port}"
-                  }
-                },
-                {
-                  "op": "not",
-                  "predicate": {
-                    "op": "exists",
-                    "pointer": "/Web/{dnsName}:{port}"
-                  }
-                },
-                {
-                  "op": "not",
-                  "predicate": {
-                    "op": "exists",
-                    "pointer": "/AllowFunnel/{dnsName}:{port}"
-                  }
-                },
-                {
-                  "op": "not",
-                  "predicate": {
-                    "op": "exists",
                     "pointer": "/Foreground/*/TCP/{port}"
                   }
                 },
@@ -574,7 +553,7 @@
         "funnel": true
       },
       "identitySemantics": "Current node (Self.ID) plus the tailnet DNS suffix fingerprint; not a native Tailscale profile ID. The tailnet StableID is not used: Tailscale 1.102.5 does not report it.",
-      "cleanup": "Stop only immutable owned foreground process; watcher releases its own session; confirm exact port absent. Any remaining mapping is cleanup debt, never global reset/off."
+      "cleanup": "Stop only immutable owned foreground process; watcher releases its own session; confirm the exact port absent from every foreground session. A foreground watcher never writes the persistent config, and create proved the persistent config did not hold the port, so a persistent rule on that port belongs to another owner. Any remaining foreground mapping is cleanup debt, never global reset/off."
     },
     "detection": {
       "steps": [
@@ -641,11 +620,11 @@
         "source": "config",
         "pointer": "/occupiedPorts",
         "candidates": [
+          443,
           8443,
           10000
         ],
         "protectedPorts": [
-          443,
           8444,
           9443
         ]
@@ -676,7 +655,6 @@
     "endpointTemplate": "https://{dnsName}:{port}",
     "safety": {
       "protectedPorts": [
-        443,
         8444,
         9443
       ],
@@ -689,6 +667,7 @@
       "funnelVisibility": "host:port-wide; never add public visibility to a shared listener",
       "rootMountRequiresDedicatedUnusedPort": true,
       "candidatePorts": [
+        443,
         8443,
         10000
       ],
@@ -708,10 +687,10 @@
     },
     "displayName": "Tailscale Funnel",
     "copy": {
-      "consent": "Start an owned foreground HTTPS Funnel on port 8443, or on port 10000 when 8443 is in use, and on no other port. Existing listeners remain untouched. HTTPS, instance identity and timed SSE must pass before publication.",
+      "consent": "Start an owned foreground HTTPS Funnel on port 443 when nothing on this node serves it, so the address has no port number. When 443 is in use, or is taken while the Funnel starts, use port 8443, or port 10000 when 8443 is in use too, and no other port; that address carries the port number. Existing listeners remain untouched. HTTPS, instance identity and timed SSE must pass before publication.",
       "human": {
         "name": "tailscale-funnel",
-        "address": "https://<machine>.<tailnet>.ts.net, port 8443 or 10000",
+        "address": "https://<machine>.<tailnet>.ts.net, on port 443 when free, else port 8443 or 10000",
         "summary": "HTTPS; same machine address",
         "setup": "Install Tailscale and sign in"
       }

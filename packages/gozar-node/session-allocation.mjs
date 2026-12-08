@@ -158,6 +158,19 @@ export class SessionAllocation {
     } finally { signal?.removeEventListener('abort', cancel); }
   }
 
+  /**
+   * Starts once more in the same core session, as a new generation, after a start that published nothing. It first stops and reconciles
+   * that attempt exactly as `shutdown` does, and starts again only when every resource it owned is proven removed; otherwise it returns null
+   * and the debt stays recorded. The new attempt reads the provider afresh, so it never reuses a choice the failed attempt made.
+   */
+  async restart(command) {
+    const settled = await this.shutdown();
+    if (settled?.snapshot?.phase !== 'stopped' || settled.localCleanupFailures?.length || Object.keys(this.journal.value.owned ?? {}).length) return null;
+    this.driver.stopped = false;
+    this.heldProbe = null;
+    return this.command(command);
+  }
+
   shutdown() {
     if (this.shuttingDown) return this.shuttingDown;
     this.shuttingDown = this.finalize().finally(() => { this.shuttingDown = null; });

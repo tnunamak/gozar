@@ -81,7 +81,7 @@ for (const version of VERSIONS) test(`red: catalog says not ready exactly when t
 test('the Funnel disclosure names every port the plan may use, and no other', () => {
   const { candidates } = records.find(item => item.id === 'tailscale-funnel').bindings.port;
   const { disclosure } = adapters.find(item => item.id === 'tailscale-funnel').definition;
-  assert.deepEqual(candidates, [8443, 10000]);
-  for (const port of candidates) assert.ok(disclosure.text.includes(`port ${port}`), disclosure.text);
-  assert.deepEqual([...disclosure.text.matchAll(/port (\d+)/g)].map(match => Number(match[1])), candidates);
+  assert.deepEqual(candidates, [443, 8443, 10000]);
+  const named = new Set([...disclosure.text.matchAll(/\b(\d{2,5})\b/g)].map(match => Number(match[1])));
+  assert.deepEqual([...named].sort((a, b) => a - b), candidates, disclosure.text);
 });

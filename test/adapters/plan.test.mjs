@@ -196,11 +196,20 @@ test('red: every Funnel candidate occupied stops before persistence, names the r
   }
 });
 
-test('Funnel never falls back to 443, 9443 or 8444 when 8443 and 10000 are both taken', () => {
+test('Funnel uses 443 when nothing on the node serves it, and the address has no port number', () => {
   const record = records.find(record => record.id === 'tailscale-funnel');
-  const { effects } = run(record, { editBaseline: raw => { durableRuleAt8443(raw); delete raw.TCP['443']; delete raw.Web['fixture.example-tailnet.ts.net:443']; } });
+  const { effects, output } = run(record, { editBaseline: raw => { durableRuleAt8443(raw); delete raw.TCP['443']; delete raw.Web['fixture.example-tailnet.ts.net:443']; } });
+  const execute = effects.find(effect => effect.stage === 'execute');
+  assert.equal(execute.bindings.port.value, 443);
+  assert.ok(execute.args.includes('--https=443'), JSON.stringify(execute.args));
+  assert.equal(output.snapshot.candidate, 'https://fixture.example-tailnet.ts.net');
+});
+
+test('Funnel never falls back to 9443 or 8444 when 443, 8443 and 10000 are all taken', () => {
+  const record = records.find(record => record.id === 'tailscale-funnel');
+  const { effects } = run(record, { editBaseline: durableRuleAt8443 });
   assert.ok(effects.every(effect => effect.stage === 'before'));
-  assert.deepEqual(records.find(item => item.id === 'tailscale-funnel').bindings.port.candidates, [8443, 10000]);
+  assert.deepEqual(records.find(item => item.id === 'tailscale-funnel').bindings.port.candidates, [443, 8443, 10000]);
 });
 
 test('unknown listener key syntax denies allocation', () => {
@@ -333,7 +342,7 @@ for (const change of ['handler', 'node', 'tailnet', 'continuity']) {
       editObservation: (raw, effect) => {
         if (change === 'node' && effect.stepId === 'identity') raw.Self.ID = 'different-node';
         if (change === 'tailnet' && effect.stepId === 'identity') raw.CurrentTailnet.MagicDNSSuffix = 'different-tailnet.ts.net';
-        if (change === 'handler' && effect.stage === 'after') { raw.TCP['8443'] = { HTTPS: true }; }
+        if (change === 'handler' && effect.stage === 'after') { raw.Foreground ??= {}; raw.Foreground['late-administrator'] = { TCP: { '8443': { HTTPS: true } } }; }
       }
     });
     if (change !== 'handler') assert.ok(done.effects.every(effect => effect.stage === 'before'));

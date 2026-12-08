@@ -86,9 +86,9 @@ async function liveLocked() {
   assert.equal(adapter.ownership, mode === 'own-address' ? 'external-owned' : 'owned', 'own-address must be validate-only');
   if (mode !== 'own-address' && !adapter.recipes?.create) { report.result = 'needs-validation'; report.missingPrecondition = `Adapter ${adapter.id} has detection only; an admitted create/remove recipe is required.`; return; }
   const before = await baseline(); report.baseline = before;
-  const routePort = Number(values['route-port'] ?? (mode === 'firstdrop-funnel' ? 8443 : 9444));
+  const routePort = Number(values['route-port'] ?? (mode === 'firstdrop-funnel' ? 443 : 9444));
   if (['firstdrop-funnel', 'tailnet'].includes(mode)) {
-    if (mode === 'firstdrop-funnel') assert.equal(routePort, 8443, 'new public Funnel restricted to :8443');
+    if (mode === 'firstdrop-funnel') assert.ok([443, 8443, 10000].includes(routePort), 'new public Funnel restricted to its candidates 443, 8443 and 10000');
     else assert.ok([9444, 9445].includes(routePort), 'private candidates are only 9444/9445 after fresh baseline');
     assert.ok(Number.isSafeInteger(routePort) && routePort > 0 && routePort <= 65535, 'valid dedicated route port required');
     for (const operation of ['create', 'remove']) {
