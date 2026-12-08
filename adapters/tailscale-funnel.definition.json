@@ -14,7 +14,7 @@
     },
     "unknowns": [
       "Public HTTPS and timed SSE require genuine intended-vantage instance proof before publication.",
-      "This exact current capability-port key is source-shaped from installed 1.104.6; unknown policy formats deny safely.",
+      "The funnel-ports capability key format is source-shaped from installed 1.104.6; only the ports it lists are used, and a key in an unknown format permits nothing.",
       "Foreground CLI watcher cleanup is owned by immutable process identity; any leftover or administrator-created mapping remains cleanup debt.",
       "Port 443 is used when nothing on this node serves it; otherwise the address carries :8443 or :10000, which some clients reject. Client compatibility is not implied by local status."
     ],
@@ -63,7 +63,7 @@
       {
         "id": "funnel-policy",
         "label": "Ask the tailnet administrator to allow Funnel",
-        "reason": "Current node policy and port allowance must permit 443, 8443 and 10000.",
+        "reason": "Current node policy and port allowance must permit at least one of 443, 8443 and 10000; only permitted ports are used.",
         "url": "https://login.tailscale.com/admin/acls"
       }
     ],
@@ -136,6 +136,11 @@
               "tailnetSuffix": {
                 "type": "dns-name",
                 "pointer": "/CurrentTailnet/MagicDNSSuffix"
+              },
+              "funnelPorts": {
+                "type": "capability-ports",
+                "pointer": "/Self/CapMap",
+                "prefix": "https://tailscale.com/cap/funnel-ports?ports="
               }
             },
             "assert": {
@@ -158,10 +163,6 @@
                 {
                   "op": "exists",
                   "pointer": "/Self/CapMap/https"
-                },
-                {
-                  "op": "exists",
-                  "pointer": "/Self/CapMap/https:~1~1tailscale.com~1cap~1funnel-ports?ports=443,8443,10000"
                 }
               ]
             }
@@ -186,7 +187,13 @@
                 }
               }
             },
-            "captures": {},
+            "captures": {
+              "permittedPorts": {
+                "type": "capability-ports",
+                "pointer": "/Self/CapMap",
+                "prefix": "https://tailscale.com/cap/funnel-ports?ports="
+              }
+            },
             "assert": {
               "op": "all",
               "items": [
@@ -210,10 +217,6 @@
                     {
                       "op": "exists",
                       "pointer": "/Self/CapMap/https"
-                    },
-                    {
-                      "op": "exists",
-                      "pointer": "/Self/CapMap/https:~1~1tailscale.com~1cap~1funnel-ports?ports=443,8443,10000"
                     }
                   ]
                 },
@@ -275,6 +278,12 @@
             "op": "port-unoccupied",
             "source": "config",
             "pointer": "/occupiedPorts",
+            "port": "{port}"
+          },
+          {
+            "op": "port-in-set",
+            "source": "permission",
+            "pointer": "/permittedPorts",
             "port": "{port}"
           }
         ],
@@ -484,22 +493,9 @@
                 {
                   "op": "not",
                   "predicate": {
-                    "op": "exists",
-                    "pointer": "/Foreground/*/TCP/{port}"
-                  }
-                },
-                {
-                  "op": "not",
-                  "predicate": {
-                    "op": "exists",
-                    "pointer": "/Foreground/*/Web/{dnsName}:{port}"
-                  }
-                },
-                {
-                  "op": "not",
-                  "predicate": {
-                    "op": "exists",
-                    "pointer": "/Foreground/*/AllowFunnel/{dnsName}:{port}"
+                    "op": "equals",
+                    "pointer": "/Foreground/*/Web/{dnsName}:{port}/Handlers/~1/Proxy",
+                    "value": "{loopbackTarget}"
                   }
                 }
               ]
@@ -553,7 +549,7 @@
         "funnel": true
       },
       "identitySemantics": "Current node (Self.ID) plus the tailnet DNS suffix fingerprint; not a native Tailscale profile ID. The tailnet StableID is not used: Tailscale 1.102.5 does not report it.",
-      "cleanup": "Stop only immutable owned foreground process; watcher releases its own session; confirm the exact port absent from every foreground session. A foreground watcher never writes the persistent config, and create proved the persistent config did not hold the port, so a persistent rule on that port belongs to another owner. Any remaining foreground mapping is cleanup debt, never global reset/off."
+      "cleanup": "Stop only immutable owned foreground process and confirm it exited; the watcher's foreground session ends with it. Then confirm no foreground session still proxies this port to this route's exact loopback target. Listeners of other owners on the same port, foreground or persistent, are not this route's and stay untouched. A remaining mapping to this target is cleanup debt, never global reset/off."
     },
     "detection": {
       "steps": [
@@ -627,7 +623,11 @@
         "protectedPorts": [
           8444,
           9443
-        ]
+        ],
+        "permitted": {
+          "source": "status",
+          "pointer": "/funnelPorts"
+        }
       },
       "mount": {
         "type": "mount",
@@ -687,7 +687,7 @@
     },
     "displayName": "Tailscale Funnel",
     "copy": {
-      "consent": "Start an owned foreground HTTPS Funnel on port 443 when nothing on this node serves it, so the address has no port number. When 443 is in use, or is taken while the Funnel starts, use port 8443, or port 10000 when 8443 is in use too, and no other port; that address carries the port number. Existing listeners remain untouched. HTTPS, instance identity and timed SSE must pass before publication.",
+      "consent": "Start an owned foreground HTTPS Funnel on the first of ports 443, 8443 and 10000 that is free and that the node's Funnel policy allows, and on no other port. On 443 the address has no port number; on 8443 or 10000 it carries the port number. If 443 is taken while the Funnel starts, the session moves to the next allowed free port. Existing listeners remain untouched. HTTPS, instance identity and timed SSE must pass before publication.",
       "human": {
         "name": "tailscale-funnel",
         "address": "https://<machine>.<tailnet>.ts.net, on port 443 when free, else port 8443 or 10000",

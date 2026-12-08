@@ -175,8 +175,8 @@
       "decision": false,
       "kind": "failure"
     },
-    "Current node policy and port allowance must permit 443, 8443 and 10000.": {
-      "plain": "Ask your Tailscale administrator to allow Funnel on ports 443, 8443 and 10000.",
+    "Current node policy and port allowance must permit at least one of 443, 8443 and 10000; only permitted ports are used.": {
+      "plain": "Ask your Tailscale administrator to allow Funnel on port 443, 8443 or 10000.",
       "decision": false,
       "kind": "setup"
     },
@@ -1090,7 +1090,7 @@
       "decision": false,
       "kind": "note"
     },
-    "This exact current capability-port key is source-shaped from installed 1.104.6; unknown policy formats deny safely.": {
+    "The funnel-ports capability key format is source-shaped from installed 1.104.6; only the ports it lists are used, and a key in an unknown format permits nothing.": {
       "plain": "Gozar must recognize the Tailscale port permissions before starting Funnel.",
       "decision": false,
       "kind": "note"

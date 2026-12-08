@@ -156,7 +156,7 @@ test('all private candidates occupied means no persistence or mutation', () => {
   assert.notEqual(output.snapshot.phase, 'candidate-ready');
 });
 
-// Funnel's explicit candidates are 8443 then 10000. 443, 9443 and 8444 are protected, and an occupied port is never touched.
+// Funnel's explicit candidates are 443, then 8443, then 10000, each only when the node's Funnel policy allows it. 9443 and 8444 are protected, and an occupied port is never touched.
 const durableRuleAt8443 = raw => {
   raw.TCP['8443'] = { HTTPS: true };
   raw.Web['fixture.example-tailnet.ts.net:8443'] = { Handlers: { '/': { Proxy: 'http://127.0.0.1:7000' } } };
@@ -342,13 +342,27 @@ for (const change of ['handler', 'node', 'tailnet', 'continuity']) {
       editObservation: (raw, effect) => {
         if (change === 'node' && effect.stepId === 'identity') raw.Self.ID = 'different-node';
         if (change === 'tailnet' && effect.stepId === 'identity') raw.CurrentTailnet.MagicDNSSuffix = 'different-tailnet.ts.net';
-        if (change === 'handler' && effect.stage === 'after') { raw.Foreground ??= {}; raw.Foreground['late-administrator'] = { TCP: { '8443': { HTTPS: true } } }; }
+        // A foreground session that still proxies this port to this route's own target is this route's mapping, left behind.
+        if (change === 'handler' && effect.stage === 'after') { raw.Foreground ??= {}; raw.Foreground['left-behind'] = { TCP: { '8443': { HTTPS: true } }, Web: { 'fixture.example-tailnet.ts.net:8443': { Handlers: { '/': { Proxy: effect.bindings.loopbackTarget.value } } } } }; }
       }
     });
     if (change !== 'handler') assert.ok(done.effects.every(effect => effect.stage === 'before'));
     assert.ok(done.output.snapshot.resources.some(resource => resource.cleanup !== 'removed'));
   });
 }
+
+test('route cleanup is confirmed while another owner\'s foreground listener holds the same port, and that listener is untouched', () => {
+  const record = records.find(record => record.id === 'tailscale-funnel');
+  const ready = run(record);
+  const host = clone(ready.host);
+  const other = { TCP: { '8443': { HTTPS: true } }, Web: { 'fixture.example-tailnet.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:7000' } } } } };
+  const stopping = transition({ state: ready.output.state, host, command: { type: 'stop' } });
+  const done = drain(record, stopping, host, ready.baseline, {
+    editObservation: (raw, effect) => { if (effect.stage === 'after') { raw.Foreground ??= {}; raw.Foreground['other-owner'] = structuredClone(other); } }
+  });
+  assert.ok(done.output.snapshot.resources.every(resource => resource.cleanup === 'removed'), JSON.stringify(done.output.snapshot.resources));
+  assert.ok(!done.effects.some(effect => effect.stage === 'execute' && effect.kind !== 'owned-process'), 'cleanup only stops the owned process');
+});
 
 test('Tailscale raw extra listener field is not hidden by whitelist capture', () => {
   const record = records.find(record => record.id === 'tailscale-funnel');
@@ -520,7 +534,8 @@ test('capture actual generated-WASM first-five and denial traces with artifact i
         addMissingLeavesDuplicate(foreignBaseline, { ...original, stage: 'after' }, duplicate);
         const stopping = transition({ state: result.output.state, host: result.host, command: { type: 'stop' } });
         const cleanup = drain(records.find(record => record.id === id), stopping, result.host, foreignBaseline);
-        assert.equal(cleanup.output.snapshot.phase, 'cleanup-pending');
+        // Funnel's removal proves only that no foreground session still proxies to this route's target; another owner's mapping is not its debt.
+        assert.equal(cleanup.output.snapshot.phase, id === 'tailscale-funnel' ? 'stopped' : 'cleanup-pending');
         traces.push({ case: `${id}:missing-leaves-foreign-mapping-cleanup`, ...summarize(cleanup) });
       }
 
@@ -570,7 +585,7 @@ for (const id of ['tailscale-private', 'tailscale-funnel']) {
 }
 
 for (const id of ['tailscale-private', 'tailscale-funnel']) {
-  test(`${id} missing-leaves cleanup stops original child and retains foreign mapping debt`, () => {
+  test(`${id} missing-leaves cleanup stops original child and ${id === 'tailscale-funnel' ? 'leaves the foreign mapping alone without counting it as debt' : 'retains foreign mapping debt'}`, () => {
     const record = records.find(record => record.id === id);
     const options = { editObservation: (raw, effect) => addMissingLeavesDuplicate(raw, effect, 'both-missing-leaves') };
     const denied = run(record, options);
@@ -588,9 +603,14 @@ for (const id of ['tailscale-private', 'tailscale-funnel']) {
     assert.equal(removals[0].args, undefined, 'cleanup has no provider mutation command');
     assert.ok(cleanup.effects.some(effect => effect.recipeRef === 'remove/ownership'));
     assert.ok(cleanup.effects.some(effect => effect.recipeRef === 'remove/after/readback'));
-    assert.equal(cleanup.output.snapshot.phase, 'cleanup-pending');
     assert.equal(cleanup.output.snapshot.published, null);
-    assert.ok(cleanup.output.snapshot.resources.some(resource => resource.cleanup !== 'removed'));
+    if (id === 'tailscale-funnel') {
+      assert.equal(cleanup.output.snapshot.phase, 'stopped');
+      assert.ok(cleanup.output.snapshot.resources.every(resource => resource.cleanup === 'removed'));
+    } else {
+      assert.equal(cleanup.output.snapshot.phase, 'cleanup-pending');
+      assert.ok(cleanup.output.snapshot.resources.some(resource => resource.cleanup !== 'removed'));
+    }
     assert.deepEqual(foreignBaseline.Foreground['foreign-missing-leaves'], foreign);
   });
 }

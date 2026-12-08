@@ -31,7 +31,7 @@
       },
       "address": {
         "stability": "stable",
-        "scope": "DNS name of this node on the first free port of 443, 8443 and 10000; on 443 the address has no port number",
+        "scope": "DNS name of this node on the first of 443, 8443 and 10000 that is free and allowed by the Tailscale policy; on 443 the address has no port number",
         "conditions": [
           "one of those ports must be unused and the node policy must allow it for Funnel",
           "the tailnet administrator must allow Funnel",
@@ -72,8 +72,8 @@
       "durable"
     ],
     "disclosure": {
-      "revision": "disc-3eb25f6ea43d",
-      "text": "Publish this service over HTTPS on this device's Tailscale Funnel, on the first free port of 443, 8443 and 10000. On 443 the address has no port number; when something on this device already serves 443, or takes it while the route starts, the route uses 8443 or 10000 and the address carries that port. Existing listeners stay untouched. HTTPS, instance identity and timed SSE must pass before publication.",
+      "revision": "disc-e81a5b1d3e23",
+      "text": "Publish this service over HTTPS on this device's Tailscale Funnel, on the first of 443, 8443 and 10000 that is free and that the Tailscale policy allows. On 443 the address has no port number; on 8443 or 10000 the address carries that port. Existing listeners stay untouched. HTTPS, instance identity and timed SSE must pass before publication.",
       "links": [
         {
           "rel": "terms",

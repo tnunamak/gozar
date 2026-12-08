@@ -52,13 +52,14 @@ test('the provider inventory carries the facts as the installed definitions decl
   assert.deepEqual(pick(rows['own-address']).portInAddress, unknown('not-declared'));
 });
 
-test('every Funnel port Gozar may choose is one the node policy key it checks allows', async () => {
+test('the Funnel plan chooses only a port the node policy allows, and checks that one chosen port again before it starts', async () => {
   const funnel = (await loadAdapters()).find(adapter => adapter.id === 'tailscale-funnel').operationalDefinition;
-  const keys = JSON.stringify(funnel.recipes.create.before).match(/funnel-ports\?ports=([0-9,]+)/g);
-  assert.ok(keys?.length, 'the create plan checks the funnel-ports policy key');
-  for (const key of keys) {
-    const allowed = key.split('=')[1].split(',').map(Number);
-    for (const port of funnel.bindings.port.candidates) assert.ok(allowed.includes(port), `port ${port} is allowed by ${key}`);
-  }
+  const steps = Object.fromEntries(funnel.recipes.create.before.map(step => [step.id, step]));
+  const policy = { type: 'capability-ports', pointer: '/Self/CapMap', prefix: 'https://tailscale.com/cap/funnel-ports?ports=' };
+  assert.deepEqual(steps.status.captures.funnelPorts, policy);
+  assert.deepEqual(steps.permission.captures.permittedPorts, policy);
+  assert.deepEqual(funnel.bindings.port.permitted, { source: 'status', pointer: '/funnelPorts' });
+  assert.ok(funnel.recipes.create.requires.some(rule => rule.op === 'port-in-set' && rule.source === 'permission' && rule.port === '{port}'));
+  assert.ok(!JSON.stringify(funnel.recipes.create.before).includes('funnel-ports?ports=443'), 'no fixed all-ports policy key is required');
   assert.deepEqual(funnel.bindings.port.candidates, [443, 8443, 10000], '443 first, then the ports used before');
 });

@@ -132,6 +132,52 @@ test('other apps\' Funnel rules on 443 and 9443 and a tailnet-only rule on 8443 
   assert.deepEqual((await writes(w)).map(call => call.slice(0, 4)), [['funnel', '--yes', '--https=10000', '--set-path=/']], 'one narrow funnel call; no reset, off or other port');
 });
 
+test('red: when another app\'s foreground Funnel takes 443 just before ours starts, the session starts on 8443, cleanup of the refused attempt is confirmed and the other app keeps 443', async t => {
+  let fake = null, raced = false;
+  const other = { TCP: { 443: { HTTPS: true } }, Web: { [`${dnsName}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:9443' } } } }, AllowFunnel: { [`${dnsName}:443`]: true } };
+  // Another program's own `tailscale funnel` watcher wins 443: a foreground session this route never owned.
+  const before = async (effect, input) => {
+    if (raced || effect.kind !== 'spawn' || effect.operation !== 'run' || !input.longRunning || !input.args.includes('--https=443')) return;
+    raced = true;
+    await fake.update(state => { state.foreground['other-app'] = { config: structuredClone(other) }; });
+  };
+  const w = await providerWorld(t, 'tailscale-funnel', { before });
+  fake = w.fake;
+  const route = await w.expose(await w.approvedRequest());
+  assert.ok(raced, 'the race was staged at the 443 spawn');
+  assert.equal(route.published, origin(8443));
+  assert.deepEqual(await w.fake.funnelPorts(), [443, 8443], '443 was tried once, then 8443');
+  assert.equal(w.ownedNow(), 1);
+  assert.equal((await w.host.close(w.api, route.handle)).cleanup.state, 'confirmed');
+  assert.deepEqual((await w.fake.read()).foreground['other-app'].config, other, 'the other app keeps its foreground 443 untouched');
+});
+
+for (const [allowed, expected] of [[[8443], 8443], [[443], 443], [[10000], 10000]]) {
+  test(`red: a node whose Funnel policy allows only port ${allowed} starts on that port`, async t => {
+    const w = await providerWorld(t, 'tailscale-funnel');
+    await w.fake.update(state => {
+      const caps = state.status.Self.CapMap;
+      for (const key of Object.keys(caps)) if (key.includes('funnel-ports')) delete caps[key];
+      caps[`https://tailscale.com/cap/funnel-ports?ports=${allowed.join(',')}`] = null;
+    });
+    const route = await w.expose(await w.approvedRequest());
+    assert.equal(route.published, origin(expected));
+    assert.deepEqual(await w.fake.funnelPorts(), [expected], 'no port the policy does not allow is ever asked for');
+    assert.equal((await w.host.close(w.api, route.handle)).cleanup.state, 'confirmed');
+  });
+}
+
+test('a node whose Funnel policy allows none of 443, 8443 and 10000 never starts a Funnel', async t => {
+  const w = await providerWorld(t, 'tailscale-funnel');
+  await w.fake.update(state => {
+    const caps = state.status.Self.CapMap;
+    for (const key of Object.keys(caps)) if (key.includes('funnel-ports')) delete caps[key];
+    caps['https://tailscale.com/cap/funnel-ports?ports=9000'] = null;
+  });
+  await assert.rejects(async () => w.expose(await w.approvedRequest()));
+  assert.deepEqual(await w.fake.funnelPorts(), [], 'no Funnel is ever asked for');
+});
+
 test('red: when another listener takes 443 after the port was chosen and before the Funnel starts, the session starts on 8443 and does not fail', async t => {
   let fake = null, raced = false;
   // Cut the world at the exact moment the Funnel watcher is spawned for 443: another app's rule lands on 443 first, so tailscaled refuses the listener.
