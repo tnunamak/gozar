@@ -1,0 +1,333 @@
+diff --git a/packages/gozar-node/driver.mjs b/packages/gozar-node/driver.mjs
+index 54f5516..c9aca9d 100644
+--- a/packages/gozar-node/driver.mjs
++++ b/packages/gozar-node/driver.mjs
+@@ -61,7 +61,7 @@ function trackOwnedChildUntilExit(child) {
+ }
+ 
+ export class EffectDriver {
+-  constructor({ adapters, journal, sessionId, targetPort, origin, consent = false, handles = {}, bindAddresses = [], firewallApproved = false, recoveryOnly = false, resolveCredential, observeProcessOutput = false, onProcessOutput, resolveProgram = createProgramResolver(), host = { features: [], bindings: {}, facts: {} }, onExit = () => {} }) {
++  constructor({ adapters, journal, sessionId, targetPort, origin, consent = false, handles = {}, bindAddresses = [], firewallApproved = false, fixtureLocalTransport = null, recoveryOnly = false, resolveCredential, observeProcessOutput = false, onProcessOutput, resolveProgram = createProgramResolver(), host = { features: [], bindings: {}, facts: {} }, onExit = () => {} }) {
+     this.adapters = structuredClone(adapters);
+     this.host = host;
+     this.privateFiles = new PrivateFiles({ journal, sessionId, resolveCredential });
+@@ -83,6 +83,9 @@ export class EffectDriver {
+     this.routeOutputReady = new Set();
+     this.forwarders = new Map();
+     this.openingForwarders = new Set();
++    // Internal opt-in fixture port; not wired to the public factory.
++    this.fixtureLocalTransport = fixtureLocalTransport;
++    this.fixtureForwarders = new Map();
+     this.receipts = new Map();
+     this.intentRecords = new Map();
+     this.timers = new Map();
+@@ -550,12 +553,13 @@ export class EffectDriver {
+     if (!resource || resource.sessionId !== this.sessionId || !resource.continuityRef) return null;
+     if (resource.retired && resource.kind === 'process') return null;
+     if (resource.retired && resource.kind === 'local-forwarder') {
++      if (resource.syntheticTransport?.fixture) return null; // No absence proof from a missing fixture map.
+       const stillGone = !this.forwarders.has(id);
+       if (!stillGone) return null;
+       const nowMs = this.nowMs(); return { handleRef: id, continuityRef: resource.continuityRef, sessionId: this.sessionId, observedAtMs: nowMs, expiresAtMs: nowMs + 5000, continuous: true };
+     }
+     const owned = resource.kind === 'process' ? await attributable(resource, this.sessionId) :
+-      resource.kind === 'local-forwarder' && this.forwarders.has(id) && resource.daemonPid === process.pid && resource.daemonStartIdentity === await processIdentity(process.pid);
++      resource.kind === 'local-forwarder' && (resource.syntheticTransport?.fixture ? this.fixtureForwarders : this.forwarders).has(id) && resource.daemonPid === process.pid && resource.daemonStartIdentity === await processIdentity(process.pid);
+     if (!owned) return null;
+     const nowMs = this.nowMs();
+     return { handleRef: id, continuityRef: resource.continuityRef, sessionId: this.sessionId, observedAtMs: nowMs, expiresAtMs: nowMs + 5000, continuous: true };
+@@ -678,9 +682,37 @@ export class EffectDriver {
+     const inventory = this.interfaceInventory ? (await this.interfaceInventory()).interfaces : networkInterfaces();
+     return Object.values(inventory).flat().some(row => row?.address === address && row.internal === false);
+   }
++  async fixtureSelection(generation) {
++    const port = this.fixtureLocalTransport;
++    if (!port || port.kind !== 'local-forwarder' || port.operation !== 'authorize' || typeof port.handle !== 'function') throw new Error('Fixture transport authorization missing');
++    const selectedAddress = this.bindAddresses.length === 1 ? this.bindAddresses[0] : null;
++    if (!selectedInterfaceAddress(selectedAddress) || !Number.isSafeInteger(generation) || generation < 1 || !Number.isSafeInteger(this.targetPort) || this.targetPort < 1 || this.targetPort > 65535) throw new Error('Fixture selected address or target missing');
++    const input = { sessionId: this.sessionId, generation, selectedAddress,
++      targetHost: '127.0.0.1', targetPort: this.targetPort, nowMs: this.nowMs() };
++    const result = structuredClone(await port.handle(structuredClone(input), { fixture: true }));
++    const nowMs = this.nowMs();
++    if (this.stopped || this.fixtureLocalTransport !== port || this.bindAddresses.length !== 1 || this.bindAddresses[0] !== selectedAddress ||
++        this.targetPort !== input.targetPort || generation < this.generation ||
++        !result || result.fixture !== true || result.sessionId !== this.sessionId || result.generation !== generation ||
++        result.selectedAddress !== selectedAddress || result.targetHost !== '127.0.0.1' || result.targetPort !== this.targetPort ||
++        result.firewallApproved !== true || typeof result.authorityRef !== 'string' || !result.authorityRef ||
++        !Number.isSafeInteger(result.observedAtMs) || !Number.isSafeInteger(result.expiresAtMs) ||
++        result.observedAtMs > nowMs || result.observedAtMs < nowMs - 5000 ||
++        result.expiresAtMs <= nowMs || result.expiresAtMs > result.observedAtMs + 5000 ||
++        !result.interfaces || !Object.values(result.interfaces).some(entries => Array.isArray(entries) &&
++          entries.some(entry => entry?.address === selectedAddress && entry.internal === false))) throw new Error('Fixture transport authority missing, stale or mismatched');
++    return result;
++  }
+   async forward(effect) {
+     if (effect.operation === 'remove') {
+-      const server = this.forwarders.get(effect.resourceId);
++      const resource = this.journal.value.owned[effect.resourceId];
++      if (!resource || resource.kind !== 'local-forwarder' || resource.sessionId !== this.sessionId) throw new Error('Unknown owned forwarder');
++      const fixture = resource.syntheticTransport?.fixture === true;
++      const listeners = fixture ? this.fixtureForwarders : this.forwarders;
++      const server = listeners.get(effect.resourceId);
++      if (fixture && (!server || resource.daemonPid !== process.pid || resource.daemonStartIdentity !== await processIdentity(process.pid))) {
++        throw new Error('Fixture forwarder removal unconfirmed; original transport ownership required');
++      }
+       if (!server) {
+         const resource = this.journal.value.owned[effect.resourceId];
+         if (!resource || resource.kind !== 'local-forwarder' || resource.sessionId !== this.sessionId || !resource.nonce ||
+@@ -701,7 +733,7 @@ export class EffectDriver {
+         server.close(); server._ownedSockets.forEach(socket => socket.destroy());
+         await closed;
+       }
+-      this.forwarders.delete(effect.resourceId);
++      listeners.delete(effect.resourceId);
+       if (effect.recipeRef || effect.retainRecord) { this.journal.value.owned[effect.resourceId].retired = true; await this.journal.save(); }
+       else await this.journal.removed(effect.resourceId);
+       return { removed: true, resourceId: effect.resourceId };
+@@ -715,16 +747,21 @@ export class EffectDriver {
+   async createForwarder(effect) {
+     if (effect.targetPort !== undefined && effect.targetPort !== this.targetPort) throw new Error('Forward target is outside approved port');
+     if (effect.targetHost && effect.targetHost !== '127.0.0.1') throw new Error('Forward target must be loopback');
++    const targetPort = this.targetPort;
+     const host = effect.bindAddress ?? '127.0.0.1';
++    const fixturePort = this.fixtureLocalTransport;
++    const fixture = fixturePort !== null;
++    const selection = fixture ? await this.fixtureSelection(effect.generation) : null;
++    if (fixture && host !== selection.selectedAddress) throw new Error('Fixture effect selected address mismatch');
+     const exactInterface = await this.presentInterface(host);
+-    if (host !== '127.0.0.1' && (!exactInterface || !this.bindAddresses.includes(host) || !this.firewallApproved)) {
++    if (!fixture && host !== '127.0.0.1' && (!exactInterface || !this.bindAddresses.includes(host) || !this.firewallApproved)) {
+       throw new Error('Firewall prerequisite: approve the exact interface before starting the forwarder');
+     }
+     if (effect.port && effect.port !== 0) throw new Error('Forwarder requires an owned ephemeral port');
+     const details = this.ledgerDetails(effect, { bindAddress: host, targetHost: '127.0.0.1', targetPort: this.targetPort, scheme: 'http' });
+     const sockets = new Set();
+     const server = net.createServer(client => {
+-      const upstream = net.connect({ host: '127.0.0.1', port: this.targetPort });
++      const upstream = net.connect({ host: '127.0.0.1', port: targetPort });
+       for (const socket of [client, upstream]) { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); }
+       client.on('error', () => upstream.destroy()); upstream.on('error', () => client.destroy());
+       client.pipe(upstream); upstream.pipe(client);
+@@ -738,15 +775,22 @@ export class EffectDriver {
+       const opened = await this.fixtureForward({ kind: 'process-runtime', operation: 'open', input: { program: 'fixture-forwarder', args: [], credential: '', origin, target: `127.0.0.1:${this.targetPort}`, deadlineMs: 5000 } });
+       if (typeof opened?.handle !== 'string' || !opened.handle) throw new Error('The fixture transport returned no handle');
+       fixtureHandle = opened.handle;
+-    } else await new Promise((resolve, reject) => { server.once('error', reject); server.listen({ host, port: 0, exclusive: true }, resolve); });
++    } else await new Promise((resolve, reject) => { server.once('error', reject); server.listen({ host: fixture ? '127.0.0.1' : host, port: 0, exclusive: true }, resolve); });
++    if (fixture && !fixtureHandle && (this.stopped || this.fixtureLocalTransport !== fixturePort || this.generation !== effect.generation ||
++        this.bindAddresses.length !== 1 || this.bindAddresses[0] !== host || this.targetPort !== selection.targetPort || this.nowMs() >= selection.expiresAtMs)) {
++      await new Promise(resolve => { server.close(resolve); sockets.forEach(socket => socket.destroy()); });
++      throw new Error('Fixture authority changed during allocation');
++    }
+     const id = randomUUID();
+     const boundPort = fixtureHandle ? port : server.address().port;
+     const result = { resourceId: id, origin: `http://${host.includes(':') ? `[${host}]` : host}:${boundPort}`, port: boundPort };
++    if (fixture && !fixtureHandle) result.syntheticTransport = { fixture: true, bindAddress: '127.0.0.1', port: result.port };
+     if (fixtureHandle) server.fixtureHandle = fixtureHandle;
+-    this.forwarders.set(id, server);
++    const listeners = fixture && !fixtureHandle ? this.fixtureForwarders : this.forwarders;
++    listeners.set(id, server);
+     try { await this.journal.own({ id, kind: 'local-forwarder', sessionId: this.sessionId, generation: effect.generation,
+-      adapterId: this.selectedAdapter, continuityRef: randomUUID(), details, baseline: this.intentRecords.get(this.receiptKey(effect))?.baseline ?? {}, bindings: effect.bindings ?? {}, daemonPid: process.pid, daemonStartIdentity: await processIdentity(process.pid), nonce: randomUUID(), origin: result.origin }); }
+-    catch (error) { server.close(); this.forwarders.delete(id); if (fixtureHandle) await this.fixtureForward({ kind: 'process-runtime', operation: 'close', input: { handle: fixtureHandle } }).catch(() => {}); throw error; }
++      adapterId: this.selectedAdapter, continuityRef: randomUUID(), details, baseline: this.intentRecords.get(this.receiptKey(effect))?.baseline ?? {}, bindings: effect.bindings ?? {}, daemonPid: process.pid, daemonStartIdentity: await processIdentity(process.pid), nonce: randomUUID(), origin: result.origin, ...(result.syntheticTransport ? { syntheticTransport: result.syntheticTransport } : {}) }); }
++    catch (error) { server.close(); sockets.forEach(socket => socket.destroy()); listeners.delete(id); if (fixtureHandle) await this.fixtureForward({ kind: 'process-runtime', operation: 'close', input: { handle: fixtureHandle } }).catch(() => {}); throw error; }
+     if (effect.recipeRef) result.ownership = this.ownership(this.journal.value.owned[id]);
+     return result;
+   }
+@@ -758,7 +802,7 @@ export class EffectDriver {
+     for (const [id, resource] of Object.entries(this.journal.value.owned)) {
+       try {
+         if (resource.kind === 'process') await this.removeProcess(id, { retainRecord: this.journal.value.state?.resources?.some(owned => owned.id === id && owned.cleanup !== 'removed') });
+-        else if (this.forwarders.has(id)) await this.forward({ operation: 'remove', resourceId: id, retainRecord: this.journal.value.state?.resources?.some(owned => owned.id === id && owned.cleanup !== 'removed') });
++        else if (this.forwarders.has(id) || this.fixtureForwarders.has(id) || resource.syntheticTransport?.fixture) await this.forward({ operation: 'remove', resourceId: id, retainRecord: this.journal.value.state?.resources?.some(owned => owned.id === id && owned.cleanup !== 'removed') });
+       } catch (error) { failures.push({ resourceId: id, detail: error.message }); }
+     }
+     for (const [id, resource] of Object.entries(this.journal.value.owned)) {
+diff --git a/packages/gozar-node/host.mjs b/packages/gozar-node/host.mjs
+index 7e778e4..9cc888f 100644
+--- a/packages/gozar-node/host.mjs
++++ b/packages/gozar-node/host.mjs
+@@ -11,6 +11,7 @@ export const LOCAL_PLAN_FEATURES = ['recipe-sequence', 'typed-bindings', 'predic
+   'owned-process', 'interface-forwarder', 'private-file-reference', 'private-file-materialization', 'transport-origin-mapping', 'unused-port-selection', 'install-ed25519', 'json-event-origin', 'immutable-origin'];
+ 
+ export async function prepareHost(driver, adapter, { origin, gate, probeExecutor, authorities = {}, generation = 1, resolveCredential } = {}) {
++  const fixtureSelection = driver.fixtureLocalTransport ? await driver.fixtureSelection(generation) : null;
+   const nowMs = driver.nowMs(), expiresAtMs = nowMs + 900_000;
+   const host = { nowMs, features: [...LOCAL_PLAN_FEATURES], bindings: {}, facts: {}, probe: null };
+   if (gate) {
+@@ -30,7 +31,7 @@ export async function prepareHost(driver, adapter, { origin, gate, probeExecutor
+       if (!value.startsWith('https://')) throw new Error('External origin requires HTTPS');
+     } else if (spec.type === 'selected-interface-address' && driver.bindAddresses.length === 1) {
+       const selected = driver.bindAddresses[0];
+-      if (await driver.presentInterface(selected)) value = selected;
++      if (fixtureSelection?.selectedAddress === selected || (!driver.fixtureLocalTransport && await driver.presentInterface(selected))) value = selected;
+     } else if (spec.type === 'session-private-path' && !spec.materialize && !spec.provision) {
+       const { fileHandle } = await driver.privateFiles.create();
+       host.bindings[name] = { ...receipt(undefined), type: spec.type, handleRef: fileHandle, mode: '0600', parentMode: '0700' };
+@@ -39,11 +40,19 @@ export async function prepareHost(driver, adapter, { origin, gate, probeExecutor
+     if (value !== undefined) {
+       const expiry = ['loopback-port', 'loopback-http-origin', 'credential-free-https-origin'].includes(spec.type) ? stableBindingExpiry : expiresAtMs;
+       host.bindings[name] = { ...receipt(value, expiry), type: spec.type };
++      if (fixtureSelection && spec.type === 'selected-interface-address') Object.assign(host.bindings[name], { fixture: true, authorityRef: fixtureSelection.authorityRef, observedAtMs: fixtureSelection.observedAtMs, expiresAtMs: fixtureSelection.expiresAtMs });
+     }
+   }
+   const exactInterface = driver.bindAddresses.length === 1 && await driver.presentInterface(driver.bindAddresses[0]);
+-  if (exactInterface) host.facts['selected-interface-still-present'] = receipt({ address: driver.bindAddresses[0] });
+-  if (exactInterface && driver.firewallApproved) host.facts['firewall-user-approved'] = receipt({ bindAddress: driver.bindAddresses[0], port: 0, targetHost: '127.0.0.1', targetPort: driver.targetPort, scheme: 'http' });
++  if (!driver.fixtureLocalTransport && exactInterface) host.facts['selected-interface-still-present'] = receipt({ address: driver.bindAddresses[0] });
++  if (!driver.fixtureLocalTransport && exactInterface && driver.firewallApproved) host.facts['firewall-user-approved'] = receipt({ bindAddress: driver.bindAddresses[0], port: 0, targetHost: '127.0.0.1', targetPort: driver.targetPort, scheme: 'http' });
++  if (fixtureSelection) {
++    const fixtureReceipt = value => ({ ...receipt(value, fixtureSelection.expiresAtMs), fixture: true,
++      authorityRef: fixtureSelection.authorityRef, observedAtMs: fixtureSelection.observedAtMs });
++    host.facts['selected-interface-still-present'] = fixtureReceipt({ address: fixtureSelection.selectedAddress });
++    host.facts['firewall-user-approved'] = fixtureReceipt({ bindAddress: fixtureSelection.selectedAddress,
++      port: 0, targetHost: '127.0.0.1', targetPort: driver.targetPort, scheme: 'http' });
++  }
+   // Current profile, remote address reachability, provider permission and remote continuity are never synthesized.
+   const supplied = typeof authorities === 'function' ? await authorities({ sessionId: driver.sessionId, adapterId: adapter.id, targetPort: driver.targetPort, nowMs, expiresAtMs, bindings: adapter.bindings }) : authorities;
+   for (const [name, fact] of Object.entries(supplied.facts ?? {})) {
+diff --git a/packages/gozar-node/testing-contract.d.ts b/packages/gozar-node/testing-contract.d.ts
+index cd33c87..cd962f6 100644
+--- a/packages/gozar-node/testing-contract.d.ts
++++ b/packages/gozar-node/testing-contract.d.ts
+@@ -1,4 +1,24 @@
+ import type {GozarOptions,createGozar} from './route-contract.js';
++/** Internal prerequisite only, NOT connected to the public testing factory.
++ * Driver owns listener create/read/remove and durable receipts. Loopback is never LAN proof.
++ */
++export interface FixtureLocalTransportInput {
++  sessionId:string; generation:number; selectedAddress:string;
++  targetHost:'127.0.0.1'; targetPort:number; nowMs:number;
++}
++export interface FixtureLocalTransportAuthority extends FixtureLocalTransportInput {
++  fixture:true; authorityRef:string; firewallApproved:true;
++  observedAtMs:number; expiresAtMs:number;
++  interfaces:Record<string,{address:string;internal:boolean}[]>;
++}
++export interface FixtureLocalTransportPort {
++  kind:'local-forwarder'; operation:'authorize';
++  handle(input:FixtureLocalTransportInput,context:{fixture:true}):Promise<FixtureLocalTransportAuthority>;
++}
++export interface FixtureLocalTransportResult {
++  resourceId:string; origin:string; port:number;
++  syntheticTransport:{fixture:true;bindAddress:'127.0.0.1';port:number};
++}
+ export type JsonValue=null|boolean|number|string|JsonValue[]|{[key:string]:JsonValue};
+ export interface TestingEffectContext {signal:AbortSignal;fixture:true}
+ export interface TestingEffect {kind:string;operation:string;handle(input:JsonValue,context:TestingEffectContext):Promise<JsonValue>}
+diff --git a/test/node/weekend-lan-fixture-forwarder-port.test.mjs b/test/node/weekend-lan-fixture-forwarder-port.test.mjs
+new file mode 100644
+index 0000000..0db9e9c
+--- /dev/null
++++ b/test/node/weekend-lan-fixture-forwarder-port.test.mjs
+@@ -0,0 +1,109 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import net from 'node:net';
++import { randomUUID } from 'node:crypto';
++import { prepareHost } from '../../packages/gozar-node/host.mjs';
++import { EffectDriver } from '../../packages/gozar-node/driver.mjs';
++import { fixture, effect, persist } from './helpers.mjs';
++
++const address = '192.0.2.55';
++const recipe = { kind: 'local-forwarder', bindAddress: address, port: 0 };
++const remove = { kind: 'local-forwarder' };
++function port(overrides = {}) {
++  return { kind: 'local-forwarder', operation: 'authorize', async handle(input, context) {
++    assert.equal(context.fixture, true);
++    return { ...input, fixture: true, authorityRef: 'fixture-selection',
++      interfaces: { fixture0: [{ address, internal: false }] },
++      firewallApproved: true, observedAtMs: input.nowMs, expiresAtMs: input.nowMs + 5000,
++      ...overrides };
++  } };
++}
++async function listen(t, handler) {
++  const sockets = new Set();
++  const server = net.createServer(socket => {
++    sockets.add(socket); socket.on('close', () => sockets.delete(socket)); handler(socket);
++  });
++  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
++  t.after(async () => { for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); });
++  return server.address().port;
++}
++async function exchange(port, bytes) {
++  return new Promise((resolve, reject) => {
++    const socket = net.connect({ host: '127.0.0.1', port });
++    const chunks = [];
++    socket.setTimeout(2000, () => socket.destroy(new Error('exchange timeout')));
++    socket.on('connect', () => socket.write(bytes));
++    socket.on('data', chunk => {
++      chunks.push(chunk);
++      if (Buffer.concat(chunks).length >= bytes.length) {
++        const result = Buffer.concat(chunks); socket.destroy(); resolve(result);
++      }
++    });
++    socket.on('end', () => resolve(Buffer.concat(chunks)));
++    socket.on('error', reject);
++  });
++}
++test('fixture transport preserves logical scope while forwarding real bytes and removing only its socket', async t => {
++  const targetPort = await listen(t, socket => socket.pipe(socket));
++  const foreignPort = await listen(t, socket => socket.pipe(socket));
++  const { driver, journal } = await fixture(t, { create: recipe, remove }, { targetPort, bindAddresses: [address] });
++  driver.fixtureLocalTransport = port();
++  const host = await prepareHost(driver, { bindings: { selected: { type: 'selected-interface-address' } } });
++  assert.equal(host.bindings.selected.value, address);
++  assert.equal(host.facts['firewall-user-approved'].value.targetPort, targetPort);
++  assert.equal(host.facts['selected-interface-still-present'].fixture, true);
++  await persist(driver);
++  const created = await driver.execute(effect(recipe, 'create'));
++  assert.equal(created.ok, true, JSON.stringify(created));
++  assert.ok(created.result.origin.startsWith('http://192.0.2.55:'));
++  assert.equal(created.result.syntheticTransport.bindAddress, '127.0.0.1');
++  assert.equal(driver.forwarders.size, 0);
++  assert.equal(driver.fixtureForwarders.size, 1);
++  const nonce = Buffer.from(randomUUID());
++  assert.deepEqual(await exchange(created.result.port, nonce), nonce);
++  await assert.rejects(driver.forward({ operation: 'remove', resourceId: 'foreign' }));
++  assert.deepEqual(await exchange(foreignPort, nonce), nonce);
++  await persist(driver, 'remove', created.result.resourceId, 2);
++  assert.equal((await driver.execute(effect(remove, 'remove', 'remove-fixture', { resourceId: created.result.resourceId, generation: 2 }))).ok, true);
++  await assert.rejects(exchange(created.result.port, nonce), error => error.code === 'ECONNREFUSED');
++  assert.deepEqual(await exchange(foreignPort, nonce), nonce);
++  assert.equal(Object.keys(journal.value.owned).length, 0);
++});
++test('missing, stale and mismatched fixture authority refuse before allocation', async t => {
++  const targetPort = await listen(t, socket => socket.pipe(socket));
++  for (const invalid of [{ fixture: false }, { sessionId: 'foreign' }, { generation: 9 },
++    { targetPort: targetPort + 1 }, { selectedAddress: '192.0.2.56' }, { firewallApproved: false },
++    { expiresAtMs: 0 }, { observedAtMs: Number.MAX_SAFE_INTEGER }, { interfaces: {} }]) {
++    const { driver } = await fixture(t, { create: recipe, remove }, { targetPort, bindAddresses: [address] });
++    driver.fixtureLocalTransport = port(invalid);
++    await persist(driver);
++    assert.equal((await driver.execute(effect(recipe, 'create'))).ok, false);
++    assert.equal(driver.fixtureForwarders.size, 0);
++    assert.equal(driver.forwarders.size, 0);
++  }
++});
++test('default driver still refuses a synthetic nonlocal address', async t => {
++  const { driver } = await fixture(t, { create: recipe }, { bindAddresses: [address], firewallApproved: true });
++  await persist(driver);
++  assert.equal((await driver.execute(effect(recipe, 'create'))).ok, false);
++});
++test('fixture selection is rechecked at allocation and recovery cannot infer absence', async t => {
++  const targetPort = await listen(t, socket => socket.pipe(socket));
++  const { driver, journal, adapter } = await fixture(t, { create: recipe, remove }, { targetPort, bindAddresses: [address] });
++  driver.fixtureLocalTransport = port();
++  await prepareHost(driver, { bindings: {} });
++  driver.fixtureLocalTransport = port({ firewallApproved: false });
++  await persist(driver);
++  assert.equal((await driver.execute(effect(recipe, 'create', 'recheck'))).ok, false);
++  driver.fixtureLocalTransport = port();
++  const intent = await driver.execute({ kind: 'persist', operation: 'create', sessionId: 'test', generation: 1,
++    id: 'fixture-retry-intent', adapterId: driver.selectedAdapter,
++    record: { operation: 'create', sessionId: 'test', generation: 1, adapterId: driver.selectedAdapter } });
++  assert.equal(intent.ok, true, JSON.stringify(intent));
++  const created = await driver.execute(effect(recipe, 'create', 'fresh-create'));
++  assert.equal(created.ok, true, JSON.stringify(created));
++  const recovered = new EffectDriver({ adapters: [adapter], journal, sessionId: 'test', targetPort });
++  await assert.rejects(recovered.forward({ operation: 'remove', resourceId: created.result.resourceId }), /unconfirmed/);
++  assert.equal(await recovered.continuity(created.result.resourceId), null);
++  assert.ok(journal.value.owned[created.result.resourceId]);
++});
