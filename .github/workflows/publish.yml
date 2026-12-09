@@ -60,4 +60,10 @@ jobs:
       - run: npm run test:node
       - name: Publish
         if: github.ref_type == 'tag'
-        run: npm publish --provenance --access public
+        # A prerelease version (one with a hyphen, such as 0.6.0-next.0) goes to the `next` dist-tag, so `latest` stays on the last release.
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          case "$version" in
+            *-*) npm publish --provenance --access public --tag next ;;
+            *) npm publish --provenance --access public ;;
+          esac
