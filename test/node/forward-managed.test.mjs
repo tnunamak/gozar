@@ -125,7 +125,7 @@ async function scripted(t, { url = 'https://one.fixture.example', validMs = 3_60
     routes: new Map(), calls: [], offer: null, setup: null, secretStore: 'open', statusScript: null, clock };
   const call = (name, request) => { w.calls.push([name, structuredClone(request)]); };
   const viewOf = (handle, route) => routeView({ handle, url: route.url, target: route.target, consentFactsDigest: route.digest,
-    operationId: route.operationId, validUntil: iso(clock.at + w.validMs), vantage: w.vantage });
+    operationId: route.operationId, validUntil: iso(clock.at + w.validMs), vantage: w.vantage, expiresAt: w.expiresAt });
   w.api = {
     async catalogRoutes(query) {
       call('catalogRoutes', query);
@@ -268,6 +268,45 @@ for (const url of ['https://[::ffff:808:808]', 'https://[2606:4700::1111]']) tes
   assert.equal(on?.status, 'on', JSON.stringify(route.snapshot()));
   assert.deepEqual([on.address.url, on.address.reach], [url, 'internet']);
   await route.stop();
+});
+
+test('a session address says when the route ends, and the approval step says who it reaches in the closed set', async t => {
+  const s = await scripted(t);
+  s.w.expiresAt = iso(s.clock.at + 4 * 3_600_000);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.equal(asked.step.reach, 'internet');
+  assert.ok(['internet', 'tailnet', 'lan', 'this-device', 'unknown'].includes(asked.step.reach));
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.address.expiresAt, s.w.expiresAt, 'the time the session route ends');
+});
+
+test('an address is not offered past the time its route ends, even while its proof is still valid', async t => {
+  const s = await scripted(t, { validMs: 7_200_000 });
+  s.w.expiresAt = iso(s.clock.at + 400);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.address.expiresAt, s.w.expiresAt);
+  const ended = [];
+  route.on('snapshot', x => { if (x.status !== 'on') ended.push(x); });
+  // Time passes the route's end without anyone reading the snapshot: the route says so by itself.
+  s.clock.at += 500;
+  assert.ok(await waitFor(() => ended.length > 0, 3000), 'a snapshot without the address is sent when the route ends');
+  assert.equal(ended[0].address, null);
+  assert.equal(route.snapshot().address, null);
+});
+
+test('an address whose route does not say when it ends has expiresAt null', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.address.expiresAt, null);
 });
 
 test('an answer acts only on the step offered now: another id, revision or generation is refused with the current step', async t => {
@@ -666,6 +705,59 @@ test('owner passes through: configuration saved through the engine API under tha
   const otherStep = await until(other, x => x.status === 'needs-you' || x.status === 'off', 15000);
   assert.equal(otherStep.step?.kind, 'value', 'the default owner forward:<app> does not see that configuration');
   await other.stop();
+});
+
+/** A way that first saves a label, then takes a secret: forward against the real engine, with every secret store recorded. */
+async function labelThenSecretWorld(t, id) {
+  const home = await scratch(t);
+  const disclosure = { revision: 'fixture', text: 'Fixture', links: [] };
+  const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry'), setupActions: [
+    { id: 'label', kind: 'provide-value', label: 'Fixture account name', valueLabel: 'Account', valueFormat: 'text', digest: 'label-1', disclosure },
+    { id: 'token', kind: 'provide-secret', label: 'Fixture token', secretLabel: 'Token', digest: 'token-1', disclosure }] });
+  t.after(registry.cleanup);
+  const port = await loopbackApp(t);
+  const engine = createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }) });
+  const stores = [];
+  const api = Object.assign(Object.create(null), engine, {
+    storeSecret: request => engine.storeSecret(request).then(result => { stores.push('stored'); return result; },
+      error => { stores.push(error.code); throw error; }) });
+  return { home, port, engine, api, stores, forward: createForward(api, { home }) };
+}
+
+test('a secret step after a step that saved a value is taken', async t => {
+  const w = await labelThenSecretWorld(t, 'fw-label-secret');
+  const route = w.forward.start({ app: 'faravan', port: w.port, policy: { accounts: 'allow-setup' } });
+  t.after(() => route.stop().catch(() => {}));
+  const label = await until(route, x => x.status === 'needs-you', 15000);
+  assert.equal(label.step.kind, 'value', JSON.stringify(label.step));
+  await route.answer(answerOf(label.step, { value: 'fixture-account' }));
+  const secret = await until(route, x => x.step?.kind === 'secret' || x.status === 'off', 15000);
+  assert.equal(secret.step?.kind, 'secret', JSON.stringify(secret.error));
+  await route.answer(answerOf(secret.step, { secret: 'private-fixture-value' }));
+  const next = await until(route, x => x.step?.kind === 'approve' || x.status === 'off', 15000);
+  assert.deepEqual(w.stores, ['stored']);
+  assert.equal(next.step?.kind, 'approve', `the way is set up and its route is asked for: ${JSON.stringify(next.error)}`);
+});
+
+test('a secret step is refused when the configuration changed after it was shown, and nothing is stored', async t => {
+  const w = await labelThenSecretWorld(t, 'fw-label-secret-stale');
+  const route = w.forward.start({ app: 'faravan', port: w.port, policy: { accounts: 'allow-setup' } });
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 15000)).step, { value: 'fixture-account' }));
+  const secret = await until(route, x => x.step?.kind === 'secret' || x.status === 'off', 15000);
+  assert.equal(secret.step?.kind, 'secret', JSON.stringify(secret.error));
+  // Another program changes the saved label while the person reads the secret step.
+  const q = { schemaVersion: 1, owner: 'forward:faravan', home: w.home, target: `127.0.0.1:${w.port}`, usage: { kind: 'durable', routeId: 'forward-faravan' },
+    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'allow', protocols: [] } };
+  const row = (await w.engine.catalogRoutes(q)).candidates.find(c => c.providerId === 'fw-label-secret-stale');
+  const action = row.configuration.actions.find(a => a.id === 'label');
+  await w.engine.runSetupAction({ home: w.home, owner: q.owner, providerId: row.providerId, actionId: 'label', value: 'changed-account',
+    expectedConfigurationRevision: row.configuration.revision,
+    approval: { kind: 'setup', consentFactsDigest: action.consent.consentFactsDigest, digest: action.digest, disclosureRevision: action.disclosure.revision } });
+  await route.answer(answerOf(secret.step, { secret: 'private-fixture-value' })).catch(() => {});
+  await waitFor(() => w.stores.length > 0, 5000);
+  assert.deepEqual(w.stores, ['configuration_stale'], 'the secret answered against the earlier configuration is not stored');
+  assert.equal((await until(route, x => x.error !== null, 5000)).error.code, 'configuration_stale', 'the person is told the setup changed');
 });
 
 /** A durable route created through the engine API directly, as an app that predates forward holds it. */
@@ -1161,6 +1253,26 @@ test('after the computer sleeps the earlier proof is dropped and the route is pr
   assert.ok(Date.parse(route.snapshot().address.validUntil) > s.clock.at);
 });
 
+test('a long gap between monitor ticks with both clocks moved together (a sleep on macOS) also proves the route again', async t => {
+  const mono = { at: 0 };
+  const s = await scripted(t, { validMs: 7_200_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await sleep(100);
+  const checks = s.count('routeStatus');
+  const causes = [];
+  route.on('snapshot', x => { if (x.status === 'down') causes.push(x.down.cause); });
+  // macOS keeps the monotonic clock counting through sleep: wall and monotonic time both move an hour.
+  s.clock.at += 3_600_000;
+  mono.at += 3_600_000;
+  const again = await waitFor(() => s.count('routeStatus') > checks && route.snapshot().status === 'on', 3000);
+  assert.ok(again, 'proven again and on');
+  assert.deepEqual([...new Set(causes)], ['sleep'], 'down only while unproven, as a sleep');
+});
+
 test('a change of network interfaces proves the route again at once; a failed check then says network', async t => {
   let interfaces = { eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] };
   const s = await scripted(t, { validMs: 3_600_000, options: { networkInterfaces: () => interfaces, pollMs: 20 } });
@@ -1355,6 +1467,154 @@ test('settle answers within its deadline when a provider never answers, and leav
   assert.equal(s.w.routes.size, 0);
 });
 
+for (const answers of [false, true]) test(`settle with intent off saves the stop even when its deadline ends before it reads the record (provider ${answers ? 'answers' : 'never answers'})`, async t => {
+  // settle's first read of the record is held until settle has answered: its 1 ms deadline ends first.
+  let hold = null;
+  const openState = scope => { const real = openForwardState(scope); return { ...real,
+    read: async () => { if (hold && hold.skip-- === 0) { const { gate } = hold; hold = null; await gate; } return real.read(); } }; };
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await route.release({ deadlineMs: 1000 });
+  const close = s.w.api.closeRoute;
+  if (!answers) s.w.api.closeRoute = request => { s.w.calls.push(['closeRoute', request]); return new Promise(() => {}); };
+  let open;
+  hold = { skip: 0, gate: new Promise(resolve => { open = resolve; }) };
+  const owed = await s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 1 });
+  open();
+  assert.equal(owed.intent, 'off', JSON.stringify(owed));
+  assert.deepEqual([owed.status, owed.cleanup.state, owed.error?.code, owed.cleanup.next?.retrying], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt', false]);
+  const record = await s.state();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'unconfirmed'], 'the stop is saved as owed cleanup');
+  assert.deepEqual(record.run.handle, handle, 'with the exact route to remove');
+  // The removal the expired settle may have left running finishes on its own; the next settle confirms it, and nothing reattaches.
+  s.w.api.closeRoute = close;
+  const done = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([done.status, done.intent, done.cleanup.state], ['off', 'off', 'confirmed']);
+  assert.equal(s.w.routes.size, 0);
+  assert.equal(s.count('expose'), 1, 'settle starts nothing');
+});
+
+test('settle with intent off still reports owed cleanup when its deadline ends and the stop cannot be saved', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  // The record turns unreadable once the stop is saved and the removal asked: the expiry can neither read nor save it.
+  const dir = join(s.home, 'forward');
+  const [file] = (await readdir(dir)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); await writeFile(join(dir, file), 'not a record'); return new Promise(() => {}); };
+  const owed = await s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 300 });
+  assert.equal(s.count('closeRoute'), 1);
+  assert.equal(owed.intent, 'off');
+  assert.deepEqual([owed.status, owed.cleanup.state, owed.error?.code, owed.cleanup.next?.retrying], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt', false]);
+});
+
+/** A forward state whose reads and writes stop answering while `stall.read` / `stall.commit` is set. */
+function stallingState() {
+  const stall = { read: false, commit: false };
+  const never = () => new Promise(() => {});
+  const openState = scope => { const real = openForwardState(scope); return { ...real,
+    read: () => stall.read ? never() : real.read(),
+    commit: (...args) => stall.commit ? never() : real.commit(...args) }; };
+  return { stall, openState };
+}
+
+/** settle's answer, or 'no answer' when it has none within `ms`. */
+const answerWithin = (promise, ms) => Promise.race([promise.then(x => x, error => error), sleep(ms).then(() => 'no answer')]);
+
+/** The next settle once the earlier one let the app go: it may still be giving its lease back. */
+async function settleWhenFree(engine, request) {
+  for (let i = 0; ; i++) {
+    try { return await engine.settle(request); }
+    catch (error) { if (error.code !== 'busy' || i >= 50) throw error; await sleep(20); }
+  }
+}
+
+test('settle with intent off answers within its deadline and a fixed margin when the saved state never answers, and never says the route is off', async t => {
+  const { stall, openState } = stallingState();
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  stall.read = stall.commit = true;  // from here every read and write of the saved state hangs, the first one included
+  const began = Date.now();
+  const owed = await answerWithin(s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 200 }), 5000);
+  assert.notEqual(owed, 'no answer', 'settle answers even though the saved state never does');
+  assert.ok(Date.now() - began < 200 + 1000 + 500, `settle answered in ${Date.now() - began} ms`);
+  assert.deepEqual([owed.status, owed.intent, owed.cleanup.state, owed.exposure, owed.error?.code],
+    ['cleanup-unconfirmed', 'off', 'unconfirmed', 'unknown', 'cleanup_debt'], JSON.stringify(owed));
+  assert.match(owed.error.message, /stop could not be saved/);
+  assert.equal(s.count('closeRoute'), 0, 'nothing was removed without the stop saved first');
+  assert.equal((await s.state()).run.phase, 'active', 'nothing was saved');
+  // The app is free again, and once the saved state answers the next settle turns the route off.
+  stall.read = stall.commit = false;
+  const done = await settleWhenFree(s.engine(), { app: 'faravan', intent: 'off' });
+  assert.deepEqual([done.status, done.cleanup.state, done.exposure], ['off', 'confirmed', 'none']);
+  assert.equal(s.w.routes.size, 0);
+});
+
+test('settle with intent off answers within a fixed margin when the saved state stops answering after the removal was asked', async t => {
+  const { stall, openState } = stallingState();
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  const close = s.w.api.closeRoute;
+  s.w.api.closeRoute = request => { s.w.calls.push(['closeRoute', request]); stall.read = stall.commit = true; return new Promise(() => {}); };
+  const began = Date.now();
+  const owed = await answerWithin(s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 200 }), 5000);
+  assert.notEqual(owed, 'no answer', 'the expiry does not wait on a read or write that never answers');
+  assert.ok(Date.now() - began < 200 + 1000 + 500, `settle answered in ${Date.now() - began} ms`);
+  assert.equal(s.count('closeRoute'), 1);
+  assert.deepEqual([owed.status, owed.intent, owed.cleanup.state, owed.exposure, owed.error?.code],
+    ['cleanup-unconfirmed', 'off', 'unconfirmed', 'unknown', 'cleanup_debt'], JSON.stringify(owed));
+  stall.read = stall.commit = false;
+  s.w.api.closeRoute = close;
+  const done = await settleWhenFree(s.engine(), { app: 'faravan' });
+  assert.deepEqual([done.status, done.intent, done.cleanup.state], ['off', 'off', 'confirmed']);
+  assert.equal(s.w.routes.size, 0);
+});
+
+test('settle with intent off that cannot read the saved state says the stop was not saved', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  const dir = join(s.home, 'forward');
+  const [file] = (await readdir(dir)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
+  await writeFile(join(dir, file), 'not a record');
+  const error = await s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 2000 }).then(() => null, e => e);
+  assert.ok(error, 'settle does not answer as if the route were settled');
+  assert.match(error.message, /stop was not saved/);
+  assert.equal(s.count('closeRoute'), 0);
+  // The app is free again: the refusal holds no lease.
+  const again = await s.engine().settle({ app: 'faravan', intent: 'off' }).then(() => null, e => e);
+  assert.notEqual(again?.code, 'busy');
+});
+
+test('settle acts for the owner the route was started with: omitted, it is read from the record; another owner is refused', async t => {
+  const s = await scripted(t);
+  const route = s.start({ owner: 'consumer-owner' });
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  await rejects(s.engine().settle({ app: 'faravan', owner: 'another-owner', intent: 'off' }), 'route_conflict');
+  // Also when the deadline ends before the owner is read: the refusal comes from the expiry, and holds no lease.
+  await rejects(s.engine().settle({ app: 'faravan', owner: 'another-owner', intent: 'off', deadlineMs: 1 }), 'route_conflict');
+  assert.equal((await s.state()).run.phase, 'active', 'a refused settle changes nothing');
+  const off = await s.engine().settle({ app: 'faravan', intent: 'off' });
+  assert.deepEqual([off.status, off.cleanup.state], ['off', 'confirmed']);
+  assert.equal((await s.state()).owner, 'consumer-owner', 'the record keeps its owner');
+  assert.equal(s.w.routes.size, 0);
+});
+
 test('startup finishes a stop cut short before it starts: the earlier route is removed, never reattached', async t => {
   const s = await scripted(t);
   const first = s.start();
@@ -1374,7 +1634,7 @@ test('startup finishes a stop cut short before it starts: the earlier route is r
   assert.equal((await s.state()).run.generation, 2, 'under a fresh run');
 });
 
-test('fromOtherBoot: a session route recorded in another boot is gone, and the next start replaces it without waiting for its removal', async t => {
+test('fromOtherBoot: a session route recorded in another boot that the library no longer knows is gone, and the next start replaces it without waiting for it', async t => {
   let boot = 'boot-a';
   const s = await scripted(t, { options: { bootId: async () => boot } });
   const first = s.start();
@@ -1383,10 +1643,10 @@ test('fromOtherBoot: a session route recorded in another boot is gone, and the n
   assert.equal((await s.state()).bootId, 'boot-a', 'a session route is recorded with its boot');
   const firstId = [...s.w.routes.keys()][0];
   await first.release({ deadlineMs: 1000 });
-  // The computer restarted: the route's controller is gone and cannot confirm a removal.
+  // The computer restarted: the route's controller ended with it, and the library holds no record of the route.
   boot = 'boot-b';
   const close = s.w.api.closeRoute;
-  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return { cleanup: { state: 'unconfirmed' } }; };
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); throw Object.assign(new Error('gone'), { code: 'route_not_found' }); };
   const mark = s.w.calls.length;
   const second = s.start();
   const on = await until(second, x => x.status === 'on');
@@ -1400,6 +1660,43 @@ test('fromOtherBoot: a session route recorded in another boot is gone, and the n
   assert.notEqual(record.run.handle.id, firstId);
   assert.equal(record.bootId, 'boot-b');
   assert.equal(record.cleanup.certainty, 'settled');
+});
+
+const referenceOwed = request => { throw Object.assign(new Error('Resource removal is confirmed but configuration reference release is unconfirmed'),
+  { code: 'cleanup_debt', route: { handle: request.handle, state: 'uncertain', cleanup: { state: 'unconfirmed', nextAction: { id: 'retry-reference-release' } } } }); };
+for (const [label, answer] of [
+  ['the route is removed but its configuration release is unconfirmed', referenceOwed],
+  ['its removal is unconfirmed', request => ({ handle: request.handle, cleanup: { state: 'unconfirmed' } })],
+]) test(`after a restart, cleanup the library reports owed stays owed when ${label}: no second route, and settle keeps the exact route`, async t => {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { bootId: async () => boot } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await first.release({ deadlineMs: 1000 });
+  boot = 'boot-b';
+  const close = s.w.api.closeRoute;
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return answer(request); };
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const blocked = await until(second, x => !['starting', 'down'].includes(x.status), 5000);
+  assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
+  assert.equal(s.count('expose'), 1, 'no route is opened beside the owed one');
+  let record = await s.state();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'unconfirmed']);
+  assert.deepEqual(record.run.handle, handle, 'the exact route is kept for the retry');
+  await second.stop().catch(() => {});
+  // Turning it off from another process keeps the same debt while the library still reports it.
+  const off = await s.engine().settle({ app: 'faravan', intent: 'off' });
+  assert.deepEqual([off.status, off.cleanup.state, off.error?.code], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt']);
+  record = await s.state();
+  assert.deepEqual([record.cleanup.certainty, record.run.handle], ['unconfirmed', handle]);
+  // Once the library confirms the cleanup, the debt is settled.
+  s.w.api.closeRoute = close;
+  const done = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([done.status, done.cleanup.state], ['off', 'confirmed']);
+  assert.equal(s.w.routes.size, 0);
 });
 
 test('offline: with no usable network the route is down for the network, nothing is removed or opened, and it is proven again when the network is back', async t => {

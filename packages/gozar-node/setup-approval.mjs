@@ -48,21 +48,40 @@ const ACTED_ON_LABELS = Object.freeze({
 });
 const labelOf = path => ACTED_ON_LABELS[path] ?? (path.startsWith('subject.') ? `Acts on ${path.slice(8)}` : path.startsWith('record.') ? `Records ${path.slice(7)}` : path);
 // One argv as one line a person can read and a shell would run unchanged: an argument with anything but safe characters is quoted.
-const shellLine = argv => argv.map(arg => /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${String(arg).replaceAll("'", "'\\''")}'`).join(' ');
+// An argument with a control character (a newline, a tab, an escape) is written with each of them escaped, as $'...', so the line
+// shows every character the command gets and none of them can break or redraw the line.
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const NAMED = { '\n': '\\n', '\t': '\\t', '\r': '\\r' };
+const shellArg = arg => {
+  const text = String(arg);
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text;
+  if (!CONTROL.test(text)) return `'${text.replaceAll("'", "'\\''")}'`;
+  return `$'${text.replace(/[\\'\u0000-\u001f\u007f]/g, c => c === '\\' || c === "'" ? `\\${c}`
+    : NAMED[c] ?? `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`)}'`;
+};
+export const shellLine = argv => argv.map(shellArg).join(' ');
+// A key is one segment of a fact id and path: a dot or percent sign in it is escaped, so no two keys give one id or one path.
+const segment = key => key.replaceAll('%', '%25').replaceAll('.', '%2E');
 
 /**
  * What a setup step acts on, as fact rows: every value of the approved part (`approvedAction`, the part the setup digest covers)
  * except those the step shows apart (SHOWN_APART). A command is one row, its argv quoted as a shell would take it; any other list
- * gives one row per entry. The person approves exactly these values, so nothing the step will act on is left out of the step.
+ * gives one row per entry, and an empty list or group one row that says 'none'. The person approves exactly these values, so
+ * nothing the step will act on is left out of the step.
  */
 export function actedOnFacts(approved) {
   const rows = [];
   const visit = (value, path, id) => {
     if (SHOWN_APART.has(path) || value === undefined) return;
     if (path === 'command' && Array.isArray(value)) return rows.push(row(id, path, shellLine(value)));
-    if (Array.isArray(value)) return value.forEach((item, index) => visit(item, path, `${id}.${index}`));
+    if (Array.isArray(value)) {
+      if (!value.length && path) return rows.push(row(id, path, 'none'));
+      return value.forEach((item, index) => visit(item, path, `${id}.${index}`));
+    }
     if (value !== null && typeof value === 'object') {
-      for (const key of Object.keys(value).sort()) visit(value[key], path ? `${path}.${key}` : key, id ? `${id}.${key}` : key);
+      const keys = Object.keys(value).sort();
+      if (!keys.length && path) return rows.push(row(id, path, 'none'));
+      for (const key of keys) visit(value[key], path ? `${path}.${segment(key)}` : segment(key), id ? `${id}.${segment(key)}` : segment(key));
       return;
     }
     rows.push(row(id, path, value));

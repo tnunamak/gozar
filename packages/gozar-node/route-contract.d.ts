@@ -612,7 +612,11 @@ export type RegistryLineage={id:string;replaces:string[]};
 export type GozarOptions={registryLineage?:RegistryLineage;
   /** Where `forward` keeps its managed state: an absolute path. Without it, `forward` uses the default Gozar home. Calls that take `home` still take it themselves. */
   forwardHome?: string;manifest?: string | {providers: {id:string; module:string; definition:string}[]}; root?: string;secretBackend?:import('./embedding-contract.js').SecretBackend;hostCapabilities?:import('./embedding-contract.js').HostCapabilities;identity?:import('./embedding-contract.js').HostIdentity;
-  /** Existing canonical absolute directory for private runtime sockets. Defaults to the system temporary directory. */
+  /**
+   * Existing canonical absolute directory for private runtime sockets. Defaults to `/tmp` (not TMPDIR). Every socket Gozar binds
+   * lives here, never under the Gozar home, so the home's length does not matter; this directory's must leave the socket path
+   * within 103 bytes, and a longer one is refused with invalid_input that says the most it can be.
+   */
   socketDirectory?: string;
   /** Awaited exact-origin host boundary; see OriginAcknowledgmentRequest. */
   acknowledgeOrigin?: OriginAcknowledgmentHandler;
@@ -789,7 +793,7 @@ export type RouteStep = {
   /** kind 'approve' for a route: the loopback listener, as host:port. */
   target?: string;
   /** kind 'approve' for a route: who can reach the address, and from where Gozar checks it. */
-  reach?: string;
+  reach?: Reach;
   check?: { vantage: string };
 };
 
@@ -812,8 +816,10 @@ export type RouteSnapshot = {
   intent: 'on' | 'off';
   status: 'off' | 'starting' | 'needs-you' | 'on' | 'down' | 'stopping' | 'cleanup-unconfirmed';
   exposure: RouteExposure;
-  /** The only address to give other programs: verified, inside its proof validity, public HTTPS. */
+  /** The only address to give other programs: verified, inside its proof validity and before its route ends, public HTTPS. */
   address: null | { url: string; reach: 'internet' | 'tailnet' | 'lan'; canChange: boolean; verifiedAt: string; validUntil: string;
+    /** When the route itself ends (a session route's lifetime, UTC ISO-8601), or null for a lasting route or one that does not say. */
+    expiresAt: string | null;
     check: { vantage: string; streaming: boolean } };
   way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
   step: RouteStep | null;
@@ -932,6 +938,7 @@ export namespace plan {
 }
 export type SettleRequest = {
   app: string;
+  /** The owner the route was started with. Omitted, it is read from the saved record; another owner is refused with route_conflict. */
   owner?: string;
   /**
    * 'off': the person turned the route off while the app is not running it. Gozar saves the stop, removes what the app left on
@@ -940,9 +947,13 @@ export type SettleRequest = {
    */
   intent?: 'off';
   /**
-   * How long settle may take, in ms (default 60000, at most 600000). A provider that has not answered by then leaves the
-   * stop saved as unconfirmed cleanup: settle resolves at once with `cleanup_debt` and `cleanup.next`, and the next settle
-   * or `forward.start` retries the removal.
+   * How long settle may take, in ms (default 60000, at most 600000). It covers everything settle does: taking the app's
+   * lock (which never waits), reading the saved record and its owner, and the provider calls. Whatever has not answered by
+   * then leaves the stop saved as unconfirmed cleanup: settle takes at most 1 s more to save it, then resolves with
+   * `cleanup_debt` and `cleanup.next`, and the next settle or `forward.start` retries the removal. When the save does not
+   * finish in that second, settle still resolves: `status: 'cleanup-unconfirmed'`, `exposure: 'unknown'` and an error
+   * saying the stop could not be saved. With `intent: 'off'`, a saved record that fails to read before the deadline rejects with its own
+   * error, saying the stop was not saved.
    */
   deadlineMs?: number;
 };

@@ -186,6 +186,33 @@ test('adoptRouteLease: a restarted owner keeps the route past the expiry; stop()
   await assert.rejects(adoptRouteLease({ home: c.home, handle: c.handle }, { bootId: () => 'boot-a' }), { code: 'route_not_found' }, 'a released route cannot be adopted');
 });
 
+test('adoptRouteLease: a manager released during its take-back never ends the heartbeats of the manager after it', async t => {
+  const c = await controller(t);
+  // The first manager's take-back is held before it reaches the controller; it finishes only after the second holds the lease.
+  let resume;
+  const held = new Promise(resolve => { resume = resolve; });
+  const first = adoptRouteLease({ home: c.home, handle: c.handle }, { heartbeatMs: 20, bootId: async () => { await held; return 'boot-a'; } });
+  const second = await adoptRouteLease({ home: c.home, handle: c.handle }, { heartbeatMs: 20, bootId: () => 'boot-a' });
+  resume();
+  await (await first).stop();  // the first manager was released: it ends what it took back
+  await c.awake(3 * EXPIRY_MS);
+  assert.equal(c.settled(), false, "the second manager's beats still hold the route");
+  assert.equal(c.adapter.calls.remove, 0);
+  await second.stop();
+  await c.awake(EXPIRY_MS + 4 * STEP_MS);
+  await bounded(c.run, 3_000, 'owner-loss teardown after the second stop');
+  assert.equal(c.adapter.calls.remove, 1);
+});
+
+test('adoptRouteLease: a manager that closed during its take-back starts no heartbeats', async t => {
+  const c = await controller(t);
+  // current() is the manager's own check, made after the last await of the take-back: it has closed by then.
+  await adoptRouteLease({ home: c.home, handle: c.handle }, { heartbeatMs: 20, bootId: () => 'boot-a', current: () => false });
+  await c.awake(EXPIRY_MS + 4 * STEP_MS);
+  await bounded(c.run, 3_000, 'owner-loss teardown without beats');
+  assert.equal(c.adapter.calls.remove, 1, 'nothing kept the route after its manager closed');
+});
+
 test('adoptRouteLease refuses another boot, an unknown boot, an expired lease, a lease-less session and another owner', async t => {
   const c = await controller(t, { owner: 'fixture-owner' });
   await assert.rejects(adoptRouteLease({ home: c.home, handle: c.handle }, { bootId: () => 'boot-b' }), { code: 'route_not_found' });

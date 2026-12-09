@@ -6,7 +6,34 @@ Give a local service an HTTPS address a remote client can reach, or a private ro
 
 **Will it fit your app?** You need Linux or macOS with Node.js 22.13 or newer, a local service on a port you choose, and a client that reaches it over the internet, your tailnet or your LAN. Windows is not supported: every route answers `unsupported`. Gozar adds no authentication to your app.
 
-**Start with the built-in echo demo, or your own service.** Start the demo in one terminal:
+## Use it from an app
+
+Most apps need one call, `forward.start`. It returns the route at once; the app shows the route's snapshot, passes the person's answer to each step back, and turns the route off with `stop()`:
+
+```js
+import * as gozar from '@tnunamak/gozar';
+
+const route = gozar.forward.start({ app: 'my-app', port: 3000 });   // your app already listens on 127.0.0.1:3000
+route.on('snapshot', snapshot => {
+  // snapshot.status: 'starting', 'needs-you', 'on', 'down', 'stopping', 'off' or 'cleanup-unconfirmed'
+  if (snapshot.status === 'on') console.log('Share this address:', snapshot.address.url);
+  if (snapshot.step) showStep(snapshot.step);                         // the one step waiting for the person
+});
+// When the person answers a step (approve the route, give a value, choose an option):
+function onAnswer(step, answer) {                                      // answer: { approve: true } or { approve: true, value } ...
+  return route.answer({ stepId: step.id, stepRevision: step.revision, generation: step.generation, ...answer });
+}
+// The person turns it off: the route is removed and the snapshot says whether removal is confirmed.
+async function turnOff() { return route.stop(); }
+// The app exits but the person wants the route kept: the next forward.start picks it up.
+process.on('SIGTERM', () => route.release({ deadlineMs: 5000 }));
+```
+
+`showStep` is your interface. A step carries its words, its facts and the kind of answer it takes; render it as it is and do not invent your own approval text. To turn a route off while the app is not running, call `gozar.settle({ app: 'my-app', intent: 'off' })`. [docs/library-ux.md](docs/library-ux.md) describes the snapshot, the steps, `plan()` and `needs` in full.
+
+The rest of this page also covers the **lower-level route API** (`catalogRoutes`, `expose`, `ensureRoute`, `routeStatus`, `closeRoute`): use it when your app must run each step of the route contract itself. `await gozar.forward(request)` with an `onAction` callback is the **compatibility API** from 0.5; it shares the managed record with `forward.start`.
+
+**Try the lower-level route API with the built-in echo demo, or your own service.** Start the demo in one terminal:
 
 ```sh
 npx --package=@tnunamak/gozar@0.6.0-next.2 gozar demo-server --port 18765
@@ -84,6 +111,8 @@ npx --package=@tnunamak/gozar@0.6.0-next.2 gozar service remove --origin "$ORIGI
 Set `ORIGIN` and `TARGET` to your own values first; the sample origin is not a real service and fails verification. The target port must be the port your backend actually receives; the reverse proxy must preserve the public Host header. A saved record is not a passing verification result: read the returned status. Each status invocation probes afresh. Removing the record removes only Gozar metadata; your service, DNS and proxy continue running.
 
 ## Route by requirement
+
+This section uses the lower-level route API. An app that only needs its own service reachable can use [`forward.start`](#use-it-from-an-app) instead.
 
 An app that needs a route states what it needs and never names a provider. Gozar's catalog lists the providers that meet the requirements. The app shows the user the chosen candidate's disclosure and passes the approval back.
 
@@ -238,7 +267,7 @@ Exit codes: `0` success; `2` requirements, setup or `unsupported`; `3` missing, 
 
 ## Embed Gozar in your app
 
-Use the JavaScript API below, or execute the route-contract commands with `--json`. A session is one `expose` call with a route request (`schemaVersion: 1`); there is no separate port-and-flags session form.
+Start with [`forward.start`](#use-it-from-an-app). The rest of this section is the lower-level route API: use the JavaScript API below, or execute the route-contract commands with `--json`. A session is one `expose` call with a route request (`schemaVersion: 1`); there is no separate port-and-flags session form.
 
 Detection never authorizes an exposure. If a user must choose a provider, confirm a firewall change or accept the exact service target, show that choice in your interface and pass the approval the catalog issued only after the user approves the selected route and exact target.
 
@@ -248,7 +277,7 @@ Use `routeStatus` to recheck a route and `closeRoute` (or `gozar stop --port N`)
 
 ### Which versions to accept
 
-Depend on `^0.5.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate or route already has. New providers and new optional fields ship as 0.5.x releases, so an app with `^0.5.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. The 0.5 line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
+This is a test release of the 0.6 line. Pin the exact test release you tested (the version in the install command above): a test release can still change anything it added. Once 0.6.0 is released, depend on `^0.6.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate, route or snapshot already has. New providers and new optional fields ship as 0.N.x releases, so an app with `^0.6.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. Apps that stay on the 0.5 line keep `^0.5.0`. Each 0.N line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
 
 ## JavaScript API
 

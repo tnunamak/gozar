@@ -198,12 +198,18 @@ export function controlAttached(directory, command, timeoutMs = 15_000, {
 const leases = new Map();
 const brokers = new Map();
 const localKey = (home, {kind,id,generation}) => JSON.stringify([home,kind,id,generation]);
-function holdLease(directory, id, heartbeatMs, owner) {
+let leaseTickets = 0;  // one per hold, in the order the holds began: a later one is the successor
+/**
+ * Beat for one route. A hold replaces the beats of a hold that began before it, never those of one that began after:
+ * a take-back that finishes late installs nothing over its successor's beats, and returns null.
+ */
+function holdLease(directory, id, heartbeatMs, owner, ticket = ++leaseTickets) {
+  if (leases.get(id)?.ticket > ticket) return null;
   const beat = () => controlAttached(directory, { type: 'heartbeat' }, 5_000).catch(() => {});
   // Unref'd: the lease never keeps the owner alive. When the owner exits the beats stop and the expiry ends the route.
   const timer = setInterval(beat, heartbeatMs); timer.unref();
   dropLease(id);
-  const entry = {timer,owner};
+  const entry = {timer,owner,ticket};
   leases.set(id, entry); beat();
   return entry;
 }
@@ -545,9 +551,12 @@ export async function attachedReplayProgress(request) {
  * exact handle, and the owner when the route recorded one. Refused when the route was released, its lease already
  * expired, its controller is gone, or the lease was held on another boot. `stop()` ends only these heartbeats: the
  * controller then removes the route after the lease expiry unless an owner adopts it again in time. `mark` is the
- * route's ingress mark, when its bootstrap carries one. deps (test seams): { heartbeatMs, bootId() }.
+ * route's ingress mark, when its bootstrap carries one. deps.current(), when given, is the asking manager's own check
+ * after the last await: false starts no beats. A take-back never replaces the beats of one that began after it.
+ * Other deps (test seams): { heartbeatMs, bootId() }.
  */
 export async function adoptRouteLease(request, deps = {}) {
+  const ticket = ++leaseTickets;  // taken before any await: a take-back that began later is this one's successor
   try {
     const handle = checkRef(request);
     if (!['attached', 'session'].includes(handle.kind)) throw gozarError('unsupported', 'Only attached and session routes hold an owner lease');
@@ -564,9 +573,11 @@ export async function adoptRouteLease(request, deps = {}) {
     if (await endedWithBoot(directory, { bootId: async () => bootId })) throw gozarError('route_not_found', 'The computer restarted since this route started; the route ended with it');
     try { await controlAttached(directory, { type: 'adopt-lease', handleKind: handle.kind, handleId: handle.id, generation: handle.generation, bootId }, 5_000); }
     catch (error) { if (error.gone) throw gozarError('route_not_found', 'The route controller is gone; the route was released'); throw error; }
-    const key = localKey(home, handle), entry = holdLease(directory, key, deps.heartbeatMs ?? HEARTBEAT_MS, deps.dispatchEffect ?? null);
+    // The manager that asked may have closed while the lease was taken back: then it starts no beats.
+    const key = localKey(home, handle), current = deps.current ? deps.current() : true;
+    const entry = current ? holdLease(directory, key, deps.heartbeatMs ?? HEARTBEAT_MS, deps.dispatchEffect ?? null, ticket) : null;
     const mark = bootstrap.ingressMark;
-    return { stop: async () => { if (leases.get(key) === entry) dropLease(key); }, ...(typeof mark === 'string' ? { mark } : {}) };
+    return { stop: async () => { if (entry && leases.get(key) === entry) dropLease(key); }, ...(typeof mark === 'string' ? { mark } : {}) };
   } catch (error) { throw normalizeError(error); }
 }
 

@@ -12,11 +12,13 @@ import { performance } from 'node:perf_hooks';
 /**
  * `sample()` advances the clock and returns { awake, resumed }. Call it at least once per `tickMs`.
  * `awake` grows by the monotonic time between samples; a sample that ends a resume adds at most one tick,
- * so a sleep never counts as absence.
+ * so a sleep never counts as absence. `jumpMs` (default two ticks) is how far the clocks may move apart, or a
+ * sample come late, before it is a resume; the managed route's monitor uses the same rule with its own margin.
  */
-export function awakeClock({ now = Date.now, monotonicNow = () => performance.now(), tickMs }) {
+export function awakeClock({ now = Date.now, monotonicNow = () => performance.now(), tickMs, jumpMs = 2 * tickMs }) {
   if (!(Number.isFinite(tickMs) && tickMs > 0)) throw new TypeError('awakeClock needs a positive tickMs');
-  const jump = 2 * tickMs;
+  if (!(Number.isFinite(jumpMs) && jumpMs > 0)) throw new TypeError('awakeClock needs a positive jumpMs');
+  const jump = jumpMs;
   let lastWall = now(), lastMono = monotonicNow(), awake = 0, resumes = 0;
   return {
     sample() {
