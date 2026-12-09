@@ -12,12 +12,31 @@ export function validateLifetimeMs(value) {
 // intermediary wrote there is not evidence. It writes one normalised header of its own instead.
 export const STRIPPED_FORWARDING_HEADERS = Object.freeze(['x-forwarded-for', 'forwarded', 'x-real-ip', 'x-forwarded-host']);
 export const NORMALISED_HEADER = 'x-forwarded-for';
+// The reserved header a marked route carries. Whatever a caller wrote there is not evidence; the gate writes its own.
+export const ROUTE_MARK_HEADER = 'gozar-route';
+const ROUTE_MARK_SHAPE = /^[A-Za-z0-9_-]{43}$/; // 32 random bytes, base64url without padding
 
 const portConflicts = new WeakSet();
 export const isGatePortConflict = error => portConflicts.has(error);
 
-export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = () => {}, listenPort = 0 } = {}) {
+/** Checks that a value is a route mark. The value is never part of the error. */
+export function validateRouteMark(value) {
+  if (typeof value !== 'string' || !ROUTE_MARK_SHAPE.test(value)) throw gozarError('invalid_input', 'A route mark is 32 random bytes as base64url');
+  return value;
+}
+
+// `Connection` may name headers a hop must drop. The gate is a hop, so a caller must not use it to name the mark away.
+function withoutMarkToken(connection) {
+  if (typeof connection !== 'string') return connection;
+  const kept = connection.split(',').map(token => token.trim()).filter(token => token && token.toLowerCase() !== ROUTE_MARK_HEADER);
+  return kept.length ? kept.join(', ') : undefined;
+}
+
+export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = () => {}, listenPort = 0, mark } = {}) {
   validateLifetimeMs(lifetimeMs);
+  // A route without a mark behaves exactly as before. The mark stays in this closure: no property, snapshot or message carries it.
+  const routeMark = mark === undefined ? undefined : validateRouteMark(mark);
+  const stripped = routeMark === undefined ? STRIPPED_FORWARDING_HEADERS : Object.freeze([...STRIPPED_FORWARDING_HEADERS, ROUTE_MARK_HEADER]);
   let secretPath = `/.gozar-${randomBytes(24).toString('hex')}`;
   let nonce = randomBytes(32).toString('hex');
   let nonceRef = randomUUID(), verifierRef = randomUUID();
@@ -47,6 +66,12 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
     for (const name of STRIPPED_FORWARDING_HEADERS) delete headers[name];
     // The only address the gate knows is its own peer; the app learns that one value and nothing a client wrote.
     headers[NORMALISED_HEADER] = String(request.socket.remoteAddress ?? '').replace(/^::ffff:/i, '');
+    if (routeMark !== undefined) {
+      // Node folds repeated headers and lower-cases every name, so one delete removes every casing and repeat of a forged header.
+      delete headers[ROUTE_MARK_HEADER];
+      if (headers.connection !== undefined) { const connection = withoutMarkToken(headers.connection); if (connection === undefined) delete headers.connection; else headers.connection = connection; }
+      headers[ROUTE_MARK_HEADER] = routeMark;
+    }
     const failed = () => {
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.destroy(); return; }
@@ -82,7 +107,7 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
     // The snapshot an Ingress is built from: which header the gate writes and which it strips.
     // The gate-to-app hop is loopback TCP, which proves nothing about the sender, so no boundary is claimed here.
     forwarding: Object.freeze({ header: Object.freeze({ name: NORMALISED_HEADER, format: 'ip-list', sanitization: 'strip-inbound-and-write',
-      selection: 'rightmost-untrusted', trustedHops: 0 }), stripped: STRIPPED_FORWARDING_HEADERS }),
+      selection: 'rightmost-untrusted', trustedHops: 0 }), stripped }),
     challenge() { return { identityPath: `${secretPath}/identity`, streamPath: `${secretPath}/stream`, nonce }; },
     rotate() {
       secretPath = `/.gozar-${randomBytes(24).toString('hex')}`; nonce = randomBytes(32).toString('hex');

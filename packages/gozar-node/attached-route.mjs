@@ -21,6 +21,7 @@ import { gozarError, instructionAction, normalizeError } from './error-normalize
 import { cleanupRecovery } from './embedding-projections.mjs';
 import { cliCommand } from './cli-command.mjs';
 import { createGate, isGatePortConflict } from './gate.mjs';
+import { checkIngressRequest } from './ingress-registry.mjs';
 import { projectAttached, projectSession, releasedView, recoveryHistory, checkRef, projectControllerObservation, unknownProperties } from './route-view.mjs';
 import { validateQuery, adapterRequest, readContextFor, loadRuntime, consentDisclosureRevision,inspectAdapter } from './route-catalog.mjs';
 import { supportedPlatform } from './platform.mjs';
@@ -306,6 +307,7 @@ export async function openAttachedRoute(request, deps = {}) {
       }
       bootstrap = { schemaVersion: 1, id, home: redeemed.home, platform: deps.platform ?? process.platform, adapterId: redeemed.adapter.id, request: redeemed.request, plan: redeemed.plan,
         operationId:request.operationId??null,
+        ...(request.ingress!==undefined?{ingressMark:checkIngressRequest(request)}:{}),
         ...(deps.acknowledgeOrigin ? { originAcknowledgment: true, originAckTimeoutMs: deps.originAckTimeoutMs ?? 10_000 } : {}),
         ...(deps.runtimeModules ? { runtimeModules: deps.runtimeModules } : {}),
         ...(deps.socketDirectory ? { socketDirectory: deps.socketDirectory } : {}),
@@ -1129,11 +1131,11 @@ export async function runAttachedController(directory, runtime = {}) {
       if(!await enforceConsent())throw gozarError('consent_mismatch','Consent changed before route creation');
       let plan = bootstrap.plan;
       if (gated && adapter.prepareProof) {
-        proofSession = await adapter.prepareProof(read, bootstrap.request, attempt);
+        proofSession = await adapter.prepareProof(read, bootstrap.request, attempt, { ingressMark: bootstrap.ingressMark });
         lease.bindTarget = proofSession.target;
         plan = retarget(plan, bootstrap.request.target, proofSession.target);
       } else if (gated) {
-        gate = await createGate(portOf(bootstrap.request.target), { lifetimeMs: GATE_LIFETIME_MS, onExpire: () => release().then(finish) });
+        gate = await createGate(portOf(bootstrap.request.target), { lifetimeMs: GATE_LIFETIME_MS, onExpire: () => release().then(finish), mark: bootstrap.ingressMark });
         lease.bindTarget = `127.0.0.1:${gate.port}`;
         plan = retarget(plan, bootstrap.request.target, lease.bindTarget);
       }

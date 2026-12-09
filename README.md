@@ -399,9 +399,34 @@ The localhost.run relay terminates TLS and can read requests and responses. Publ
 
 Route verification and application testing are different. A route check does not prove that every external client can connect, that a caller is authorized, or that an MCP client completed a tool call. Test your application's authentication and client flow separately.
 
-Temporary sessions forward requests to the selected loopback port and replace the request's Host header with `127.0.0.1:PORT`. If your app checks hostnames or generates public links and redirects, test that behavior before sharing it. This differs from a service route through your own proxy, where the backend must receive the expected public Host; see [service routes](docs/service-routes.md).
+Temporary sessions and attached routes forward requests to the selected loopback port through a local gate. The gate keeps the Host header the provider sent, so your app sees the public name, not `127.0.0.1:PORT`; if your app checks hostnames or generates public links and redirects, test that behavior before sharing it. Before it forwards a request, the gate removes `x-forwarded-for`, `forwarded`, `x-real-ip` and `x-forwarded-host`, and writes `x-forwarded-for` itself with the address of its own peer (the provider's local forwarder, not the end client). The package exports this description as data: `proxiedRequest`. For a service route through your own proxy, the backend must receive the expected public Host; see [service routes](docs/service-routes.md).
 
 Gozar cleans up resources it owns. Your own proxy and DNS remain your responsibility. If cleanup is pending, retry stopping the session and inspect the result before assuming the route is gone.
+
+### Telling routed requests apart
+
+The reachable surface is the whole port: a route publishes every path your app serves on that port, and the gate narrows nothing. Gozar adds no authentication, so your app still decides who may do what.
+
+To tell a request that came through one of your app's live routes from one that did not, give the route a mark: 32 random bytes, base64url, minted and kept by your app. Pass it to `expose` as `ingress: { mark }`, then ask about each request:
+
+```js
+import { expose, ingress } from '@tnunamak/gozar';
+const mark = crypto.randomBytes(32).toString('base64url'); // node:crypto
+await expose({ ...request, ingress: { mark } });
+// per request, in your server:
+ingress(req); // { through: 'route', routeKey } | { through: 'unknown' } | { through: 'not-a-route' }
+```
+
+The gate removes any `gozar-route` header the caller sent (in any case, however many times) and writes `gozar-route: <mark>` on every request it forwards for that route. The mark is held in the controller's private bootstrap file (mode 0600) and in your app's memory. It does not appear in a route view, status, error, log or receipt. Without `ingress`, routes behave as before.
+
+What the mark proves: the request arrived through this app's live route, by way of Gozar's gate. What it does not prove:
+
+- who the caller is. It is provenance, not authentication, and it carries no user identity.
+- that a request without it came from this computer. `'not-a-route'` means no Gozar route carried the request; a proxy of your own or a port forward can still deliver requests from elsewhere. An app may treat a request as local only when `ingress(req)` is `'not-a-route'`, the route's exposure is `'none'`, and the app's own listener is bound to loopback only.
+- that the request came from outside this computer. The gate listens on a loopback port, so a process on this computer that connects to that port is stamped like a request that arrived from the provider.
+- anything about routes that reach your app without the gate, such as a durable route or a route you keep yourself. Such a route is recorded as ungated; while one is recorded, an unmarked request is `'unknown'`, not `'not-a-route'`.
+
+Trust boundary: any process running as the same operating-system user can read the Gozar home, including the bootstrap file, and so can forge the header on a direct connection to your port. Other users and remote callers cannot read the mark, so they cannot send it to your port themselves.
 
 ## Session output
 

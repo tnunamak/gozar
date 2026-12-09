@@ -399,6 +399,12 @@ export type ExposeRequest = Query & {
    * with the exact retained route. Journal locks have an independent acquisition bound.
    */
   wait: 'allocated' | 'verified';
+  /**
+   * Opt this route into a mark. `mark` is 32 random bytes as base64url, minted and held by the app. The gate writes it as the
+   * `gozar-route` header on every request it proxies for this route, after removing any `gozar-route` header the caller sent.
+   * It is held in the controller's private bootstrap and never appears in a RouteView, snapshot, error or log.
+   */
+  ingress?: { mark: string };
 };
 
 export type RouteRef = { home: string; handle: Handle };
@@ -465,6 +471,24 @@ export function readSetupOperation<Interactive extends boolean | undefined = und
 ): Promise<Interactive extends true ? InteractiveSetupOperation : SetupOperation>;
 export function cancelSetupOperation(request: SetupOperationRef): Promise<SetupOperation>;
 export function resolveClientAddress(proof: ClientAddressProof, ingress: Ingress): ResolveClientAddressResult;
+
+/**
+ * Which gozar route, if any, carried a request. `route`: it carries the mark of a live registered route. `unknown`: it does not, but a
+ * registered route reaches the app without passing the gate. `not-a-route`: it does not, and every registered route passes the gate.
+ * Provenance only: it does not say who the caller is, and `not-a-route` does not mean the request came from this computer.
+ */
+export type RequestIngress = { through: 'route'; routeKey: string } | { through: 'unknown' } | { through: 'not-a-route' };
+export function ingress(request: { headers?: Record<string, string | string[] | undefined>; rawHeaders?: string[] }): RequestIngress;
+/** The request a gated route delivers to the app, as data: what the gate keeps, strips and writes. The mark's value is never in it. */
+export const proxiedRequest: {
+  readonly schemaVersion: 1;
+  /** The Host header the provider sent; the gate does not rewrite it. */
+  readonly host: 'as-sent-by-provider';
+  readonly stripped: readonly string[];
+  readonly written: readonly { readonly name: string; readonly value: 'gate-peer-address' }[];
+  /** Added for a route that was opened with `ingress: { mark }`. */
+  readonly whenMarked: { readonly stripped: readonly string[]; readonly written: readonly { readonly name: string; readonly value: 'route-mark' }[] };
+};
 
 /** Attached and session usage return a plain RouteView; see ExposeRequest for who holds the lease. */
 export function expose(request: ExposeRequest): Promise<RouteView>;
