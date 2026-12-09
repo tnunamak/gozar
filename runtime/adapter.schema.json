@@ -47,6 +47,7 @@
           "additionalProperties": false
         },
         "notOfferedReason": { "type": "string" },
+        "operationalRevision": { "type": "integer", "minimum": 1 },
         "setupCopy": {
           "type": "object",
           "additionalProperties": {

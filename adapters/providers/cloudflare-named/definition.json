@@ -2,6 +2,7 @@
   "wraps": "../../cloudflare-named.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "cloudflare-named",
     "label": "Cloudflare named tunnel",
     "needs": "Needs cloudflared with Bash. Managed setup needs a scoped API token and an active Cloudflare zone. Existing-tunnel setup needs its run token, HTTPS origin and matching gate port.",

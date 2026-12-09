@@ -124,9 +124,9 @@ async function refresh(request, deps, storage, adapter, context, record, { inclu
     candidate.digest, intent && (({ label, ...approved }) => approved)(intent), resource ? { id: resource.id, subject: resource.subject, identity: resource.identity ?? null } : null,
   ]);
   const facts = catalogFactsFor(inspection);
-  const review = action => setupConsentReview({ registryId: deps.registryId, providerId: adapter.id, configuration,
+  const review = action => setupConsentReview({ registryId: deps.registryId, adapter, providerId: adapter.id, configuration,
     draftId: record.draftId, action, facts, operation: { id: request.operationId, revision: record.revision } });
-  const offerKey = candidate ? setupConsentReview({ registryId: deps.registryId, providerId: adapter.id, configuration,
+  const offerKey = candidate ? setupConsentReview({ registryId: deps.registryId, adapter, providerId: adapter.id, configuration,
     draftId: record.draftId, action: candidate, facts }).consentFactsDigest : null;
   if (record.offerKey !== offerKey) {
     record.offerKey = offerKey;

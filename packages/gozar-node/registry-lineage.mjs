@@ -1,6 +1,7 @@
 // Storage identity versus code identity. A configuration is stored under a stable custodian name, never under a
-// content hash that changes with every release. The content registry id still goes into every consent scope,
-// so changed code is still re-approved. Prior art: Keychain service/account and VS Code extension id name the
+// content hash that changes with every release. A consent scope holds the provider's operational scope, so changed
+// operation is still re-approved and changed words are not (operational-scope.mjs). The content registry id still
+// verifies that the code a child runs is the code the host loaded. Prior art: Keychain service/account and VS Code extension id name the
 // data; signer or publisher identity authorizes the caller (divan credential-storage entry, commit 3661b2b).
 
 export const BUNDLED_LINEAGE_ID = 'gozar-bundled';

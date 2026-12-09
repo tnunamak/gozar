@@ -44,7 +44,7 @@ Built-in setup actions and input requirements carry `person.title`, `person.obta
 `person.fieldLabel`. Use `obtainUrl` for the link when present. A custom adapter
 can omit its person-facing copy.
 
-Words are not part of an approval. `person`, `portInAddress`, `portNote` and a setup
+Words are not part of an approval. `person`, `portInAddress`, `portNote`, a fact's `label` and a setup
 action's `label`, `help`, `instructions`, placeholders and `obtainUrl` are for display;
 rewording them never asks for approval again, and a route approved before they existed
 stays verified. What an action acts on is a declared field and stays covered: `href`,

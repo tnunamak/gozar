@@ -434,7 +434,7 @@
         "actor": { "enum": ["machine", "owner", "administrator", "trusted-client"] },
         "permission": {
           "type": "object",
-          "required": ["id"],
+          "required": ["id", "label"],
           "properties": { "id": { "type": "string" }, "label": { "type": "string" } },
           "additionalProperties": false
         },
@@ -447,8 +447,46 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["value"],
+            "required": ["value", "label"],
             "properties": { "value": { "type": "string" }, "label": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "browser": {
+          "type": "object",
+          "required": ["expiresAt", "pollAfterMs"],
+          "properties": {
+            "expiresAt": { "type": "string" },
+            "pollAfterMs": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "resourceHandle": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ApprovedSetupStep": {
+      "type": "object",
+      "required": ["actor", "permission", "verification", "purpose"],
+      "properties": {
+        "actor": { "enum": ["machine", "owner", "administrator", "trusted-client"] },
+        "permission": {
+          "type": "object",
+          "required": ["id"],
+          "properties": { "id": { "type": "string" } },
+          "additionalProperties": false
+        },
+        "verification": { "enum": ["provider", "host", "trusted-client"] },
+        "purpose": {
+          "enum": ["authorize", "configure", "provision", "reconcile", "stop-connector", "remove-resource", "revoke-credential", "disconnect"]
+        },
+        "prerequisites": { "type": "array", "items": { "type": "string" } },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["value"],
+            "properties": { "value": { "type": "string" } },
             "additionalProperties": false
           }
         },
@@ -2985,6 +3023,9 @@
         "registryId": {
           "type": "string"
         },
+        "operationalScope": {
+          "type": "string"
+        },
         "scopeId": {
           "type": "string"
         },
@@ -3015,6 +3056,7 @@
       },
       "required": [
         "registryId",
+        "operationalScope",
         "scopeId",
         "providerId",
         "configurationRevision",
@@ -3030,6 +3072,9 @@
       "type": "object",
       "properties": {
         "registryId": {
+          "type": "string"
+        },
+        "operationalScope": {
           "type": "string"
         },
         "scopeId": {
@@ -3084,6 +3129,7 @@
       },
       "required": [
         "registryId",
+        "operationalScope",
         "scopeId",
         "providerId",
         "configurationRevision",
@@ -3390,7 +3436,7 @@
         "disclosure"
       ],
       "properties": {
-        "step": { "$ref": "#/$defs/SetupStep" },
+        "step": { "$ref": "#/$defs/ApprovedSetupStep" },
         "id": {
           "type": "string"
         },

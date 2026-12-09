@@ -2,6 +2,7 @@
   "wraps": "../../lan.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "lan",
     "label": "Local network",
     "needs": "Needs a network address on this computer that other devices on the same network can reach. Traffic is not encrypted.",

@@ -2,6 +2,7 @@
   "wraps": "../../localhost-run.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "localhost-run",
     "label": "localhost.run trial",
     "needs": "Needs the ssh command on this computer and outbound internet access. No account is needed.",

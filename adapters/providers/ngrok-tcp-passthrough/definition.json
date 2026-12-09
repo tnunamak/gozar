@@ -1,6 +1,7 @@
 {
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "ngrok-tcp-passthrough",
     "label": "ngrok TCP passthrough",
     "needs": "Needs the optional ngrok SDK, saved auth token.",

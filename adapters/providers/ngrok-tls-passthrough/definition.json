@@ -1,6 +1,7 @@
 {
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "ngrok-tls-passthrough",
     "label": "ngrok TLS passthrough",
     "needs": "Needs the optional ngrok SDK, saved auth token, reserved domain and OpenSSL proof-certificate tool.",

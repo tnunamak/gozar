@@ -164,8 +164,8 @@ export type Observation<T> = { known: true; value: T } | { known: false; reason:
 export type Fact = { id: string; label: string; value: string | number | boolean | null; group: string;
   affectsConsent: boolean; source: string; asOf: string | null } &
   ({ known: true; reason?: string|null } | { known: false; reason: string });
-export type SetupConsentScope={kind:'setup';registryId:string;scopeId:string;providerId:string;configurationRevision:string;draftId:string|null;actionId:string;disclosureRevision:string;actionDigest:string;operation?:{id:string;revision:number}};
-export type RouteConsentScope={kind:'route';registryId:string;scopeId:string;providerId:string;configurationRevision:string;query:{usage:Usage;reach:Reach;transport:Properties['transport'];target:string;expectedOrigin:string|null};reviewHandle?:string;handleGeneration?:number};
+export type SetupConsentScope={kind:'setup';registryId:string;operationalScope:string;scopeId:string;providerId:string;configurationRevision:string;draftId:string|null;actionId:string;disclosureRevision:string;actionDigest:string;operation?:{id:string;revision:number}};
+export type RouteConsentScope={kind:'route';registryId:string;operationalScope:string;scopeId:string;providerId:string;configurationRevision:string;query:{usage:Usage;reach:Reach;transport:Properties['transport'];target:string;expectedOrigin:string|null};reviewHandle?:string;handleGeneration?:number};
 /** The actual typed canonical input. Setup includes the full trusted action, including artifact/effect disclosures. */
 /** The part of a setup action an approval covers: the action without its words (`label`, `help`, `instructions`, placeholders, `obtainUrl`, `person`, a permission's and an option's label). */
 export type ApprovedSetupAction=Omit<SafeSetupAction,'label'|'help'|'instructions'|'valueLabel'|'secretLabel'|'valuePlaceholder'|'obtainUrl'|'person'|'step'>&{

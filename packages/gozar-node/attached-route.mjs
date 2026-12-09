@@ -115,7 +115,7 @@ export async function redeemApproval(request, deps) {
   function requireCurrentConsent(configuration, detected) {
     const declared=completeProperties(adapter.properties(detected.facts),adapter.definition,query.usage.kind);
     const properties={...declared,proof:{...declared.proof,checks:checksFor(declared.proof.checks,{sse:query.requirements.protocols.includes('sse')})}};
-    const consentReview=routeConsentReview({registryId:deps.registryId,providerId:adapter.id,usage:query.usage,configuration,target:query.target,origin:query.origin,ownership,properties,
+    const consentReview=routeConsentReview({registryId:deps.registryId,adapter,providerId:adapter.id,usage:query.usage,configuration,target:query.target,origin:query.origin,ownership,properties,
       disclosure:{...adapter.definition.disclosure,revision:approval.disclosureRevision},facts:catalogFactsFor({adapter,facts:detected.facts})});
     if(approval.kind!=='route'||approval.consentFactsDigest!==consentReview.consentFactsDigest||grant.consentFactsDigest!==consentReview.consentFactsDigest)throw gozarError('consent_mismatch','Route consent changed; review the current candidate again');
     return consentReview;

@@ -2,6 +2,7 @@
   "wraps": "../../tunnl-gg.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "tunnl-gg",
     "label": "tunnl.gg trial",
     "needs": "Needs OpenSSH, outbound internet access, and an SSH key registered to a free tunnl.gg account for new installations.",

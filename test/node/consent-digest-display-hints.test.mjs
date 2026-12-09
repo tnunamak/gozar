@@ -1,22 +1,23 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {loadAdapters} from '../../packages/gozar-node/adapter-runtime.mjs';
 import {completeProperties,PORT_NOTE} from '../../packages/gozar-node/route-view.mjs';
+import {consentDisclosureRevision} from '../../packages/gozar-node/adopt-disclosure.mjs';
 import {routeConsentReview,setupConsentReview} from '../../packages/gozar-node/consent-facts.mjs';
 import {WORD_FIELDS,actionDigest} from '../../packages/gozar-node/setup-approval.mjs';
 
 const review=(adapter,kind,properties)=>routeConsentReview({registryId:'registry',providerId:adapter.id,usage:{kind},
  configuration:{revision:'r1',scopeId:'scope'},target:'http://127.0.0.1:3000',origin:null,ownership:'gozar-owned',properties,disclosure:{...adapter.definition.disclosure},facts:[]});
 
-test('a route approved before the port hints existed keeps its approval digest',async()=>{
- // Pinned from `main` (251d5e1), where an address carried no `portInAddress` or `portNote`. consent-v1 is an encoding contract:
- // a change to this value means every approval made before it is asked for again.
+test('the port hints never move an approval digest',async()=>{
+ // Pinned at this release. A route's approval holds its operational scope where `main` held the registry identity, so every digest
+ // moved once with this release (see the CHANGELOG); the address hints must not move it again. consent-v1 is an encoding contract.
  const properties={reach:'public',transport:'https',traffic:{tlsTermination:'provider',providerCanReadPayload:true,readers:['provider'],metadataVisibleTo:['provider'],evidenceRef:null},
   address:{stability:'durable',scope:'owner-managed',conditions:[],ports:null},cost:{kind:'free',summary:'Free'},lifetimes:['durable'],supervision:'host-supervised',
   protocols:{sse:true,streamableHttp:true,oauthDcr:false}};
  const adapter={id:'example',definition:{disclosure:{revision:'d1',text:'Publish.'}}};
  const base=routeConsentReview({registryId:'reg',providerId:'example',usage:{kind:'durable'},configuration:{revision:'r1',scopeId:'s1'},target:'http://127.0.0.1:3000',
   origin:'https://app.example',ownership:'gozar-owned',properties,disclosure:adapter.definition.disclosure,facts:[]});
- assert.equal(base.consentFactsDigest,'consent-v1:daf30a113d9033d7d940adc5596f54b8f0d8e669d8f8394107b62dd5bedbb537');
+ assert.equal(base.consentFactsDigest,'consent-v1:e831f2619da1face2217fc5387eff1873d153b19ae0a54af1908eb44346b3b14');
  const withHints=routeConsentReview({registryId:'reg',providerId:'example',usage:{kind:'durable'},configuration:{revision:'r1',scopeId:'s1'},target:'http://127.0.0.1:3000',
   origin:'https://app.example',ownership:'gozar-owned',properties:{...properties,address:{...properties.address,portInAddress:true,portNote:PORT_NOTE}},disclosure:adapter.definition.disclosure,facts:[]});
  assert.equal(withHints.consentFactsDigest,base.consentFactsDigest);
@@ -158,4 +159,37 @@ test('a command, a program, a connection or a scope named in a sentence is also 
    for (const match of text.matchAll(/\b(sudo [a-z-]+(?: [^\s.]+)*)/g)) assert.ok(action.command?.join(' ').startsWith(match[1].split(' ').slice(0, 3).join(' ')) || /administrator|local-user/.test(text), key);
   }
  }
+});
+
+// The route review as `currentRouteReview` builds it, from a definition's own facts.
+const reviewWithFacts = (adapter, kind, facts) => {
+ const properties = completeProperties(adapter.definition.capabilities, adapter.definition, kind);
+ const definition = { ...adapter.definition, facts };
+ const disclosure = { ...definition.disclosure, revision: consentDisclosureRevision(definition) };
+ return routeConsentReview({ registryId: 'registry', providerId: adapter.id, usage: { kind }, configuration: { revision: 'r1', scopeId: 'scope' },
+  target: 'http://127.0.0.1:3000', origin: null, ownership: 'gozar-owned', properties, disclosure, facts });
+};
+
+test('rewording a fact label leaves every built-in route digest alone, and changing a fact value moves it', async () => {
+ let relabeled = 0, moved = 0;
+ for (const adapter of await loadAdapters()) for (const kind of adapter.definition.supportedKinds) {
+  const facts = adapter.definition.facts ?? [];
+  const where = adapter.id + ' ' + kind;
+  const base = reviewWithFacts(adapter, kind, facts);
+  const reworded = facts.map(fact => ({ ...fact, label: 'Reworded: ' + fact.label }));
+  const after = reviewWithFacts(adapter, kind, reworded);
+  assert.equal(after.consentFactsDigest, base.consentFactsDigest, where + ' label');
+  assert.equal(after.canonicalInput.typedDisclosures.disclosure.revision, base.canonicalInput.typedDisclosures.disclosure.revision, where + ' disclosure revision');
+  // The label is still there for an app to show.
+  assert.deepEqual(after.canonicalInput.facts.map(row => row.label).sort(), facts.filter(fact => fact.affectsConsent).map(fact => 'Reworded: ' + fact.label).sort());
+  relabeled += facts.filter(fact => fact.affectsConsent).length;
+  for (const [index, fact] of facts.entries()) {
+   const edited = facts.map((other, at) => at === index ? { ...other, known: true, value: other.known && typeof other.value === 'string' ? other.value + ' changed' : other.known && typeof other.value === 'number' ? other.value + 1
+    : other.known && typeof other.value === 'boolean' ? !other.value : 'changed', reason: undefined } : other).map(other => other.reason === undefined ? (({ reason, ...rest }) => rest)(other) : other);
+   const digest = reviewWithFacts(adapter, kind, edited).consentFactsDigest;
+   if (fact.affectsConsent) { assert.notEqual(digest, base.consentFactsDigest, where + ' value of ' + fact.id); moved++; }
+   else assert.equal(digest, base.consentFactsDigest, where + ' ' + fact.id + ' does not affect consent');
+  }
+ }
+ assert.ok(relabeled > 0 && moved > 0, 'the built-in ways declare facts that affect consent');
 });

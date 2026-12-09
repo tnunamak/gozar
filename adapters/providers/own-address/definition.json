@@ -2,6 +2,7 @@
   "wraps": "../../own-address.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "own-address",
     "label": "Your own HTTPS address",
     "needs": "Needs an HTTPS address that you run yourself and that forwards to this service.",

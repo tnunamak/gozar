@@ -2,6 +2,7 @@
   "wraps": "../../ngrok-https-edge.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "ngrok-https-edge",
     "label": "ngrok HTTPS edge",
     "needs": "Needs an ngrok agent authtoken and the assigned development or an already permitted reserved domain.",

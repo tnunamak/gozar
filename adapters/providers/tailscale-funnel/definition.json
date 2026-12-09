@@ -2,6 +2,7 @@
   "wraps": "../../tailscale-funnel.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "tailscale-funnel",
     "label": "Tailscale Funnel",
     "needs": "Needs Tailscale installed and signed in on this computer, with Funnel allowed on your tailnet and port 443, 8443 or 10000 free.",

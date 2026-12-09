@@ -666,6 +666,7 @@
               }
             },
             "registryId": "registry-synthetic-1",
+            "operationalScope": "operational-v1:synthetic-1",
             "scopeId": "scope-synthetic-1"
           },
           "consentFactsDigest": "consent-v1:fd89d64637aa75d369afdf1feef7a94f0b671a7e43dad14e063032361a52e5c9",
@@ -862,6 +863,7 @@
               }
             },
             "registryId": "registry-synthetic-1",
+            "operationalScope": "operational-v1:synthetic-1",
             "scopeId": "scope-synthetic-1"
           },
           "consentFactsDigest": "consent-v1:b537950474ff35b2240fec89e6b7a41a6a03eadc5e08b5df0fac10f9cbdef06c",
@@ -1055,6 +1057,7 @@
               }
             },
             "registryId": "registry-synthetic-1",
+            "operationalScope": "operational-v1:synthetic-1",
             "scopeId": "scope-synthetic-1"
           },
           "consentFactsDigest": "consent-v1:1e85f4c24f35410a321009e9e5d930534ac574246f68280f5c20e4180ea722ad",
@@ -1266,6 +1269,7 @@
               }
             },
             "registryId": "registry-synthetic-1",
+            "operationalScope": "operational-v1:synthetic-1",
             "scopeId": "scope-synthetic-1"
           },
           "consentFactsDigest": "consent-v1:65758a2e0ea83b77ced769dff36c65272f0c10af507ef055f217651f1cb9ba95",
@@ -1453,6 +1457,7 @@
               }
             },
             "registryId": "registry-synthetic-1",
+            "operationalScope": "operational-v1:synthetic-1",
             "scopeId": "scope-synthetic-1"
           },
           "consentFactsDigest": "consent-v1:50b15d0fad44e30a670e5ae6d9582b8dd6d8355d881cdcaf21e598e5111a638d",
@@ -1640,6 +1645,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:201d0217a47beb55c0159c73f905c230b4a2dc67561ea806ed21caab71a8b84b",
@@ -1828,6 +1834,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:b537950474ff35b2240fec89e6b7a41a6a03eadc5e08b5df0fac10f9cbdef06c",
@@ -2016,6 +2023,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:1e85f4c24f35410a321009e9e5d930534ac574246f68280f5c20e4180ea722ad",
@@ -2222,6 +2230,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:65758a2e0ea83b77ced769dff36c65272f0c10af507ef055f217651f1cb9ba95",
@@ -2404,6 +2413,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:50b15d0fad44e30a670e5ae6d9582b8dd6d8355d881cdcaf21e598e5111a638d",
@@ -5243,6 +5253,7 @@
               }
             },
             "registryId": "registry-synthetic-1",
+            "operationalScope": "operational-v1:synthetic-1",
             "scopeId": "scope-synthetic-1"
           },
           "consentFactsDigest": "consent-v1:fd89d64637aa75d369afdf1feef7a94f0b671a7e43dad14e063032361a52e5c9",
@@ -5657,6 +5668,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:201d0217a47beb55c0159c73f905c230b4a2dc67561ea806ed21caab71a8b84b",
@@ -5845,6 +5857,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:b537950474ff35b2240fec89e6b7a41a6a03eadc5e08b5df0fac10f9cbdef06c",
@@ -6033,6 +6046,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:1e85f4c24f35410a321009e9e5d930534ac574246f68280f5c20e4180ea722ad",
@@ -6239,6 +6253,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:65758a2e0ea83b77ced769dff36c65272f0c10af507ef055f217651f1cb9ba95",
@@ -6421,6 +6436,7 @@
                   }
                 },
                 "registryId": "registry-synthetic-1",
+                "operationalScope": "operational-v1:synthetic-1",
                 "scopeId": "scope-synthetic-1"
               },
               "consentFactsDigest": "consent-v1:50b15d0fad44e30a670e5ae6d9582b8dd6d8355d881cdcaf21e598e5111a638d",
