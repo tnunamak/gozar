@@ -9,6 +9,7 @@
 //   - Every call is appended to the state's `calls`, so a test can prove which ports were ever asked for.
 //
 // Nothing here talks to a network, a real tailscaled or a credential file.
+import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -65,7 +66,8 @@ export async function installFakeTailscale(directory, { config = {}, lingerMs = 
   await writeFile(join(bin, 'tailscale'), script(statePath));
   await chmod(join(bin, 'tailscale'), 0o755);
   const read = async () => JSON.parse(await readFile(statePath, 'utf8'));
-  return { bin, read, update: async edit => { const current = await read(); edit(current); await writeFile(statePath + '.edit', JSON.stringify(current)); await rename(statePath + '.edit', statePath); },
+  // Each edit writes its own temporary file, like the fake's own save, so two overlapping edits never share one.
+  return { bin, read, update: async edit => { const current = await read(); edit(current); const temp = `${statePath}.edit.${process.pid}.${randomUUID()}`; await writeFile(temp, JSON.stringify(current)); await rename(temp, statePath); },
     /** The ports `funnel` was ever asked to serve. */
     funnelPorts: async () => (await read()).calls.filter(call => call[0] === 'funnel').map(call => Number(call.find(arg => arg.startsWith('--https=')).slice(8))) };
 }
