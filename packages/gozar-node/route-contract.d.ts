@@ -393,6 +393,12 @@ export type ExposeRequest = Query & {
   usage: { kind: 'session'; lifetimeMs: number } | { kind: 'attached' };
   approval: Approval;
   /**
+   * A session ends with its owner too: the calling process holds the same lease an attached route has
+   * (5 s beat; the route is removed after 20 s of owner absence, counted while the machine is awake).
+   * Default false: a session runs for its lifetime alone. An attached route always holds the lease.
+   */
+  ownerLease?: boolean;
+  /**
    * Matching operation replay never reallocates. Verified waits for live readiness;
    * retained failure/creator-loss evidence and confirmed Stop remain recovery reads.
    * Internal replay delays and status IO share a deadline; expiry is provider_unavailable

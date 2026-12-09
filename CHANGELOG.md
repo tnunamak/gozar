@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A session can end with the app that opened it.** `expose` takes `ownerLease: true` for a session: the app then holds the same lease an attached route has, and the route is removed about 20 s after the app stops beating. Without it, a session runs for its lifetime as before.
+- **An app that restarts can keep its route.** `adoptRouteLease({ home, handle })` resumes the lease of an attached route, or of a session opened with `ownerLease: true`, while its controller still holds it. It refuses a route that was released, whose lease expired, whose controller is gone, or that was held on another boot.
+- **A sleeping computer does not count as an absent app.** The lease counts only time the machine is awake on the same boot. After a sleep or a clock change, a route reads `unverified` until it passes a new check.
+- **A route ends cleanly with a restart.** After the computer restarts, status for a route that was running reads `released`, or `lost` while its cleanup is still owed, at once. Closing it finishes that cleanup without touching any process that started after the restart.
+- **Helper processes end with their route's controller.** Every helper a controller starts exits within 5 s of the controller's exit, however the controller ended. A controller stopped by a signal removes its route first.
+
 ## 0.5.12
 
 ### Added

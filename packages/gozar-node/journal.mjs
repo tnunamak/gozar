@@ -2,6 +2,7 @@ import { mkdir, open, rename, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { processIdentity } from './process-identity.mjs';
+import { bootEnded } from './lease-clock.mjs';
 
 // Commit one complete record, then sync the directory before acknowledging durability.
 export async function atomicWrite(path, value) {
@@ -49,7 +50,8 @@ export class Journal {
 
 export { processIdentity };
 
-export async function attributable(resource, sessionId) {
-  return resource?.sessionId === sessionId && typeof resource.nonce === 'string' &&
-    resource.startIdentity && await processIdentity(resource.pid) === resource.startIdentity;
+/** Whether `resource` is still the running process this session started. One recorded on an earlier boot ended with it. */
+export async function attributable(resource, sessionId, bootId) {
+  return resource?.sessionId === sessionId && typeof resource.nonce === 'string' && !!resource.startIdentity &&
+    !await bootEnded(resource.bootId, bootId) && await processIdentity(resource.pid) === resource.startIdentity;
 }
