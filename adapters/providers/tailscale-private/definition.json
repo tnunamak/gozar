@@ -17,7 +17,7 @@
     },
     "person": {
       "title": "Tailscale · my devices only",
-      "line": "Free. Needs the Tailscale app on your phone and computer.",
+      "line": "Only devices signed in to your Tailscale network can reach it.",
       "sentenceName": "Tailscale",
       "reader": "Tailscale"
     },

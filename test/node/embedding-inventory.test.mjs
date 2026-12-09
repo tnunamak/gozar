@@ -231,7 +231,7 @@ const approvedWayCopy = {
   "title": "Tailscale · public address",
   "line": "Free account. Keeps the same address.",
   "sentenceName": "Tailscale",
-  "reader": "Tailscale"
+  "reader": "Only this computer"
  },
  "own-address": {
   "title": "Your own address",
@@ -247,7 +247,7 @@ const approvedWayCopy = {
  },
  "ngrok-https-edge": {
   "title": "ngrok",
-  "line": "Free. Needs an ngrok account. ngrok shows its own warning page before your sign-in page.",
+  "line": "Needs an ngrok account. Check your plan for cost. ngrok shows its own warning page before your sign-in page.",
   "sentenceName": "ngrok",
   "reader": "ngrok"
  },
@@ -259,7 +259,7 @@ const approvedWayCopy = {
  },
  "tailscale-private": {
   "title": "Tailscale · my devices only",
-  "line": "Free. Needs the Tailscale app on your phone and computer.",
+  "line": "Only devices signed in to your Tailscale network can reach it.",
   "sentenceName": "Tailscale",
   "reader": "Tailscale"
  },
@@ -300,6 +300,9 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
   Object.fromEntries(Object.entries(row.person).map(([field, observation]) => [field, observation.value]))])), approvedWayCopy);
  const unavailable={};
  for(const row of providers) {
+  // "Free" is a claim about cost, so it needs a cost the way declares as free; an unknown cost says so.
+  const cost=adapters.find(adapter=>adapter.id===row.providerId).definition.capabilities.cost.kind;
+  if(/\bfree\b/i.test(row.person.line.value)) assert.equal(cost,'free',row.providerId+' says free');
   for(const field of ['title','line','sentenceName','reader']) {
    assert.equal(row.person?.[field]?.known,true,row.providerId+' '+field);
    assert.ok(row.person[field].value.trim());

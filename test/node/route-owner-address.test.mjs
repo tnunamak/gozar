@@ -191,9 +191,9 @@ test('checkValue holds each format to its rule', () => {
   assert.equal(checkValue('https-origin', 'https://a.example.test:8443'), 'https://a.example.test:8443');
   assert.equal(checkValue('https-origin', 'http://a.example.test'), null);
   assert.equal(checkValue('domain', 'one.example.ngrok.app'), 'one.example.ngrok.app');
-  for (const address of ['https://one.example.ngrok.app', ' one.example.ngrok.app/path ', 'http://ONE.example.ngrok.app/path?q=1#part'])
+  for (const address of ['https://one.example.ngrok.app', ' ONE.example.ngrok.app ', 'http://ONE.example.ngrok.app/path?q=1#part'])
     assert.equal(checkValue('domain', address), 'one.example.ngrok.app');
-  for (const address of ['https://user@one.example.ngrok.app/path', 'https://one.example.ngrok.app:443/path', 'ftp://one.example.ngrok.app/path'])
+  for (const address of ['one.example.ngrok.app/path', 'one.example.ngrok.app?q=1', 'one.example.ngrok.app#part', 'one.example.ngrok.app:8443', 'https://user@one.example.ngrok.app/path', 'https://one.example.ngrok.app:443/path', 'ftp://one.example.ngrok.app/path'])
     assert.equal(checkValue('domain', address), null);
   assert.equal(checkValue('domain', 'localhost'), null);
   assert.equal(checkValue('text', ' note '), 'note');

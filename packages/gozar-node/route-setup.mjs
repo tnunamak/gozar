@@ -19,8 +19,10 @@ export function checkValue(format, value) {
   if (typeof value !== 'string') return null;
   const text = value.trim();
   if (format === 'domain') {
-    // Validate the authority itself so URL parsing cannot hide a port or credentials.
-    const domain = text.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0].toLowerCase();
+    // Validate the authority itself so URL parsing cannot hide a port or credentials. A pasted address (with a scheme) may
+    // carry a path, query or fragment, which is dropped; a bare name is the domain and nothing else.
+    const scheme = /^https?:\/\//i.test(text);
+    const domain = (scheme ? text.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0] : text).toLowerCase();
     return domainPattern.test(domain) ? domain : null;
   }
   if (format === 'text') return text.length > 0 && text.length <= 1024 && !text.includes('\0') ? text : null;

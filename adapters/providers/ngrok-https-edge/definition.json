@@ -7,7 +7,7 @@
     "needs": "Needs an ngrok agent authtoken and the assigned development or an already permitted reserved domain.",
     "person": {
       "title": "ngrok",
-      "line": "Free. Needs an ngrok account. ngrok shows its own warning page before your sign-in page.",
+      "line": "Needs an ngrok account. Check your plan for cost. ngrok shows its own warning page before your sign-in page.",
       "sentenceName": "ngrok",
       "reader": "ngrok"
     },

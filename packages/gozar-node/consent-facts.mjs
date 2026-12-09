@@ -52,12 +52,15 @@ export function consentReview({ scope, typedDisclosures, facts }) {
 
 // Keep the selected fields explicit: observations and polling dates do not grant authority.
 export function routeConsentReview({ registryId, providerId, usage, configuration, target, origin, ownership, properties, disclosure, facts }) {
+  // `portInAddress` and `portNote` are display hints written for an app to show; they grant nothing. Leaving them out
+  // keeps a route approved before they existed verified: its approved digest is the one computed today.
+  const { portInAddress, portNote, ...address } = properties.address;
   const cost = canonicalConsentValue(properties.cost);
   if (validateShape('Cost', cost).length) return invalid();
   return consentReview({ scope: { kind: 'route', registryId, providerId, configurationRevision: configuration.revision,
     scopeId: configuration.scopeId, query: { usage, reach: properties.reach, transport: properties.transport, target, expectedOrigin: origin ?? null } },
   typedDisclosures: { ownership, reach: properties.reach, transport: properties.transport, traffic: properties.traffic,
-    address: properties.address, cost, lifetimes: properties.lifetimes,
+    address, cost, lifetimes: properties.lifetimes,
     supervision: properties.supervision, protocols: properties.protocols, disclosure },
     facts });
 }
@@ -71,10 +74,13 @@ export function safeSetupAction(action) {
 export const needsSetupOperation = action => !!action?.step;
 
 export function setupConsentReview({ registryId, providerId, configuration, draftId = null, action, facts, operation }) {
+  // `person` is the wording an app shows beside the action, and `obtainUrl` is the page it points to for a value. Neither grants
+  // anything, so rewording them never asks anyone to approve the action again.
+  const { person, obtainUrl, ...approved } = safeSetupAction(action);
   return consentReview({ scope: { kind: 'setup', registryId, scopeId: configuration.scopeId, providerId,
     configurationRevision: configuration.revision, draftId, actionId: action.id,
     disclosureRevision: action.disclosure.revision, actionDigest: action.digest, ...(operation && {operation}) },
-    typedDisclosures: { action: safeSetupAction(action) }, facts });
+    typedDisclosures: { action: approved }, facts });
 }
 
 /** Display exactly the redacted authority-bearing values; timestamps carry no approval. */

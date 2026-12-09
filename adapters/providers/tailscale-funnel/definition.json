@@ -19,7 +19,7 @@
       "title": "Tailscale · public address",
       "line": "Free account. Keeps the same address.",
       "sentenceName": "Tailscale",
-      "reader": "Tailscale"
+      "reader": "Only this computer"
     },
     "setupCopy": {
       "tailscale-setup": {
