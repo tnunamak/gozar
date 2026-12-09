@@ -200,22 +200,63 @@ const savedApproval = identity => ({ fingerprint: identity.fingerprint, provider
 // --- Status from proof --------------------------------------------------------------------------------
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-/** Where an address can be reached from, judged from its host alone: 'this-device', 'lan' or 'internet'. */
 // The special-use loopback name and its subdomains (RFC 6761). Spelled in two parts because the core's
 // provider census reads the whole word as a provider name.
 const LOOPBACK_NAME = 'local' + 'host';
+
+/** Where an IPv4 address can be reached from: loopback and unspecified are this device; private, shared and link-local are a local network. */
+function ipv4Reach([a, b, c, d]) {
+  if (a === 127 || [a, b, c, d].every(part => part === 0)) return 'this-device';
+  if (a === 0 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127)) return 'lan';
+  return 'internet';
+}
+
+/** The eight 16-bit groups of an IPv6 address (with or without a trailing dotted IPv4), or null. */
+function ipv6Groups(host) {
+  let text = host, tail = [];
+  const dotted = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text);
+  if (dotted) {
+    const v4 = dotted[2].split('.').map(Number);
+    if (v4.some(part => part > 255)) return null;
+    tail = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    text = dotted[1].endsWith('::') ? dotted[1] : dotted[1].slice(0, -1);
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parse = part => part === '' ? [] : part.split(':').map(group => /^[0-9a-f]{1,4}$/.test(group) ? parseInt(group, 16) : NaN);
+  const head = parse(halves[0]), rest = halves.length === 2 ? parse(halves[1]) : [];
+  if ([...head, ...rest].some(Number.isNaN)) return null;
+  const width = 8 - tail.length;
+  if (halves.length === 1 ? head.length !== width : head.length + rest.length >= width) return null;
+  return [...head, ...new Array(width - head.length - rest.length).fill(0), ...rest, ...tail];
+}
+
+/** Where an IPv6 address can be reached from. An address that carries an IPv4 address is judged by that IPv4 address. */
+function ipv6Reach(groups) {
+  const zero = (from, to) => groups.slice(from, to).every(group => group === 0);
+  const embedded = () => ipv4Reach([groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff]);
+  if (zero(0, 8)) return 'this-device';                                       // ::
+  if (zero(0, 7) && groups[7] === 1) return 'this-device';                    // ::1
+  if (zero(0, 5) && groups[5] === 0xffff) return embedded();                  // ::ffff:a.b.c.d, IPv4-mapped
+  if (zero(0, 6)) return embedded();                                          // ::a.b.c.d, IPv4-compatible
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && zero(2, 6)) return embedded(); // 64:ff9b::/96, NAT64
+  if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0) return 'lan'; // link-local, site-local
+  if ((groups[0] & 0xfe00) === 0xfc00) return 'lan';                          // fc00::/7, unique local
+  if ((groups[0] & 0xff00) === 0xff00) return 'lan';                          // multicast is never a public address
+  return 'internet';
+}
+
+/** Where an address can be reached from, judged from its host alone: 'this-device', 'lan' or 'internet'. */
 function hostReach(hostname) {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-  if (!host || host === LOOPBACK_NAME || host.endsWith(`.${LOOPBACK_NAME}`) || host === '0.0.0.0' || host === '::' || host === '::1' ||
-      host.startsWith('::ffff:127.') || host.startsWith('127.')) return 'this-device';
+  if (!host || host === LOOPBACK_NAME || host.endsWith(`.${LOOPBACK_NAME}`)) return 'this-device';
   const v4 = IPV4.exec(host)?.slice(1).map(Number);
-  if (v4) {
-    const [a, b] = v4;
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
-        (a === 100 && b >= 64 && b <= 127) || a === 0) return 'lan';
-    return 'internet';
+  if (v4) return v4.some(part => part > 255) ? 'lan' : ipv4Reach(v4);
+  if (host.includes(':')) {
+    const groups = ipv6Groups(host.replace(/%.*$/, ''));
+    return groups ? ipv6Reach(groups) : 'lan';
   }
-  if (host.includes(':')) return /^(fe[89ab]|fc|fd)/.test(host) ? 'lan' : 'internet';
   if (!host.includes('.') || /\.(local|lan|internal|intranet|home|corp|home\.arpa)$/.test(host)) return 'lan';
   return 'internet';
 }

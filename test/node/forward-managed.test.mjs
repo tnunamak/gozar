@@ -231,6 +231,14 @@ for (const [label, url, vantage] of [
   ['a loopback address', 'https://127.0.0.1:8443', 'public'],
   ['a localhost name', 'https://app.localhost', 'public'],
   ['a local network address', 'https://192.168.1.20', 'public'],
+  // The URL parser writes these as [::ffff:7f00:1] and [::ffff:a00:1]: still this computer and a local network.
+  ['an IPv4-mapped loopback address', 'https://[::ffff:127.0.0.1]:8443', 'public'],
+  ['an IPv4-mapped private address', 'https://[::ffff:10.0.0.1]', 'public'],
+  ['an IPv4-compatible loopback address', 'https://[::127.0.0.1]', 'public'],
+  ['a NAT64 address of a private host', 'https://[64:ff9b::192.168.1.20]', 'public'],
+  ['the IPv6 loopback address', 'https://[::1]', 'public'],
+  ['an IPv6 unique local address', 'https://[fd12:3456::1]', 'public'],
+  ['an IPv6 link-local address', 'https://[fe80::1]', 'public'],
   ['a check that never ran', 'https://one.fixture.example', 'none'],
 ]) test(`the snapshot never says on for ${label}`, async t => {
   const s = await scripted(t, { url });
@@ -245,6 +253,18 @@ for (const [label, url, vantage] of [
   assert.equal(after.error?.code, 'provider_unavailable', JSON.stringify(after));
   assert.equal(after.address, null);
   assert.equal(s.w.routes.size, 0, 'removed');
+  await route.stop();
+});
+
+// Written as the URL parser writes them, as a provider's origin is recorded: [::ffff:808:808] is 8.8.8.8.
+for (const url of ['https://[::ffff:808:808]', 'https://[2606:4700::1111]']) test(`a public IPv6 address, ${url}, turns on as an internet address`, async t => {
+  const s = await scripted(t, { url });
+  const route = s.start();
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const on = await until(route, x => x.status === 'on' || x.status === 'off', 5000);
+  assert.equal(on?.status, 'on', JSON.stringify(route.snapshot()));
+  assert.deepEqual([on.address.url, on.address.reach], [url, 'internet']);
   await route.stop();
 });
 
@@ -875,7 +895,8 @@ test('a chosen way is the one used, even when another ranks first', async t => {
 });
 
 test('on a local network: plain HTTP to a private address turns on; this computer\'s own address never does', async t => {
-  for (const [url, expected] of [['http://192.168.1.20:8080', 'on'], ['http://127.0.0.1:8080', 'off']]) {
+  for (const [url, expected] of [['http://192.168.1.20:8080', 'on'], ['http://127.0.0.1:8080', 'off'],
+    ['http://[::ffff:7f00:1]:8080', 'off']]) {
     const s = await scripted(t, { url });
     s.w.vantage = 'lan';
     s.w.rows = rowsOf(s, WAYS());
