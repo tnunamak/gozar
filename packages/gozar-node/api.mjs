@@ -4,17 +4,26 @@ import { defaultHome } from './default-home.mjs';
 import { gozarError } from './error-normalizer.mjs';
 
 import { createRouteApi } from './route-api.mjs';
+import { createForward, readExposure, mayTreatAsLocal, classifyIngress } from './forward.mjs';
 
 // The route API: by requirement, never by provider. See route-contract.d.ts.
 const routes = createRouteApi();
 // `forward` is bound to one configured route API, so its registry, secret backend, host capabilities, identity and
-// origin-acknowledgment hook are the ones every other call on that API uses. The managed-forward engine loads and is
-// constructed on the first call: importing this module or creating a factory starts no provider and touches no disk.
+// origin-acknowledgment hook are the ones every other call on that API uses. The managed-forward engine is
+// constructed on each call: importing this module or creating a factory starts no provider and touches no disk.
+// `forward.start` returns the managed route at once; `await forward(request)` is the 0.5 first-result promise.
 function bindForward(api, forwardHome) {
-  return async (...request) => {
-    const { createForward } = await import('./forward.mjs');
-    return createForward(api, { home: forwardHome ?? defaultHome() })(...request);
-  };
+  const engine = () => createForward(api, { home: forwardHome ?? defaultHome() });
+  const forward = async (...request) => engine()(...request);
+  forward.start = request => engine().start(request);
+  forward.settle = request => engine().settle(request);
+  forward.plan = request => engine().plan(request);
+  forward.plan.diagnostics = request => engine().plan.diagnostics(request);
+  return forward;
+}
+/** `exposure({ app, owner? })`: may any route of this app be reachable now, read from the persisted records alone. */
+function bindExposure(api, forwardHome) {
+  return async (request = {}) => readExposure(api, { ...request, home: forwardHome ?? defaultHome() });
 }
 /**
  * Load a trusted provider registry. Modules execute with the host process authority. `forwardHome` is where `forward` keeps its
@@ -24,10 +33,27 @@ export function createGozar({ forwardHome, manifest, root, secretBackend, hostCa
   if (forwardHome !== undefined && (typeof forwardHome !== 'string' || !isAbsolute(forwardHome)))
     throw gozarError('invalid_input', 'forwardHome must be an absolute path');
   const api = createRouteApi({ manifest, root, secretBackend, hostCapabilities, identity, acknowledgeOrigin, originAckTimeoutMs, runtimeModules, detectionTtlMs, registryLineage, socketDirectory });
-  return { ...api, forward: bindForward(api, forwardHome) };
+  const bound = bindForward(api, forwardHome);
+  return { ...api, forward: bound, plan: bound.plan, settle: bound.settle, exposure: bindExposure(api, forwardHome) };
 }
 /** Publish an existing loopback listener as a managed public HTTPS route, using the bundled providers and the default Gozar home. */
 export const forward = bindForward(routes, undefined);
+/** `plan({ app, port, needs, protection, owner?, policy? })`: the ways to reach this app now, recommended first. Read-only. */
+export const plan = forward.plan;
+/**
+ * `settle({ app, owner? })`: finish what a stopped or interrupted route of this app still owes (a stop cut short,
+ * an unconfirmed removal), even with the route turned off. Starts nothing; resolves with the snapshot.
+ */
+export const settle = forward.settle;
+/** May any route of this app be reachable now, from the persisted records of the default Gozar home. */
+export const exposure = bindExposure(routes, undefined);
+/** True only for a request that came through no route while nothing of the app is exposed. */
+export { mayTreatAsLocal };
+/**
+ * `ingress(req)`: did this request reach the app through one of this process's routes? { through: 'route',
+ * routeKey } | { through: 'not-a-route' } | { through: 'unknown' }; 'unknown' when Gozar cannot tell.
+ */
+export const ingress = classifyIngress;
 export const { catalogRoutes, inspectLegacyRoute, ensureRoute, adoptRoute, routeStatus, closeRoute, suspendRoute, watchRoutes,
   getRoutePreferences, setRoutePreferences, runSetupAction, readSetupOperation, cancelSetupOperation, resolveClientAddress, listProviders, storeSecret, discardSecret,
   beginConfigurationDraft,commitConfigurationDraft,discardConfigurationDraft,discardEarlierConfigurationDraft,readConfigurationDraft,clearConfigurationInput,reviewRouteConsent,approveRouteConsent,listRoutes } = routes;

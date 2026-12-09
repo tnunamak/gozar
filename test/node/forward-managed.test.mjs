@@ -1,0 +1,1242 @@
+// The managed route behind `forward.start` (packages/gozar-node/forward.mjs): its snapshot, its persisted steps and
+// their resumption across a restart, approval reasons, owner passthrough and adoption. Real-SDK cases use the shipped
+// testing fakes through the configured route API; stand-in cases script the SDK's answers to reach states the fakes
+// cannot (a setup that reports complete while it still offers a step, an expiring proof, a locked secret store).
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { fakeRegistry, fakeReadContext, createRouteApi as createTestingRouteApi } from '../../packages/gozar-node/testing.mjs';
+import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
+import { stopController } from '../../packages/gozar-node/controller-start.mjs';
+import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
+import { createForward, exposureOf, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
+import { steppedRegistry, candidate, setupAction, routeView } from './forward-managed-fixture.mjs';
+
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(check, ms = 8000, step = 20) {
+  const end = Date.now() + ms;
+  for (;;) { const value = await check(); if (value) return value; if (Date.now() > end) return null; await sleep(step); }
+}
+
+async function scratch(t) {
+  await mkdir(join(homedir(), '.tmp'), { recursive: true });
+  const home = await mkdtemp(join(homedir(), '.tmp', 'gozar-managed-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  return home;
+}
+
+async function loopbackApp(t) {
+  const app = http.createServer((req, res) => res.end('fixture-app'));
+  await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { app.closeAllConnections?.(); app.close(resolve); }));
+  return app.address().port;
+}
+
+async function killAndWait(child) {
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill('SIGKILL');
+    await exited;
+  }
+}
+
+/** A real configured route API over a stepped-setup durable fake, under one scratch home. */
+async function steppedWorld(t, { id = 'fw-stepped' } = {}) {
+  const home = await scratch(t);
+  const registry = await steppedRegistry({ id, dir: join(home, 'registry') });
+  const port = await loopbackApp(t);
+  const previous = process.env.GOZAR_HOME;
+  process.env.GOZAR_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
+  const api = () => createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }) });
+  return { home, port, id, registry, api };
+}
+
+/** A child process that runs the 0.5 forward until it parks on the second setup step, then waits to be killed. */
+function parkedChild(t, w, { start = false } = {}) {
+  const source = `
+import { createRouteApi, fakeReadContext } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'packages/gozar-node/testing.mjs')).href)};
+import { createForward } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'packages/gozar-node/forward.mjs')).href)};
+const api = createRouteApi({ manifest: ${JSON.stringify(w.registry.manifest)}, root: ${JSON.stringify(w.registry.root)}, readContext: fakeReadContext({ home: ${JSON.stringify(w.home)} }) });
+const forward = createForward(api, { home: ${JSON.stringify(w.home)} });
+let route = await forward({ app: 'faravan', port: ${w.port} });
+if (route.needsAction?.step !== 'stepped-entry') throw new Error('first step ' + JSON.stringify(route.needsAction));
+route = await route.resume({ approve: true });
+process.stdout.write('PARKED ' + route.needsAction?.step + '\\n');
+await new Promise(() => {});
+`;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', source],
+    { cwd: repoRoot, env: { ...process.env, GOZAR_HOME: w.home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => killAndWait(child));
+  let out = '', err = '';
+  child.stdout.on('data', b => { out += String(b); });
+  child.stderr.on('data', b => { err += String(b); });
+  return { child, parked: () => waitFor(() => out.includes('PARKED') ? out.trim() : null, 30000, 50), err: () => err };
+}
+
+// --- The premise: a setup operation survives its manager and continues from a fresh process ----------------
+
+test('a setup operation started by one manager is read back and continued by a fresh API after that manager dies', async t => {
+  const w = await steppedWorld(t);
+  const child = parkedChild(t, w);
+  assert.equal(await child.parked(), 'PARKED stepped-confirm', `the child parked on the second step: ${child.err()}`);
+  await killAndWait(child.child);
+  assert.deepEqual(await w.registry.executed(), ['stepped-entry'], 'exactly the first step ran');
+  const record = await openForwardState({ home: w.home, app: 'faravan' }).read();
+  assert.ok(record.run.setup?.operationId, 'the dead manager left its setup reference');
+  const api = w.api();
+  const ref = { home: w.home, owner: 'forward:faravan', providerId: w.id, operationId: record.run.setup.operationId };
+  const view = await api.readSetupOperation(ref);
+  assert.equal(view.state, 'authorization-required');
+  assert.equal(view.nextAction.id, 'stepped-confirm', 'the next step is offered again from the persisted operation');
+  const done = await api.runSetupAction({ ...ref, expectedConfigurationRevision: view.scope.configurationRevision,
+    actionId: view.nextAction.id, expectedSetupRevision: view.revision,
+    approval: { kind: 'setup', consentFactsDigest: view.nextAction.consent.consentFactsDigest,
+      digest: view.nextAction.digest, disclosureRevision: view.nextAction.disclosure.revision } });
+  assert.equal(done.state, 'complete');
+  assert.deepEqual(await w.registry.executed(), ['stepped-entry', 'stepped-confirm'], 'each step ran once');
+});
+
+// --- The scripted stand-in -----------------------------------------------------------------------------------
+
+const FAST = { attempts: 2, baseMs: 5, capMs: 20 };
+const iso = ms => new Date(ms).toISOString();
+
+/**
+ * One app scope over a scripted route API. The clock is the test's: `w.clock.at` moves wall time for the
+ * manager (snapshot validity, token expiry), never real timers. The watch never yields, so only the manager's
+ * own fresh checks observe the route.
+ */
+async function scripted(t, { url = 'https://one.fixture.example', validMs = 3_600_000, reconnect = FAST, kind = 'session', options = {} } = {}) {
+  const home = await scratch(t);
+  const port = await loopbackApp(t);
+  const clock = { at: Date.now() };
+  const w = { url, validMs, vantage: 'public', registryId: 'reg-test', disclosureRevision: 'disc-1', serial: 0,
+    routes: new Map(), calls: [], offer: null, setup: null, secretStore: 'open', statusScript: null, clock };
+  const call = (name, request) => { w.calls.push([name, structuredClone(request)]); };
+  const viewOf = (handle, route) => routeView({ handle, url: route.url, target: route.target, consentFactsDigest: route.digest,
+    operationId: route.operationId, validUntil: iso(clock.at + w.validMs), vantage: w.vantage });
+  w.api = {
+    async catalogRoutes(query) {
+      call('catalogRoutes', query);
+      // A test may list its own rows (several providers): each row is built for the query's target.
+      if (w.rows) return { candidates: w.rows(query).filter(row => !query.providerId || row.providerId === query.providerId) };
+      if (query.usage.kind !== kind) return { candidates: [] };
+      const row = candidate({ kind, registryId: w.registryId, disclosureRevision: w.disclosureRevision, token: `tok-${++w.serial}`,
+        target: query.target, expiresAt: iso(clock.at + 3_600_000), action: w.offer });
+      return { candidates: [row] };
+    },
+    async expose(request) {
+      call('expose', request);
+      const handle = { kind, id: `r-${++w.serial}`, generation: 1 };
+      const route = { url: w.urlFor?.(request) ?? w.url, target: request.target, digest: request.approval.consentFactsDigest,
+        operationId: request.operationId, providerId: request.providerId };
+      w.routes.set(handle.id, route);
+      return viewOf(handle, route);
+    },
+    async ensureRoute(request) { return w.api.expose(request); },
+    async routeStatus(request) {
+      call('routeStatus', request);
+      if (w.statusScript) { const scripted = await w.statusScript(request); if (scripted) return scripted; }
+      const route = w.routes.get(request.handle.id);
+      if (!route) throw Object.assign(new Error('gone'), { code: 'route_not_found' });
+      return viewOf(request.handle, route);
+    },
+    async closeRoute(request) { call('closeRoute', request); w.routes.delete(request.handle.id); return { cleanup: { state: 'confirmed' }, handle: request.handle }; },
+    async listRoutes() { return { routes: [] }; },
+    async *watchRoutes(request) { await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true })); },
+    async runSetupAction(request) { call('runSetupAction', request); return w.setup.run(request); },
+    async readSetupOperation(request) { call('readSetupOperation', request); return w.setup.read(request); },
+    async cancelSetupOperation(request) { call('cancelSetupOperation', request); return { state: 'cancelled', revision: 0, nextAction: null }; },
+    async storeSecret(request) {
+      call('storeSecret', { ...request, bytes: '<bytes>' });
+      if (w.secretStore !== 'open') throw Object.assign(new Error('The secret store is locked'), { code: 'secret_backend_locked' });
+      return { handle: `sec_${'5'.repeat(32)}` };
+    },
+  };
+  const engine = () => createForward(w.api, { home, now: () => clock.at, reconnect, ...options });
+  return { home, port, w, clock, engine, start: request => engine().start({ app: 'faravan', port, ...request }),
+    state: () => openForwardState({ home, app: 'faravan' }).read(), count: name => w.calls.filter(([n]) => n === name).length };
+}
+
+/** Every snapshot a route emits, checked as it arrives: 'on' exactly when a current, valid public address exists. */
+function invariant(route, clock, seen = []) {
+  route.on('snapshot', snapshot => {
+    seen.push(snapshot);
+    if (snapshot.status === 'on') {
+      assert.ok(snapshot.address, `on without an address: ${JSON.stringify(snapshot)}`);
+      assert.ok(snapshot.address.verifiedAt, 'on without verifiedAt');
+      assert.ok(Date.parse(snapshot.address.validUntil) > clock.at, 'on past validUntil');
+      assert.equal(new URL(snapshot.address.url).protocol, 'https:');
+      assert.ok(['public', 'this-device'].includes(snapshot.address.check.vantage));
+    } else assert.equal(snapshot.address, null, `an address while ${snapshot.status}`);
+  });
+  return seen;
+}
+const until = (route, check, ms) => waitFor(() => { const snapshot = route.snapshot(); return check(snapshot) ? snapshot : null; }, ms);
+/** Commit new content over the stored record (an orchestration cut: what a killed process leaves on disk). */
+async function rewrite(home, change) {
+  const { schemaVersion, kind, app, revision, ...content } = await openForwardState({ home, app: 'faravan' }).read();
+  await openForwardState({ home, app: 'faravan' }).commit(change(content), { expectedRevision: revision });
+}
+const answerOf = (step, extra = { approve: true }) => ({ stepId: step.id, stepRevision: step.revision, generation: step.generation, ...extra });
+
+async function rejects(promise, code) {
+  try { await promise; } catch (error) { assert.equal(error.code, code, `${error.code}: ${error.message}`); return error; }
+  assert.fail(`expected ${code}`);
+}
+
+test('the snapshot is on only while a verified public HTTPS address is inside its proof validity', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  assert.equal(route.snapshot().status, 'starting', 'the route is returned at once');
+  const seen = invariant(route, s.clock);
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.equal(asked.step.kind, 'approve');
+  assert.equal(asked.step.reason, 'first-time');
+  assert.equal(asked.exposure, 'none', 'nothing is applied before approval');
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.address.url, 'https://one.fixture.example');
+  assert.equal(on.address.reach, 'internet');
+  assert.equal(on.exposure, 'published');
+  assert.equal(on.way.id, 'fixture-run:session');
+  assert.match(on.operationId, /^[0-9a-f-]{36}$/, 'the operation id of this start, for a host acknowledgment to match');
+  assert.equal(on.operationId, (await s.state()).run.operationId);
+  // Time alone ends the proof: past validUntil the route is not on, and no address is offered.
+  s.clock.at += 3_600_001;
+  const lapsed = route.snapshot();
+  assert.equal(lapsed.status, 'down');
+  assert.equal(lapsed.address, null);
+  assert.ok(lapsed.revision > on.revision);
+  await route.stop();
+  const off = route.snapshot();
+  assert.equal(off.intent, 'off');
+  assert.equal(off.status, 'off');
+  assert.equal(off.exposure, 'none');
+  assert.equal(off.cleanup.state, 'confirmed');
+  assert.ok(seen.length >= 4);
+  for (let i = 1; i < seen.length; i++) assert.ok(seen[i].revision > seen[i - 1].revision, 'revisions only increase');
+});
+
+for (const [label, url, vantage] of [
+  ['a loopback address', 'https://127.0.0.1:8443', 'public'],
+  ['a localhost name', 'https://app.localhost', 'public'],
+  ['a local network address', 'https://192.168.1.20', 'public'],
+  ['a check that never ran', 'https://one.fixture.example', 'none'],
+]) test(`the snapshot never says on for ${label}`, async t => {
+  const s = await scripted(t, { url });
+  s.w.vantage = vantage;
+  const route = s.start();
+  invariant(route, s.clock);
+  const asked = await until(route, x => x.status === 'needs-you');
+  await route.answer(answerOf(asked.step));
+  await waitFor(() => s.count('expose') >= 1);
+  // An address that cannot give public reach is removed as soon as it is published: the start ends off.
+  const after = await until(route, x => x.status === 'off');
+  assert.equal(after.error?.code, 'provider_unavailable', JSON.stringify(after));
+  assert.equal(after.address, null);
+  assert.equal(s.w.routes.size, 0, 'removed');
+  await route.stop();
+});
+
+test('an answer acts only on the step offered now: another id, revision or generation is refused with the current step', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  const asked = await until(route, x => x.status === 'needs-you');
+  const current = asked.step;
+  for (const stale of [{ stepId: 'step_000000000000000000000000' }, { stepRevision: 'rev_000000000000000000000000' }, { generation: current.generation + 1 }]) {
+    const error = await rejects(route.answer({ ...answerOf(current), ...stale }), 'step_changed');
+    assert.deepEqual(error.step, current, 'the refusal carries the current step');
+  }
+  await rejects(route.answer({ ...answerOf(current), value: 'x' }), 'invalid_input');
+  assert.equal(s.count('expose'), 0, 'nothing acted on a stale or malformed answer');
+  assert.equal(route.snapshot().step.id, current.id);
+  await route.answer(answerOf(current));
+  await until(route, x => x.status === 'on');
+  await rejects(route.answer(answerOf(current)), 'step_changed');
+  assert.equal(s.count('expose'), 1);
+  await route.stop();
+});
+
+test('a setup that reports complete never leaves the person on a step it would not run', async t => {
+  const s = await scripted(t);
+  const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
+  const extra = setupAction({ id: 'optional-extra', step: { purpose: 'configure' } });
+  s.w.offer = entry;
+  s.w.setup = {
+    run(request) {
+      if (request.expectedSetupRevision === 0) return { state: 'authorization-required', revision: 1, nextAction: entry, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      s.w.offer = null;  // ready from now on
+      return { state: 'complete', revision: 2, nextAction: extra, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+    },
+    read() { return { state: 'complete', revision: 2, nextAction: extra }; },
+  };
+  const route = s.start();
+  invariant(route, s.clock);
+  const first = await until(route, x => x.status === 'needs-you');
+  assert.equal(first.step.words.title, 'Run the fixture step');
+  assert.equal(first.step.reason, null, 'a setup step is not an approval being asked again');
+  await route.answer(answerOf(first.step));
+  const next = await until(route, x => x.step && x.step.id !== first.step.id);
+  assert.equal(next.step.kind, 'approve', 'the completed setup hands over to route approval, not to its leftover action');
+  assert.equal((await s.state()).run.setup, null);
+  await route.answer(answerOf(next.step));
+  await until(route, x => x.status === 'on');
+  await route.stop();
+});
+
+test('a locked secret store blocks the step and stores nothing; the same step is offered again', async t => {
+  const s = await scripted(t);
+  const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
+  const token = setupAction({ id: 'token', kind: 'provide-secret', secretLabel: 'Fixture token', step: { purpose: 'authorize' } });
+  s.w.offer = entry;
+  let revision = 0;
+  s.w.setup = {
+    run(request) {
+      if (request.expectedSetupRevision === 0) return { state: 'authorization-required', revision: ++revision, nextAction: entry, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      if (request.actionId === 'entry') return { state: 'authorization-required', revision: ++revision, nextAction: token, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      s.w.offer = null;
+      return { state: 'complete', revision: ++revision, nextAction: null };
+    },
+    read() { return { state: 'authorization-required', revision, nextAction: token }; },
+  };
+  s.w.secretStore = 'locked';
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const ask = await until(route, x => x.step?.kind === 'secret');
+  assert.equal(ask.step.words.field, 'Fixture token');
+  const secret = 'sk-live-FIXTURE-secret-value';
+  await route.answer(answerOf(ask.step, { secret }));
+  const blocked = await until(route, x => x.step?.blocked === 'secret-store-unavailable');
+  assert.equal(blocked.step.id, ask.step.id, 'the same step');
+  assert.notEqual(blocked.step.revision, ask.step.revision, 'a new revision: its content changed');
+  assert.equal(s.w.calls.filter(([n, r]) => n === 'runSetupAction' && r.actionId === 'token').length, 0, 'nothing ran without a stored secret');
+  const files = await readdir(join(s.home, 'forward'));
+  for (const name of files.filter(n => n.endsWith('.json'))) assert.ok(!(await readFile(join(s.home, 'forward', name), 'utf8')).includes(secret), 'no secret in the record');
+  assert.ok(!JSON.stringify(blocked).includes(secret), 'no secret in the snapshot');
+  s.w.secretStore = 'open';
+  await route.answer(answerOf(blocked.step, { secret }));
+  const consent = await until(route, x => x.step?.kind === 'approve');
+  const ran = s.w.calls.find(([n, r]) => n === 'runSetupAction' && r.actionId === 'token')[1];
+  assert.equal(ran.secretHandle, `sec_${'5'.repeat(32)}`, 'only the stored reference reaches setup');
+  assert.ok(!JSON.stringify(consent).includes(secret));
+  await route.stop();
+});
+
+test('a restart offers the same setup step again when its effect provably never ran', async t => {
+  const s = await scripted(t);
+  const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
+  const confirm = setupAction({ id: 'confirm', step: { purpose: 'configure' } });
+  s.w.offer = entry;
+  let revision = 0, confirmed = 0;
+  s.w.setup = {
+    run(request) {
+      if (request.expectedSetupRevision === 0) return { state: 'authorization-required', revision: ++revision, nextAction: entry, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      if (request.actionId === 'entry') return { state: 'authorization-required', revision: ++revision, nextAction: confirm, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      confirmed++; s.w.offer = null;
+      return { state: 'complete', revision: ++revision, nextAction: null };
+    },
+    read() { return { state: 'authorization-required', revision, nextAction: confirm, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } }; },
+  };
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  const offered = await until(first, x => x.step?.words.title === 'Run the fixture step' && x.step.id !== null && s.count('runSetupAction') === 2);
+  await first.release({ deadlineMs: 1000 });
+  // ORCHESTRATION CUT (labeled): the journal names the confirm effect at the operation's current revision,
+  // as a process killed between writing the journal and the SDK call leaves it.
+  await rewrite(s.home, content => ({ ...content, journal: { ...content.journal,
+    effect: { actionId: 'confirm', actionDigest: confirm.digest, setupRevision: revision } } }));
+  const second = s.start();
+  const again = await until(second, x => x.status === 'needs-you');
+  assert.equal(again.step.id, offered.step.id, 'the same step id after the restart');
+  assert.equal(confirmed, 0, 'the effect was not repeated at restart');
+  await second.answer(answerOf(again.step));
+  await until(second, x => x.step?.kind === 'approve');
+  assert.equal(confirmed, 1, 'it ran once, after the person approved it again');
+  await second.stop();
+});
+
+test('a restart that cannot tell whether a setup effect ran shows a wait step and never retries it', async t => {
+  const s = await scripted(t);
+  const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
+  const confirm = setupAction({ id: 'confirm', step: { purpose: 'configure' } });
+  s.w.offer = entry;
+  let revision = 0, confirmed = 0, observed = 'pending';
+  s.w.setup = {
+    run(request) {
+      if (request.expectedSetupRevision === 0) return { state: 'authorization-required', revision: ++revision, nextAction: entry, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      if (request.actionId === 'entry') return { state: 'authorization-required', revision: ++revision, nextAction: confirm, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      confirmed++;
+      return { state: 'complete', revision: ++revision, nextAction: null };
+    },
+    read() {
+      if (observed === 'pending') return { state: 'authorization-required', revision, nextAction: confirm, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      if (observed === 'unknown') return { state: 'reconciling', revision: revision + 1, nextAction: confirm, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } };
+      return { state: 'complete', revision: revision + 2, nextAction: null };
+    },
+  };
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.step && s.count('runSetupAction') === 2);
+  await first.release({ deadlineMs: 1000 });
+  await rewrite(s.home, content => ({ ...content, journal: { ...content.journal,
+    effect: { actionId: 'confirm', actionDigest: confirm.digest, setupRevision: revision } } }));
+  observed = 'unknown';  // the SDK admitted the effect (its revision moved) and cannot yet read back its outcome
+  const second = s.start();
+  const waiting = await until(second, x => x.step?.kind === 'wait');
+  assert.equal(waiting.step.outcome, 'unknown');
+  assert.notEqual(waiting.status, 'needs-you');
+  await rejects(second.answer(answerOf(waiting.step)), 'invalid_input');
+  await sleep(1500);
+  assert.equal(confirmed, 0, 'no retry while the outcome is unknown');
+  observed = 'complete'; s.w.offer = null;
+  const consent = await until(second, x => x.step?.kind === 'approve', 8000);
+  assert.ok(consent, 'the resolved setup continues to route approval');
+  assert.equal(confirmed, 0, 'the effect was never run a second time');
+  await second.stop();
+});
+
+test('approval reasons: first time, changed, library updated, ended by the provider, and unknown', async t => {
+  const s = await scripted(t, { validMs: 600 });
+  const publish = async () => {
+    const route = s.start();
+    const asked = await until(route, x => x.status === 'needs-you' || x.status === 'on');
+    const reason = asked.step?.reason ?? null;
+    if (asked.step) await route.answer(answerOf(asked.step));
+    await until(route, x => x.status === 'on');
+    return { route, reason };
+  };
+  let { route, reason } = await publish();
+  assert.equal(reason, 'first-time');
+  await route.stop();
+  // Unchanged: approval does not end from time alone; a day later it is reused with a fresh token.
+  s.clock.at += 86_400_000;
+  ({ route, reason } = await publish());
+  assert.equal(reason, null, 'no step: the saved approval matched a fresh catalog read');
+  await route.stop();
+  s.w.disclosureRevision = 'disc-2';
+  ({ route, reason } = await publish());
+  assert.equal(reason, 'changed');
+  await route.stop();
+  s.w.registryId = 'reg-next';
+  ({ route, reason } = await publish());
+  assert.equal(reason, 'library-updated');
+  // The provider withdraws the consent of the live route: the next approval is asked as ended.
+  s.w.statusScript = request => ({ ...routeView({ handle: request.handle, target: `127.0.0.1:${s.port}`, validUntil: iso(s.clock.at + 600) }),
+    consentChange: { oldDigest: `consent-v1:${'0'.repeat(64)}`, newDigest: `consent-v1:${'1'.repeat(64)}` } });
+  const ended = await until(route, x => x.status === 'needs-you', 8000);
+  assert.equal(ended.step.reason, 'approval-ended');
+  s.w.statusScript = null;
+  await route.stop();
+  // An approval saved by 0.5 (no content fingerprint) cannot tell why it no longer matches.
+  await rewrite(s.home, content => { const { registryId, content: digest, protection, endedAt, ...older } = content.approval; return { ...content, approval: older }; });
+  s.w.disclosureRevision = 'disc-3';
+  ({ route, reason } = await publish());
+  assert.equal(reason, 'unknown');
+  await route.stop();
+});
+
+test('a protection statement is part of the approval: changing it asks again', async t => {
+  const s = await scripted(t);
+  const first = s.start({ protection: 'sign-in-required' });
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  assert.equal((await until(first, x => x.status === 'on')).protection, 'sign-in-required');
+  await first.stop();
+  const second = s.start({ protection: 'open' });
+  const asked = await until(second, x => x.status === 'needs-you');
+  assert.equal(asked.step.reason, 'changed');
+  await second.stop();
+});
+
+test('a restart reattaches the route under the protection the app stated, without asking again', async t => {
+  const s = await scripted(t);
+  const first = s.start({ protection: 'sign-in-required' });
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  await first.release();
+  const second = s.start({ protection: 'sign-in-required' });
+  t.after(() => second.stop().catch(() => {}));
+  const back = await until(second, x => x.status === 'on' || x.status === 'needs-you');
+  assert.equal(back.status, 'on', JSON.stringify(back.step));
+  assert.equal(s.count('expose'), 1, 'the retained route was reattached, not rebuilt');
+  await second.stop();
+});
+
+test('the manager keeps the proof current, and re-establishes a route that stays unproven', async t => {
+  const s = await scripted(t, { validMs: 600 });
+  s.clock.at = Date.now();
+  const tick = setInterval(() => { s.clock.at = Date.now(); }, 20);
+  t.after(() => clearInterval(tick));
+  const route = s.start();
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await sleep(2000);
+  assert.equal(route.snapshot().status, 'on', 'fresh checks kept a 600 ms proof current for 2 s');
+  assert.ok(s.count('routeStatus') >= 3);
+  assert.equal(s.count('expose'), 1);
+  // The route stops proving: after FAST.attempts unproven checks it is rebuilt through a fresh operation.
+  const firstId = [...s.w.routes.keys()][0];
+  s.w.statusScript = request => request.handle.id === firstId ? routeView({ handle: request.handle, state: 'unverified', target: `127.0.0.1:${s.port}` }) : null;
+  const rebuilt = await until(route, x => x.status === 'on' && s.count('expose') === 2, 8000);
+  assert.ok(rebuilt, 'a fresh route is on again');
+  assert.ok(s.w.calls.some(([n, r]) => n === 'closeRoute' && r.handle.id === firstId), 'the unproven route was removed first');
+  await route.stop();
+});
+
+test('local admission: only a request through no route, while nothing is exposed', () => {
+  const rows = [];
+  for (const ingress of ['route', 'not-a-route', 'unknown', { through: 'not-a-route' }, { through: 'route' }, undefined])
+    for (const exposure of ['none', 'applying', 'published', 'unknown', undefined])
+      rows.push([ingress, exposure, mayTreatAsLocal({ ingress, exposure })]);
+  assert.deepEqual(rows.filter(([, , local]) => local).map(([ingress, exposure]) => [ingress, exposure]),
+    [['not-a-route', 'none'], [{ through: 'not-a-route' }, 'none']]);
+});
+
+test('exposure from the persisted record alone', () => {
+  const run = over => ({ id: 'x', generation: 1, operationId: null, handle: null, provider: null, phase: 'starting', setup: null, ...over });
+  const record = (over, cleanup = { certainty: 'settled', debt: null }) => ({ run: run(over), cleanup });
+  const handle = { kind: 'session', id: 'h', generation: 1 };
+  const OP = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  assert.equal(exposureOf(null, false), 'none');
+  assert.equal(exposureOf(record({}), true), 'none');
+  assert.equal(exposureOf(record({ operationId: OP }), true), 'applying', 'the write-ahead record of an allocation');
+  assert.equal(exposureOf(record({ operationId: OP }), false), 'unknown', 'its manager is gone');
+  assert.equal(exposureOf(record({ operationId: OP, handle, phase: 'active' }), true), 'published');
+  assert.equal(exposureOf(record({ operationId: OP, handle, phase: 'active' }), false), 'unknown', 'after a crash, until reconciled');
+  assert.equal(exposureOf(record({ handle, phase: 'stopped' }), false), 'none', 'confirmed removal');
+  assert.equal(exposureOf(record({ handle, phase: 'stopped' }, { certainty: 'unconfirmed', debt: {} }), false), 'unknown', 'cleanup debt');
+});
+
+test('a record written by 0.5.11 loads, and its saved approval is reused', async t => {
+  const s = await scripted(t);
+  const first = await s.engine()({ app: 'faravan', port: s.port });
+  const published = await first.resume({ approve: true });
+  await published.close();
+  const file = join(s.home, 'forward', (await readdir(join(s.home, 'forward'))).find(name => name.endsWith('.json')));
+  const current = JSON.parse(await readFile(file, 'utf8'));
+  const { registryId, content, protection, ...approval } = current.approval;
+  // Exactly the 0.5.11 shape: schemaVersion 1, nine fields, a four-field approval.
+  const older = { schemaVersion: 1, kind: current.kind, app: current.app, revision: current.revision, run: current.run, approval,
+    origin: current.origin, downSince: current.downSince, cleanup: current.cleanup };
+  await writeFile(file, JSON.stringify(older));
+  const loaded = await s.state();
+  assert.equal(loaded.schemaVersion, 2);
+  assert.equal(loaded.step, null);
+  const route = s.start();
+  const on = await until(route, x => x.status === 'on' || x.status === 'needs-you');
+  assert.equal(on.status, 'on', 'the 0.5 approval still matches and is reused without a step');
+  await route.stop();
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).schemaVersion, 2);
+});
+
+// --- The real configured SDK ---------------------------------------------------------------------------------
+
+test('after a restart the managed route offers the same setup step, runs each step once and turns on', async t => {
+  const w = await steppedWorld(t);
+  const child = parkedChild(t, w);
+  assert.equal(await child.parked(), 'PARKED stepped-confirm', child.err());
+  const before = await openForwardState({ home: w.home, app: 'faravan' }).read();
+  assert.equal(before.step.purpose, 'setup', 'the offered step was persisted before it was shown');
+  await killAndWait(child.child);
+  const route = createForward(w.api(), { home: w.home }).start({ app: 'faravan', port: w.port });
+  const seen = invariant(route, { get at() { return Date.now(); } });
+  const again = await until(route, x => x.status === 'needs-you', 15000);
+  assert.equal(again.step.id, before.step.id, 'the same step id across the restart');
+  assert.equal(again.step.revision, before.step.revision, 'unchanged content, unchanged revision');
+  assert.equal(again.step.words.title, 'Confirm the fixture setup');
+  assert.deepEqual(await w.registry.executed(), ['stepped-entry'], 'the restart repeated nothing');
+  await route.answer(answerOf(again.step));
+  const consent = await until(route, x => x.step?.kind === 'approve', 15000);
+  assert.equal(consent.step.reason, 'first-time');
+  await route.answer(answerOf(consent.step));
+  const on = await until(route, x => x.status === 'on', 15000);
+  assert.equal(on.address.url, `https://a.${w.id}.invalid`);
+  assert.deepEqual(await w.registry.executed(), ['stepped-entry', 'stepped-confirm']);
+  await route.stop();
+  assert.ok(seen.some(x => x.status === 'on'));
+});
+
+test('owner passes through: configuration saved through the engine API under that owner is used', async t => {
+  const home = await scratch(t);
+  const id = 'fw-owner';
+  const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry'),
+    setupActions: [{ id: 'token', kind: 'provide-value', label: 'Fixture account name', valueLabel: 'Account', valueFormat: 'text',
+      digest: 'token-1', disclosure: { revision: 'token-1', text: 'Fixture', links: [] } }] });
+  const port = await loopbackApp(t);
+  const previous = process.env.GOZAR_HOME;
+  process.env.GOZAR_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
+  const api = createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }) });
+  const owner = 'consumer-owner';
+  const query = { schemaVersion: 1, owner, home, target: `127.0.0.1:${port}`, usage: { kind: 'durable', routeId: 'forward-faravan' },
+    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'allow', protocols: [] } };
+  const offered = (await api.catalogRoutes(query)).candidates.find(row => row.providerId === id);
+  const action = offered.setup.actions.find(row => row.id === 'token');
+  assert.ok(action, 'the engine offers the setup input under this owner');
+  await api.runSetupAction({ home, owner, providerId: id, actionId: 'token', value: 'fixture-account',
+    expectedConfigurationRevision: offered.configuration.revision,
+    approval: { kind: 'setup', consentFactsDigest: action.consent.consentFactsDigest, digest: action.digest, disclosureRevision: action.disclosure.revision } });
+  const forward = createForward(api, { home });
+  const withOwner = forward.start({ app: 'faravan', port, owner });
+  const asked = await until(withOwner, x => x.status === 'needs-you', 15000);
+  assert.equal(asked.step.kind, 'approve', 'the saved configuration is visible: no setup step, only route approval');
+  await withOwner.answer(answerOf(asked.step));
+  assert.equal((await until(withOwner, x => x.status === 'on', 15000)).status, 'on');
+  assert.equal((await openForwardState({ home, app: 'faravan' }).read()).owner, owner);
+  await withOwner.stop();
+  const other = forward.start({ app: 'other-app', port, policy: { accounts: 'allow-setup' } });
+  const otherStep = await until(other, x => x.status === 'needs-you' || x.status === 'off', 15000);
+  assert.equal(otherStep.step?.kind, 'value', 'the default owner forward:<app> does not see that configuration');
+  await other.stop();
+});
+
+/** A durable route created through the engine API directly, as an app that predates forward holds it. */
+async function engineRoute(api, { home, owner, port, routeId }) {
+  const query = { schemaVersion: 1, owner, home, target: `127.0.0.1:${port}`, usage: { kind: 'durable', routeId },
+    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] } };
+  const row = (await api.catalogRoutes(query)).candidates[0];
+  return api.ensureRoute({ ...query, providerId: row.providerId, operationId: randomUUID(),
+    approval: { kind: 'route', consentFactsDigest: row.consentFactsDigest, candidateToken: row.candidateToken, disclosureRevision: row.disclosure.revision } });
+}
+
+async function durableWorld(t, id) {
+  const home = await scratch(t);
+  const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry') });
+  const port = await loopbackApp(t);
+  const previous = process.env.GOZAR_HOME;
+  process.env.GOZAR_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
+  const api = createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }) });
+  const store = async () => JSON.parse(await readFile(join(home, 'registry', 'providers', id, 'store.json'), 'utf8'));
+  return { home, port, registry, api, store, id };
+}
+
+test('adopt: a route the app already holds is taken into the managed record when it qualifies', async t => {
+  const w = await durableWorld(t, 'fw-adopt');
+  const owner = 'consumer-owner';
+  const existing = await engineRoute(w.api, { home: w.home, owner, port: w.port, routeId: 'owner-route' });
+  assert.equal(existing.verification.status, 'verified');
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, owner, adopt: existing.handle });
+  const on = await until(route, x => x.status === 'on' || x.status === 'needs-you' || x.status === 'off', 15000);
+  assert.equal(on.status, 'on', `adopted without a step: ${JSON.stringify(on.error ?? on.step)}`);
+  assert.equal(on.address.url, existing.published, 'the same address the app already published');
+  const record = await openForwardState({ home: w.home, app: 'faravan' }).read();
+  assert.deepEqual(record.run.handle, existing.handle);
+  assert.equal(record.approval.factsDigest, existing.consentFactsDigest);
+  assert.equal(Object.keys((await w.store()).entries).length, 1, 'no second route');
+  await route.stop();
+  assert.deepEqual((await w.store()).entries, {}, 'stop removes the adopted route');
+});
+
+test('adopt: a route that does not qualify is removed with confirmed cleanup and approval is asked once as library-updated', async t => {
+  const w = await durableWorld(t, 'fw-adopt-stale');
+  const owner = 'consumer-owner';
+  const otherPort = await loopbackApp(t);
+  const existing = await engineRoute(w.api, { home: w.home, owner, port: otherPort, routeId: 'owner-route' });
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, owner, adopt: existing.handle });
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'off', 15000);
+  assert.equal(asked.step?.reason, 'library-updated', JSON.stringify(asked.error));
+  assert.deepEqual((await w.store()).entries, {}, 'the non-qualifying route was removed before anything new');
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 15000);
+  assert.equal(on.address.url.startsWith('https://'), true);
+  await route.stop();
+});
+
+test('exposure is read without a live manager: published while held, unknown after a crash, none after stop', async t => {
+  const w = await durableWorld(t, 'fw-exposure');
+  const exposure = () => readExposure(w.api, { home: w.home, app: 'faravan' });
+  assert.equal(await exposure(), 'none');
+  const source = `
+import { createRouteApi, fakeReadContext } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'packages/gozar-node/testing.mjs')).href)};
+import { createForward } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'packages/gozar-node/forward.mjs')).href)};
+const api = createRouteApi({ manifest: ${JSON.stringify(w.registry.manifest)}, root: ${JSON.stringify(w.registry.root)}, readContext: fakeReadContext({ home: ${JSON.stringify(w.home)} }) });
+const route = await createForward(api, { home: ${JSON.stringify(w.home)} })({ app: 'faravan', port: ${w.port}, onAction: () => ({ approve: true }) });
+process.stdout.write('READY ' + route.url + '\\n');
+await new Promise(() => {});
+`;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', source], { cwd: repoRoot, env: { ...process.env, GOZAR_HOME: w.home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => killAndWait(child));
+  let out = '';
+  child.stdout.on('data', b => { out += String(b); });
+  assert.ok(await waitFor(() => out.includes('READY'), 30000, 50));
+  assert.equal(await exposure(), 'published', 'a live manager holds a route');
+  await killAndWait(child);
+  assert.equal(await exposure(), 'unknown', 'its manager is gone: unknown until reconciled');
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port });
+  await until(route, x => x.status === 'on', 15000);
+  assert.equal(await exposure(), 'published');
+  await route.stop();
+  assert.equal(await exposure(), 'none');
+});
+
+/** A real detached session controller with fixture transport effects; optionally a host's acknowledgment. */
+async function sessionWorld(t, { acknowledge = false } = {}) {
+  // Registered first, so it runs first: a route still running would write into the scratch home being removed.
+  const routes = [];
+  t.after(async () => { for (const route of routes) await route.stop().catch(() => {}); });
+  const home = await scratch(t);
+  const port = await loopbackApp(t);
+  const registry = await fakeRegistry({ id: 'fw-live-session', kinds: ['attached', 'session'], reach: 'internet', transport: 'https', protocols: [] });
+  t.after(() => registry.cleanup());
+  const previous = process.env.GOZAR_HOME;
+  process.env.GOZAR_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
+  const transports = new Map(); let serial = 0;
+  const dropped = new Set();   // origins the relay dropped: the process stays up, the address answers 502
+  const stuck = new Set();     // origins whose transport cannot be confirmed closed
+  const handlers = new Map(Object.entries({
+    '["recipe","probe"]': async () => ({ ok: true }),
+    '["process-runtime","open"]': async ({ origin, target }) => { const handle = `owned-${++serial}`; transports.set(handle, { url: origin, target }); return { handle, origin }; },
+    '["process-runtime","read"]': async ({ handle }) => transports.has(handle) ? { present: true } : { present: false },
+    '["process-runtime","close"]': async ({ handle }) => {
+      if (stuck.has(transports.get(handle)?.url)) return { closed: false };
+      transports.delete(handle); return { closed: true };
+    },
+    '["network","fetch"]': async request => {
+      const parsed = new URL(request.url), resource = [...transports.values()].find(r => r.url === parsed.origin);
+      if (!resource) throw new Error('no fixture resource for ' + request.url);
+      if (dropped.has(parsed.origin)) return { status: 502, headers: { 'content-type': 'text/plain' }, chunks: [{ data: Buffer.from('no tunnel').toString('base64'), delayMs: 0 }] };
+      const response = await fetch('http://' + resource.target + parsed.pathname + parsed.search, { method: request.method, headers: request.headers });
+      const chunks = []; let last = Date.now();
+      for await (const chunk of response.body) { const at = Date.now(); chunks.push({ data: Buffer.from(chunk).toString('base64'), delayMs: at - last }); last = at; }
+      return { status: response.status, headers: Object.fromEntries(response.headers), chunks };
+    },
+  }));
+  const dispatchEffect = async request => {
+    const handler = handlers.get(JSON.stringify([request?.kind, request?.operation]));
+    if (!handler) throw Object.assign(new Error('No fixture effect'), { code: 'unsupported' });
+    return structuredClone(await handler(structuredClone(request.input)));
+  };
+  const acks = [];
+  const acknowledgeOrigin = async request => {
+    acks.push(structuredClone(request));
+    return { acknowledged: true, origin: request.origin, handle: { id: request.handle.id, generation: request.handle.generation }, attemptId: request.attemptId };
+  };
+  const api = createRouteApi({ manifest: registry.manifest, root: registry.root, dispatchEffect, readContext: fakeReadContext({ home }),
+    expose: { startTimeoutMs: 30_000 }, ...(acknowledge ? { acknowledgeOrigin } : {}) });
+  t.after(async () => {
+    const control = JSON.parse(await readFile(join(home, `port-${port}`, 'control.json'), 'utf8').catch(() => 'null'));
+    if (control) await stopController(control);
+  });
+  return { home, port, api, acks, dropped, stuck, transports, routes };
+}
+
+for (const acknowledge of [false, true]) test(`a published route stays on past its proof validity${acknowledge ? ' under a host acknowledgment' : ''}`, async t => {
+  const w = await sessionWorld(t, { acknowledge });
+  const owner = 'consumer-owner';
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, owner, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  const seen = invariant(route, { get at() { return Date.now(); } });
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'off', 30000);
+  assert.equal(asked.status, 'needs-you', JSON.stringify(asked.error));
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  assert.ok(on, 'published');
+  const firstUntil = Date.parse(on.address.validUntil);
+  // The controller's proof lasts 15 s; stay past two validity windows.
+  await sleep(Math.max(0, firstUntil - Date.now()) + 16_000);
+  const later = route.snapshot();
+  assert.equal(later.status, 'on', `still on after its first proof lapsed: ${JSON.stringify(later.down)}`);
+  assert.ok(Date.parse(later.address.validUntil) > firstUntil, 'a fresher proof');
+  assert.equal(later.address.url, on.address.url);
+  const down = seen.find(x => x.status === 'down');
+  assert.equal(down, undefined, `never down for a healthy route: ${JSON.stringify(down && { down: down.down, address: down.address, error: down.error, revision: down.revision })}`);
+  if (acknowledge) {
+    // A session controller asks the host once per allocated origin; its re-proofs run under that acknowledgment.
+    assert.ok(w.acks.length >= 1, 'the host acknowledged the allocated origin');
+    assert.ok(w.acks.every(ack => ack.owner === owner), 'under the app\'s own owner id, no extra owner to admit');
+    assert.ok(w.acks.some(ack => ack.operationId === on.operationId), 'the start\'s operation id matches the snapshot');
+  }
+  await route.stop();
+});
+
+test('an address the relay drops while the provider stays up is down at the first failed check, then replaced under the same approval', async t => {
+  const w = await sessionWorld(t);
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  const seen = invariant(route, { get at() { return Date.now(); } });
+  const changes = [];
+  route.on('change', event => changes.push(event));
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'off', 30000);
+  assert.equal(asked.status, 'needs-you', JSON.stringify(asked.error));
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  const first = on.address.url;
+  const live = () => [...w.transports.values()].filter(r => r.url === first).length;
+  assert.equal(live(), 1);
+  // The relay drops the address; the provider's process is still present.
+  const droppedAt = Date.now();
+  w.dropped.add(new URL(first).origin);
+  const down = await until(route, x => x.status === 'down', 30000);
+  const downAt = Date.now();
+  assert.equal(down.down.cause, 'provider', JSON.stringify(down.down));
+  assert.equal(down.down.retrying, true);
+  assert.equal(down.address, null);
+  const back = await until(route, x => x.status === 'on' && x.address.url !== first, 60000);
+  const backAt = Date.now();
+  assert.ok(back, 'a new address is proved');
+  assert.equal(live(), 0, 'the dropped route was removed');
+  assert.deepEqual(changes.map(c => [c.oldOrigin, c.newOrigin]), [[first, back.address.url]]);
+  assert.ok(!seen.some(x => x.status === 'needs-you' && x.revision > on.revision), 'the unchanged approval is reused');
+  const after = seen.slice(seen.findIndex(x => x.revision === down.revision));
+  assert.ok(!after.some(x => x.status === 'on' && x.address.url === first), 'never on again at the dropped address');
+  t.diagnostic(`detected ${downAt - droppedAt} ms after the drop; down for ${backAt - downAt} ms until the new address was proved`);
+  const off = await route.stop();
+  assert.equal(off.cleanup.state, 'confirmed');
+  assert.equal(w.transports.size, 0);
+});
+
+// --- Ways: what the app needs, the plan, a chosen way --------------------------------------------------------
+
+/** Catalog rows for several providers; each test lists them by kind, built for the query's target. */
+function rowsOf(s, list) {
+  let serial = 0;
+  return query => list.filter(row => (row.kind ?? 'session') === query.usage.kind)
+    .map(row => candidate({ ...row, target: query.target, token: `tok-${row.providerId}-${++serial}`, expiresAt: iso(s.clock.at + 3_600_000),
+      requirements: { reach: query.requirements.reach, transport: query.requirements.transport } }));
+}
+const ownAction = () => setupAction({ id: 'origin', kind: 'provide-value', label: 'Provide the HTTPS address you run',
+  valueFormat: 'https-origin', valueLabel: 'HTTPS address' });
+const WAYS = () => [
+  { providerId: 'quick-trial', rank: 1, stability: 'ephemeral' },
+  { providerId: 'steady-name', rank: 2, stability: 'stable' },
+  { providerId: 'needs-setup', rank: 1, stability: 'stable', action: setupAction({ id: 'sign-in', step: { purpose: 'authorize' } }) },
+  { providerId: 'home-network', rank: 1, reach: 'lan', transport: 'http', vantage: 'lan', stability: 'stable' },
+];
+
+test('needs are checked when the route starts: plain HTTP only on a local network, known fields only', async t => {
+  const s = await scripted(t);
+  for (const needs of [{ reach: 'internet', transport: 'http' }, { reach: 'tailnet', transport: 'http' }, { reach: 'moon' }, { speed: 'fast' }, { addressMayChange: 'no' }])
+    assert.throws(() => s.start({ needs }), { code: 'invalid_input' }, JSON.stringify(needs));
+  assert.throws(() => s.start({ way: 'not a way' }), { code: 'invalid_input' });
+  await assert.rejects(s.engine()({ app: 'faravan', port: s.port, needs: { reach: 'lan' } }), { code: 'invalid_input' }, 'the 0.5 call takes no needs');
+});
+
+test('plan lists the ways recommended first, changes nothing, and gives absent ways their reasons', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, WAYS());
+  const ways = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.deepEqual(ways.map(way => way.id), ['quick-trial:session', 'steady-name:session', 'needs-setup:session']);
+  assert.deepEqual(ways.map(way => [way.steps, way.asks]), [[1, ['approve']], [1, ['approve']], [2, ['approve']]]);
+  assert.deepEqual(ways.map(way => way.addressMayChange), [true, false, false]);
+  assert.ok(ways.every(way => way.reach === 'internet' && way.words.name && way.facts.length));
+  assert.equal(s.count('expose') + s.count('runSetupAction') + s.count('storeSecret'), 0, 'read-only');
+  assert.equal(await s.state(), null, 'nothing written');
+  const absent = await s.engine().plan.diagnostics({ app: 'faravan', port: s.port });
+  assert.deepEqual(absent.map(row => [row.way, row.missing]), [['home-network:session', ['public-internet-https']]]);
+  const stable = await s.engine().plan({ app: 'faravan', port: s.port, needs: { addressMayChange: false } });
+  assert.deepEqual(stable.map(way => way.id), ['steady-name:session', 'needs-setup:session']);
+  const absentStable = await s.engine().plan.diagnostics({ app: 'faravan', port: s.port, needs: { addressMayChange: false } });
+  assert.deepEqual(absentStable.find(row => row.way === 'quick-trial:session').missing, ['stable address']);
+  const lan = await s.engine().plan({ app: 'faravan', port: s.port, needs: { reach: 'lan', transport: 'http' } });
+  assert.deepEqual(lan.map(way => [way.id, way.reach]), [['home-network:session', 'lan']]);
+  await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, way: 'quick-trial:session' }), { code: 'invalid_input' });
+});
+
+test('an app that needs an address that does not change never gets one that may change', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, WAYS());
+  const route = s.start({ needs: { addressMayChange: false } });
+  invariant(route, s.clock);
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.match(asked.step.words.title, /Fixture steady-name/);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.way.id, 'steady-name:session');
+  assert.equal(on.address.canChange, false);
+  assert.equal(s.w.calls.find(([name]) => name === 'catalogRoutes')[1].requirements.address, 'stable');
+  await route.stop();
+});
+
+test('a chosen way is the one used, even when another ranks first', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, WAYS());
+  const route = s.start({ way: 'steady-name:session' });
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.match(asked.step.words.title, /Fixture steady-name/);
+  await route.answer(answerOf(asked.step));
+  assert.equal((await until(route, x => x.status === 'on')).way.id, 'steady-name:session');
+  assert.ok(s.w.calls.filter(([name]) => name === 'catalogRoutes').every(([, query]) => query.providerId === 'steady-name'));
+  await route.stop();
+  const gone = s.start({ way: 'absent-provider:session' });
+  const off = await until(gone, x => x.status === 'off');
+  assert.equal(off.error.code, 'requirements_unsatisfied');
+});
+
+test('on a local network: plain HTTP to a private address turns on; this computer\'s own address never does', async t => {
+  for (const [url, expected] of [['http://192.168.1.20:8080', 'on'], ['http://127.0.0.1:8080', 'off']]) {
+    const s = await scripted(t, { url });
+    s.w.vantage = 'lan';
+    s.w.rows = rowsOf(s, WAYS());
+    const route = s.start({ needs: { reach: 'lan', transport: 'http' } });
+    invariant(route, s.clock);
+    const asked = await until(route, x => x.status === 'needs-you');
+    assert.equal(asked.step.reach, 'lan');
+    assert.match(asked.step.words.body ?? '', /Fixture disclosure/);
+    assert.match(asked.step.words.help, /plain HTTP/);
+    await route.answer(answerOf(asked.step));
+    const settled = await until(route, x => x.status === 'on' || x.status === 'off', 5000);
+    assert.equal(settled?.status, expected, `${url}: ${JSON.stringify(route.snapshot())}`);
+    if (expected === 'on') {
+      assert.deepEqual([settled.address.reach, settled.address.check.vantage], ['lan', 'lan']);
+      assert.equal((await s.state()).origin.url, url, 'the record keeps the local network origin');
+    } else {
+      assert.equal(settled.error.code, 'provider_unavailable');
+      assert.equal(settled.exposure, 'none', 'the address that could not serve was removed');
+      assert.equal(s.w.routes.size, 0);
+    }
+    await route.stop();
+  }
+});
+
+test('an address the owner runs: chosen as a way, its HTTPS origin checked by Gozar, its reach and check shown before approval', async t => {
+  const s = await scripted(t, { url: 'https://app.owner.example' });
+  s.w.vantage = 'this-device';
+  let origin = null;
+  const own = () => origin
+    ? { providerId: 'own-address', ownership: 'external-owned', needsAccount: null, vantage: 'this-device', stability: 'stable' }
+    : { providerId: 'own-address', ownership: 'external-owned', needsAccount: null, vantage: 'this-device', stability: 'stable', action: ownAction() };
+  s.w.rows = query => rowsOf(s, [...WAYS(), own()])(query);
+  s.w.setup = {
+    run(request) { origin = request.value; return { state: 'complete', revision: 1, nextAction: null, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } }; },
+    read() { return { state: 'complete', revision: 1, nextAction: null }; },
+  };
+  const listed = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.deepEqual(listed.find(way => way.id === 'own-address:session')?.asks, ['value', 'approve'], 'listed as a way it can be');
+  const unchosen = s.start({});
+  const first = await until(unchosen, x => x.status === 'needs-you');
+  assert.doesNotMatch(first.step.words.title, /own-address/, 'never picked unless chosen');
+  await unchosen.stop();
+
+  const route = s.start({ way: 'own-address:session' });
+  invariant(route, s.clock);
+  const ask = await until(route, x => x.status === 'needs-you');
+  assert.ok(ask, JSON.stringify(route.snapshot()));
+  assert.deepEqual([ask.step.kind, ask.step.format], ['value', 'https-origin']);
+  for (const bad of ['http://app.owner.example', 'https://app.owner.example/path', 'not an address'])
+    await assert.rejects(route.answer(answerOf(ask.step, { value: bad })), { code: 'invalid_input', message: /https-origin/ }, bad);
+  assert.equal(s.count('runSetupAction'), 0, 'nothing acted on a malformed address');
+  await route.answer({ stepId: ask.step.id, stepRevision: ask.step.revision, generation: ask.step.generation, value: 'https://app.owner.example/' });
+  assert.ok(await waitFor(() => origin !== null, 5000), 'the setup ran');
+  assert.equal(origin, 'https://app.owner.example', 'the checked origin is what Gozar used');
+  const approve = await until(route, x => x.status === 'needs-you' && x.step.kind === 'approve');
+  assert.deepEqual([approve.step.reach, approve.step.check.vantage], ['internet', 'this-device']);
+  await route.answer(answerOf(approve.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.deepEqual([on.way.id, on.address.url, on.address.check.vantage], ['own-address:session', 'https://app.owner.example', 'this-device']);
+  await route.stop();
+});
+
+test('an address the relay drops whose removal cannot be confirmed blocks a new route until removal is confirmed, then the route comes back', async t => {
+  const w = await sessionWorld(t);
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  const seen = invariant(route, { get at() { return Date.now(); } });
+  const asked = await until(route, x => x.status === 'needs-you', 30000);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  const first = new URL(on.address.url).origin;
+  const firstHandle = (await openForwardState({ home: w.home, app: 'faravan' }).read()).run.handle;
+  // The relay drops the address and the provider's helper cannot be confirmed closed.
+  const droppedAt = Date.now();
+  w.dropped.add(first);
+  w.stuck.add(first);
+  const down = await until(route, x => x.status === 'down', 30000);
+  assert.equal(down.down.cause, 'provider');
+  const removing = await until(route, x => x.cleanup.state === 'unconfirmed', 30000);
+  assert.ok(removing, 'the outage does not wait silently');
+  assert.equal(removing.cleanup.next.retrying, true, JSON.stringify(removing.cleanup));
+  assert.match(removing.cleanup.next.words, /earlier address/);
+  assert.notEqual(removing.exposure, 'none', 'the earlier route may still exist');
+  assert.equal(removing.down.retrying, true);
+  // A route that may still be live blocks a new one: nothing opens while its removal is unconfirmed.
+  await sleep(3000);
+  assert.deepEqual((await openForwardState({ home: w.home, app: 'faravan' }).read()).run.handle, firstHandle, 'still the one route');
+  assert.ok(!seen.some(x => x.status === 'on' && x.revision > down.revision), 'no second route while the first may be live');
+  const settledAt = Date.now();
+  w.stuck.clear();
+  const back = await until(route, x => x.status === 'on' && x.address.url !== on.address.url, 60000);
+  const backAt = Date.now();
+  assert.ok(back, `back on a new address: ${JSON.stringify(route.snapshot())}`);
+  assert.equal(back.cleanup.state, 'none');
+  assert.equal(back.exposure, 'published');
+  assert.ok(!seen.some(x => x.status === 'on' && x.address.url === on.address.url && x.revision > down.revision));
+  t.diagnostic(`down ${Date.parse(down.down.since) - droppedAt} ms after the drop; on again ${backAt - settledAt} ms after the earlier route could be removed`);
+  await route.stop();
+});
+
+// --- Staying up ----------------------------------------------------------------------------------------------
+
+test('a lost route the app still wants is retried until it is back: down stays retrying from the same moment', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  const halted = [];
+  route.on('halted', event => halted.push(event));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  // The route is gone, and the provider refuses every new route for longer than the 0.5 retry budget.
+  let refusals = 0;
+  const expose = s.w.api.expose;
+  s.w.api.expose = async request => { if (refusals < 8) { refusals++; throw Object.assign(new Error('provider down'), { code: 'provider_unavailable' }); } return expose(request); };
+  const firstId = [...s.w.routes.keys()][0];
+  s.w.routes.delete(firstId);
+  const down = await until(route, x => x.status === 'down');
+  const since = down.down.since;
+  await waitFor(() => refusals >= FAST.attempts + 2, 10000);
+  const still = route.snapshot();
+  assert.equal(still.status, 'down');
+  assert.deepEqual([still.down.since, still.down.retrying], [since, true]);
+  assert.equal(halted.length, 0, 'it never gives up while the app wants the route');
+  const back = await until(route, x => x.status === 'on', 15000);
+  assert.ok(back, 'back once the provider answers');
+  assert.equal(refusals, 8);
+});
+
+test('after the computer sleeps the earlier proof is dropped and the route is proven again at once', async t => {
+  const mono = { at: 0 };
+  const s = await scripted(t, { validMs: 60_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await sleep(100);
+  const checks = s.count('routeStatus');
+  const causes = [];
+  route.on('snapshot', x => { if (x.status === 'down') causes.push(x.down.cause); });
+  // Wall time jumps an hour; monotonic time does not move (the process was suspended).
+  s.clock.at += 3_600_000;
+  const again = await waitFor(() => s.count('routeStatus') > checks && route.snapshot().status === 'on', 3000);
+  assert.ok(again, 'proven again and on');
+  assert.deepEqual([...new Set(causes)], ['sleep'], 'down only while unproven, as a sleep');
+  assert.ok(Date.parse(route.snapshot().address.validUntil) > s.clock.at);
+});
+
+test('a change of network interfaces proves the route again at once; a failed check then says network', async t => {
+  let interfaces = { eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] };
+  const s = await scripted(t, { validMs: 3_600_000, options: { networkInterfaces: () => interfaces, pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await sleep(100);
+  let checks = s.count('routeStatus');
+  interfaces = { wlan0: [{ address: '198.51.100.7', family: 'IPv4', internal: false }] };
+  assert.ok(await waitFor(() => s.count('routeStatus') > checks, 2000), 'checked at once, not at half the proof validity');
+  assert.equal(route.snapshot().status, 'on');
+  const firstId = [...s.w.routes.keys()][0];
+  s.w.statusScript = request => request.handle.id === firstId ? routeView({ handle: request.handle, state: 'unverified', target: `127.0.0.1:${s.port}` }) : null;
+  checks = s.count('routeStatus');
+  interfaces = { eth0: [{ address: '192.0.2.11', family: 'IPv4', internal: false }] };
+  const down = await until(route, x => x.status === 'down', 3000);
+  assert.equal(down.down.cause, 'network');
+});
+
+test('the optional capabilities are used only when present: no lease or mark is asked for without them', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const [, request] = s.w.calls.find(([name]) => name === 'expose');
+  assert.equal(request.ownerLease, undefined);
+  assert.equal(request.ingress, undefined);
+  const { classifyIngress } = await import('../../packages/gozar-node/forward.mjs');
+  assert.deepEqual(classifyIngress({ headers: {} }), { through: 'unknown' }, 'without the registry nothing is called local');
+  const api = await import('../../packages/gozar-node/api.mjs');
+  assert.deepEqual(api.ingress({ headers: {} }), { through: 'unknown' });
+  assert.equal(api.mayTreatAsLocal({ ingress: api.ingress({ headers: {} }), exposure: 'none' }), false);
+});
+
+// --- Model rules: a stop is final, every provider call is re-checked, nothing is left owed ---------------------
+
+test('setupResult: a setup step that completes after the person stopped is not taken, and the route stays off', async t => {
+  const s = await scripted(t);
+  const scope = { scopeId: 'scope-1', configurationRevision: 'cfg-1' };
+  const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
+  s.w.offer = entry;
+  let land = null;
+  s.w.setup = {
+    async run(request) {
+      if (request.expectedSetupRevision === 0) return { state: 'authorization-required', revision: 1, nextAction: entry, scope };
+      // The step is in flight at the provider when the person stops; it completes afterwards.
+      await new Promise(resolve => { land = resolve; });
+      s.w.offer = null;
+      return { state: 'complete', revision: 2, nextAction: null, scope };
+    },
+    read() { return { state: 'complete', revision: 2, nextAction: null, scope }; },
+  };
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  assert.ok(await waitFor(() => land), 'the setup step is in flight');
+  const stopping = route.stop();
+  assert.ok(await waitFor(async () => (await s.state()).run.phase === 'stopping'), 'the stop is persisted before anything is waited on');
+  const before = s.count('catalogRoutes');
+  land();
+  await stopping;
+  const record = await s.state();
+  assert.deepEqual([record.run.phase, record.run.setup, record.cleanup.certainty], ['stopped', null, 'settled']);
+  assert.equal(route.snapshot().status, 'off');
+  assert.equal(route.snapshot().intent, 'off');
+  assert.equal(s.count('catalogRoutes'), before, 'the late completion did not carry the run on');
+  assert.equal(s.count('expose'), 0, 'and opened nothing');
+});
+
+test('writeTombstone: a route request still on the wire when the person stops is recorded under the stop and removed; exposure is none only after', async t => {
+  const s = await scripted(t);
+  let land = null;
+  const expose = s.w.api.expose;
+  s.w.api.expose = async request => { await new Promise(resolve => { land = resolve; }); return expose(request); };
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  assert.ok(await waitFor(() => land), 'the route request is on the wire');
+  const stopping = route.stop();
+  assert.ok(await waitFor(async () => (await s.state()).run.phase === 'stopping'));
+  assert.equal(exposureOf(await s.state(), true), 'applying', 'a request on the wire is not none');
+  assert.equal(exposureOf(await s.state(), false), 'unknown');
+  land();
+  await stopping;
+  const record = await s.state();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'settled']);
+  assert.equal(s.w.routes.size, 0, 'the route that landed after the stop was removed');
+  assert.equal(s.count('closeRoute'), 1);
+  assert.equal(exposureOf(record, false), 'none');
+  assert.equal(route.snapshot().status, 'off');
+});
+
+test('sendRefusal: the check right before a provider call refuses a stopping run, a moved-on operation, and an ended or changed approval', () => {
+  const run = { id: 'run-1', generation: 2 };
+  const record = (change = {}) => ({ run: { id: 'run-1', generation: 2, operationId: 'op-1', handle: null, provider: 'p', phase: 'starting',
+    setup: { operationId: 'setup-1', provider: 'p' }, ...change.run }, approval: { fingerprint: 'sha256:a', ...change.approval } });
+  const route = { run, operationId: 'op-1', fingerprint: 'sha256:a' };
+  assert.equal(sendRefusal(record(), route), null);
+  assert.equal(sendRefusal(record(), { run, setupId: 'setup-1' }), null);
+  assert.equal(sendRefusal(null, route), 'stopped_by_user');
+  assert.equal(sendRefusal(record({ run: { phase: 'stopping' } }), route), 'stopped_by_user');
+  assert.equal(sendRefusal(record({ run: { phase: 'stopped' } }), route), 'stopped_by_user');
+  assert.equal(sendRefusal(record({ run: { generation: 3 } }), route), 'stopped_by_user', 'another run');
+  assert.equal(sendRefusal(record({ run: { operationId: 'op-2' } }), route), 'candidate_stale');
+  assert.equal(sendRefusal(record({ run: { handle: { kind: 'session', id: 'r', generation: 1 } } }), route), 'candidate_stale', 'already landed');
+  assert.equal(sendRefusal(record({ run: { setup: null } }), { run, setupId: 'setup-1' }), 'candidate_stale');
+  assert.equal(sendRefusal(record({ approval: { endedAt: '2026-01-01T00:00:00.000Z' } }), route), 'consent_required', 'the provider ended it');
+  assert.equal(sendRefusal(record({ approval: { fingerprint: 'sha256:b' } }), route), 'consent_required', 'another approval');
+  assert.equal(sendRefusal({ ...record(), approval: null }, route), 'consent_required');
+});
+
+test('settle finishes a stop cut short by a crash, with the route turned off, and gives the snapshot', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await rejects(s.engine().settle({ app: 'faravan' }), 'busy');
+  await route.release({ deadlineMs: 1000 });
+  // ORCHESTRATION CUT (labeled): the app died after persisting the stop and before removing the route.
+  await rewrite(s.home, content => ({ ...content, run: { ...content.run, phase: 'stopping' } }));
+  assert.equal(exposureOf(await s.state(), false), 'unknown');
+  // The removal cannot be confirmed yet: the snapshot says so, and the debt stays recorded.
+  const close = s.w.api.closeRoute;
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return { cleanup: { state: 'unconfirmed' } }; };
+  const owed = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([owed.status, owed.intent, owed.cleanup.state, owed.exposure], ['cleanup-unconfirmed', 'off', 'unconfirmed', 'unknown']);
+  assert.equal(owed.error?.code, 'cleanup_debt');
+  s.w.api.closeRoute = close;
+  const done = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([done.status, done.intent, done.cleanup.state, done.exposure], ['off', 'off', 'confirmed', 'none']);
+  assert.equal(s.w.routes.size, 0);
+  assert.equal(s.count('expose'), 1, 'settle starts nothing');
+  assert.equal((await s.state()).run.phase, 'stopped');
+  // Nothing owed: settle is a no-op that still answers.
+  assert.equal((await s.engine().settle({ app: 'faravan' })).status, 'off');
+  await rejects(s.engine().settle({ app: 'faravan', port: 1 }), 'invalid_input');
+});
+
+test('startup finishes a stop cut short before it starts: the earlier route is removed, never reattached', async t => {
+  const s = await scripted(t);
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const firstId = [...s.w.routes.keys()][0];
+  await first.release({ deadlineMs: 1000 });
+  // ORCHESTRATION CUT (labeled): the app died while stopping.
+  await rewrite(s.home, content => ({ ...content, run: { ...content.run, phase: 'stopping' } }));
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const on = await until(second, x => x.status === 'on');
+  assert.ok(on, JSON.stringify(second.snapshot()));
+  assert.ok(!s.w.routes.has(firstId), 'the earlier route was removed');
+  assert.equal(s.w.routes.size, 1);
+  assert.equal(s.count('expose'), 2, 'a fresh route');
+  assert.equal((await s.state()).run.generation, 2, 'under a fresh run');
+});
+
+test('fromOtherBoot: a session route recorded in another boot is gone, and the next start replaces it without waiting for its removal', async t => {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { bootId: async () => boot } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  assert.equal((await s.state()).bootId, 'boot-a', 'a session route is recorded with its boot');
+  const firstId = [...s.w.routes.keys()][0];
+  await first.release({ deadlineMs: 1000 });
+  // The computer restarted: the route's controller is gone and cannot confirm a removal.
+  boot = 'boot-b';
+  const close = s.w.api.closeRoute;
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return { cleanup: { state: 'unconfirmed' } }; };
+  const mark = s.w.calls.length;
+  const second = s.start();
+  const on = await until(second, x => x.status === 'on');
+  s.w.api.closeRoute = close;
+  t.after(() => second.stop().catch(() => {}));
+  assert.ok(on, JSON.stringify(second.snapshot()));
+  const later = s.w.calls.slice(mark);
+  assert.ok(!later.some(([name, request]) => name === 'routeStatus' && request.handle.id === firstId), 'the gone route is not waited on');
+  assert.equal(s.count('expose'), 2, 'a new route, under the saved approval');
+  const record = await s.state();
+  assert.notEqual(record.run.handle.id, firstId);
+  assert.equal(record.bootId, 'boot-b');
+  assert.equal(record.cleanup.certainty, 'settled');
+});
+
+test('offline: with no usable network the route is down for the network, nothing is removed or opened, and it is proven again when the network is back', async t => {
+  const wired = { eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] };
+  let interfaces = wired;
+  const s = await scripted(t, { validMs: 2000, options: { networkInterfaces: () => interfaces, pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const exposes = s.count('expose'), closes = s.count('closeRoute');
+  interfaces = { lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }] };
+  const down = await until(route, x => x.status === 'down', 3000);
+  assert.equal(down.down.cause, 'network');
+  await sleep(2500);
+  assert.equal(route.snapshot().status, 'down');
+  assert.deepEqual([s.count('expose'), s.count('closeRoute')], [exposes, closes], 'nothing torn down or opened while offline');
+  interfaces = wired;
+  const back = await until(route, x => x.status === 'on', 3000);
+  assert.ok(back, 'proven again once the network is back');
+  // Every check failing on the network counts the same way: down for the network, never replaced.
+  const checks = s.count('routeStatus');
+  s.w.statusScript = () => { throw Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' }); };
+  const failing = await until(route, x => x.status === 'down', 3000);
+  assert.equal(failing.down.cause, 'network');
+  assert.ok(await waitFor(() => s.count('routeStatus') > checks + 4, 5000), 'checked again and again');
+  assert.deepEqual([s.count('expose'), s.count('closeRoute')], [exposes, closes]);
+  s.w.statusScript = null;
+  assert.ok(await until(route, x => x.status === 'on', 3000), 'on again once the checks pass');
+});

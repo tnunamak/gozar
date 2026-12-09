@@ -9,6 +9,22 @@
 - **A sleeping computer does not count as an absent app.** The lease counts only time the machine is awake on the same boot. After a sleep or a clock change, a route reads `unverified` until it passes a new check.
 - **A route ends cleanly with a restart.** After the computer restarts, status for a route that was running reads `released`, or `lost` while its cleanup is still owed, at once. Closing it finishes that cleanup without touching any process that started after the restart.
 - **Helper processes end with their route's controller.** Every helper a controller starts exits within 5 s of the controller's exit, however the controller ended. A controller stopped by a signal removes its route first.
+- **An app can start a route and show its state at once.** `forward.start(request)` returns the managed route before anything is published. `route.snapshot()` and `route.on('snapshot')` give one plain-JSON status object: whether the route is on, its address, the step waiting for the person, progress, outage and cleanup state, and the operation id of the current start or rebuild. The route is shown as on only while a check of its public HTTPS address is valid; an address that only this computer can open never counts. While the app holds the route, Gozar keeps that proof current by checking through the public address; when a provider drops the address while its process keeps running, the route is down from the first failed check (`down.cause: 'provider'`) and is replaced under the same approval after two failed checks. `await forward(request)` is unchanged.
+- **Steps are answered by id and survive a restart.** `route.answer({ stepId, stepRevision, generation, ... })` acts only on the step shown now; an answer to a changed step rejects with the new code `step_changed` and the current step. A step keeps its id across restarts, and a setup step that was approved before the app stopped continues where it was instead of starting over. When Gozar cannot read back whether an approved setup step took effect, it shows a wait step and retries nothing. A locked secret store gives a step that says so; no secret value is saved.
+- **Approval asks say why.** An approval step carries `reason` (`first-time`, `changed`, `library-updated`, `approval-ended` or `unknown`). Time alone never ends an approval; a change to the provider, its disclosed facts, the account, the library or the stated `protection` asks again.
+- **`owner`, `adopt` and `protection` on the forward request.** `owner` uses the provider settings saved under that owner; `adopt: handle` takes an existing route into the managed record when it still qualifies, and otherwise removes it and asks once; `protection` states what guards the app and is part of the approval.
+- **`stop()` and `release()`.** `stop()` turns the route off and confirms removal; `release({ deadlineMs })` lets the app exit while keeping the route and any waiting step for the next start.
+- **`exposure({ app, owner })` and `mayTreatAsLocal({ ingress, exposure })`.** An app can ask, from saved records alone, whether any of its routes may be reachable, and treat a request as local only when it did not come through a route and nothing is exposed.
+- **Ways: an app can list how it can be reached and let the person choose.** `plan({ app, port, needs, protection, owner })` lists the ways the app can be reached now, recommended first, with words, facts, the number of steps and what they ask, without changing anything; `plan.diagnostics` says why other ways are not offered. `forward.start({ way })` uses only the chosen way. An address the person runs themselves is offered as a way and used only when chosen; Gozar checks the HTTPS origin the person gives before anything acts.
+- **`needs` on `forward.start`.** An app can ask for a tailnet or local network address (`reach`), plain HTTP on a local network (`transport: 'http'`), or an address that does not change (`addressMayChange: false`). The snapshot's address says its reach and how it was checked.
+- **A route the app wants stays up.** A lost route is retried until it is back, keeping when the outage began. After the computer sleeps, or its clock or network changes, the route is proven again at once, and the snapshot's `down.cause` says `sleep`, `network` or `provider`. With no network, the route waits for it instead of being replaced. After the computer restarts, a session route from before is replaced at once. A route whose removal is not yet confirmed is shown with Gozar's next step, and no second route opens beside it until the removal is confirmed.
+- **A stop is final, and `settle({ app, owner })` finishes one that was cut short.** A route request or setup step that reaches the provider after the person stops never turns the route on; a route that lands then is removed. Each provider call is checked against the saved stop and approval just before it is made. If the app exits while stopping, `settle` (or the next `forward.start`) finishes the stop and retries unconfirmed removals, even with the route turned off.
+- **`ingress(req)`** tells whether a request came through one of the app's routes; it answers `unknown` when Gozar cannot tell.
+- **`createTestingWorld()` in `@tnunamak/gozar/testing` gives tests a deterministic world.** It has a clock you move by hand (`clock.advance(ms)` moves wall and monotonic time, `await clock.sleep(ms)` moves wall time only), a network whose interface inventory you change, scripted tunnel providers, a pretend process list and an in-memory secret store. Nothing in it waits on a real timer, opens a port or starts a process.
+
+### Changed
+
+- The managed forward record is now version 2. This release reads version 1 records; an earlier release refuses a version 2 record instead of misreading it.
 
 ## 0.5.12
 
@@ -16,10 +32,6 @@
 
 - Apps can show the name, summary and traffic reader for each remote access option with the `person` fields from `listProviders`. Use `offered` to show options available in this release. An adapter can declare `notOfferedReason` to explain why a way is unavailable.
 - Setup actions and input requirements can show a title, directions for where to find the value, and a field label through `person`. Built-in adapters declare these strings in `setupCopy`.
-
-### Added
-
-- **`createTestingWorld()` in `@tnunamak/gozar/testing` gives tests a deterministic world.** It has a clock you move by hand (`clock.advance(ms)` moves wall and monotonic time, `await clock.sleep(ms)` moves wall time only), a network whose interface inventory you change, scripted tunnel providers, a pretend process list and an in-memory secret store. Nothing in it waits on a real timer, opens a port or starts a process.
 
 ### Changed
 

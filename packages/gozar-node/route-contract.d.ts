@@ -299,7 +299,7 @@ export type GozarErrorCode =
   | 'route_conflict' | 'address_changed' | 'stopped_by_user' | 'handing_back' | 'verification_failed'
   | 'provider_unavailable' | 'cleanup_debt' | 'unsupported' | 'ambiguous_route' | 'busy' | 'internal_error'
   | 'configuration_stale'|'configuration_in_use'|'secret_in_use'|'secret_backend_locked'|'secret_backend_unavailable'
-  | 'host_policy_denied'|'artifact_integrity_failed'|'configuration_migration_required'|'proof_refresh_unsupported'|'operation_conflict';
+  | 'host_policy_denied'|'artifact_integrity_failed'|'configuration_migration_required'|'proof_refresh_unsupported'|'operation_conflict'|'step_changed';
 // 'busy': a lock is held; retry after a pause. 'internal_error': an unexpected Gozar fault.
 
 export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; message: string; nextAction: Action | null } };
@@ -684,7 +684,138 @@ export type ForwardRequest = {
   port: number;
   policy?: ForwardPolicy;
   onAction?: ForwardActionHandler;
+  /** The configuration owner: provider settings and credentials saved under this owner are used. Default `forward:<app>`. */
+  owner?: string;
+  /** The id of a lasting provider route. Default `forward-<app>`; an adopted lasting route keeps its own. */
+  routeId?: string;
+  /** What guards the target, shown in the approval and part of it. Default 'unknown'. */
+  protection?: RouteProtection;
+  /** An existing route of this owner, by exact handle, to take into the managed record (see `forward.start`). */
+  adopt?: Handle;
 };
+
+/** What guards the published target: the app's own statement. */
+export type RouteProtection = 'sign-in-required' | 'open' | 'unknown';
+
+/** What the app needs from an address. Default: internet reach over HTTPS, an address that may change. */
+export type RouteNeeds = {
+  reach?: 'internet' | 'tailnet' | 'lan';
+  /** 'http' only with reach 'lan'. */
+  transport?: 'https' | 'http';
+  /** false: only ways whose address stays the same. */
+  addressMayChange?: boolean;
+};
+
+/** `forward.start` takes the same request without `onAction`: steps are answered through `route.answer`. */
+export type ManagedRouteRequest = Omit<ForwardRequest, 'onAction'> & {
+  needs?: RouteNeeds;
+  /** A way id from `plan()`: only that provider and kind is used. An address the owner runs is used only when chosen. */
+  way?: string;
+};
+
+/** One way to reach the app, as `plan()` lists it. */
+export type RouteWay = {
+  /** provider:kind, what `forward.start({ way })` takes. */
+  id: string;
+  kind: 'durable' | 'session' | 'attached';
+  lifetime: 'lasting' | 'session';
+  words: { name: string; description: string | null; needs: string | null };
+  facts: { id: string; label: string; value: string | number | boolean | null }[];
+  /** How many steps the person takes before it is on; 0 when it is ready and already approved. */
+  steps: number;
+  asks: ('approve' | 'value' | 'choice' | 'secret' | 'open')[];
+  reach: 'internet' | 'tailnet' | 'lan' | 'this-device' | 'unknown' | null;
+  addressMayChange: boolean;
+};
+
+/** A way that is not offered, with the observed facts that keep it out. */
+export type RouteWayAbsence = { way: string | null; provider: string | null; kind: string | null; missing: string[];
+  policyChanges: ForwardPolicy | null };
+
+export type RoutePlanRequest = { app: string; port: number; needs?: RouteNeeds; protection?: RouteProtection; owner?: string; policy?: ForwardPolicy };
+
+/** One step for the person. `id` is stable across restarts; `revision` changes whenever its content changes. */
+export type RouteStep = {
+  id: string;
+  revision: string;
+  /** The run generation the step belongs to; an answer must name it. */
+  generation: number;
+  kind: 'approve' | 'value' | 'secret' | 'choice' | 'open' | 'wait';
+  /** Why an approval is asked: null for a setup or wait step. */
+  reason: null | 'first-time' | 'changed' | 'library-updated' | 'approval-ended' | 'unknown';
+  words: { title: string | null; body: string | null; help: string | null; field?: string };
+  facts: Fact[];
+  /** kind 'choice': the accepted values. */
+  options?: { value: string; label: string }[];
+  /** kind 'value': the kind of text Gozar validates. */
+  format?: string;
+  link?: string;
+  /** The secret store was locked or unavailable: nothing was stored; enter the value again. */
+  blocked?: 'secret-store-unavailable';
+  /** kind 'wait': whether an approved setup step took effect cannot be read back yet; nothing is retried meanwhile. */
+  outcome?: 'unknown';
+  /** kind 'approve' for a route: the loopback listener, as host:port. */
+  target?: string;
+  /** kind 'approve' for a route: who can reach the address, and from where Gozar checks it. */
+  reach?: string;
+  check?: { vantage: string };
+};
+
+/** The answer to the current step. `approve: false` declines (and, for a wait step, stops the route). */
+export type RouteAnswer = { stepId: string; stepRevision: string; generation: number } & (
+  | { approve: boolean }
+  | { value: string }
+  | { choice: string }
+  | { secret: string });
+
+/** May any route of this app be reachable now. Only 'none' means not. */
+export type RouteExposure = 'none' | 'applying' | 'published' | 'unknown';
+
+/** The status object: plain JSON. `status` is 'on' exactly when `address` is non-null. */
+export type RouteSnapshot = {
+  version: 1;
+  app: string;
+  /** Increases on every change. */
+  revision: number;
+  intent: 'on' | 'off';
+  status: 'off' | 'starting' | 'needs-you' | 'on' | 'down' | 'stopping' | 'cleanup-unconfirmed';
+  exposure: RouteExposure;
+  /** The only address to give other programs: verified, inside its proof validity, public HTTPS. */
+  address: null | { url: string; reach: 'internet' | 'tailnet' | 'lan'; canChange: boolean; verifiedAt: string; validUntil: string;
+    check: { vantage: string; streaming: boolean } };
+  way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
+  step: RouteStep | null;
+  progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
+  down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'unknown'; retrying: boolean; words: string };
+  /** 'unconfirmed' with `next` while an earlier route's removal is unconfirmed after its provider withdrew it. */
+  cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; next: null | { words: string; retrying: boolean } };
+  protection: RouteProtection;
+  /** The operation id of the current start or rebuild, as a host's own origin acknowledgment receives it. */
+  operationId: string | null;
+  /** Why a start ended: its typed code, message and, for requirements_unsatisfied, the per-provider rows. */
+  error: null | { code: GozarErrorCode; message: string; unmet?: ForwardUnmet[] };
+};
+
+/** The managed route `forward.start` returns at once. */
+export type ManagedRoute = {
+  snapshot(): RouteSnapshot;
+  /** 'snapshot' delivers the current snapshot at once, then every new revision. The 0.5 events stay available. */
+  on(type: 'snapshot', listener: (snapshot: RouteSnapshot) => void): ForwardUnsubscribe;
+  on(type: 'change', listener: (event: ForwardChange) => void): ForwardUnsubscribe;
+  on(type: 'down', listener: (event: ForwardDown) => void): ForwardUnsubscribe;
+  on(type: 'back', listener: (event: ForwardBack) => void): ForwardUnsubscribe;
+  on(type: 'action', listener: (action: ForwardAction) => void): ForwardUnsubscribe;
+  on(type: 'halted', listener: (event: ForwardHalted) => void): ForwardUnsubscribe;
+  /** Acts only on the current step; any other id, revision or generation rejects `step_changed` with `error.step`. */
+  answer(answer: RouteAnswer): Promise<RouteSnapshot>;
+  /** The person turned it off: remove the route, roll back uncommitted setup. Rejects cleanup_debt if removal is unconfirmed. */
+  stop(): Promise<RouteSnapshot>;
+  /** The app is shutting down: keep the intent, the route and any pending step for the next start. */
+  release(options?: { deadlineMs?: number }): Promise<RouteSnapshot>;
+};
+
+/** A refused answer: the step changed. `step` is the current one (or null). */
+export interface StepChangedError extends GozarThrownError { code: 'step_changed'; step: RouteStep | null }
 
 /** Typed facts about the selected provider. `traffic.providerCanReadPayload` lets the app choose its own encryption. */
 export type ForwardProvider = {
@@ -750,6 +881,35 @@ export interface ForwardCleanupDebtError extends GozarThrownError { code: 'clean
 
 /** Publish the listener on port. With onAction, user steps run inside the call. Returns one current resource. */
 export function forward(request: ForwardRequest): Promise<ForwardRoute>;
+export namespace forward {
+  /** The managed route, returned at once; read `snapshot()` and answer steps by id. Invalid input throws. */
+  function start(request: ManagedRouteRequest): ManagedRoute;
+  /** The same as the package's `settle`. */
+  function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
+  /** The same as the package's `plan`. */
+  function plan(request: RoutePlanRequest): Promise<RouteWay[]>;
+  namespace plan {
+    function diagnostics(request: RoutePlanRequest): Promise<RouteWayAbsence[]>;
+  }
+}
+/** The ways this app can be reached now, recommended first. Read-only: starts, writes and asks nothing. */
+export function plan(request: RoutePlanRequest): Promise<RouteWay[]>;
+export namespace plan {
+  /** Every way that is not offered, with its reasons. */
+  function diagnostics(request: RoutePlanRequest): Promise<RouteWayAbsence[]>;
+}
+/**
+ * Finish what a stopped or interrupted route of this app still owes: a stop cut short is finished and unconfirmed
+ * removals are retried, even with the route turned off. Starts and removes nothing the app still wants. Resolves
+ * with the snapshot; rejects with `busy` while a live process manages the app. `forward.start` settles first too.
+ */
+export function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
+/** From the persisted records alone, no live manager needed: may any route of this app (or `owner`) be reachable now. */
+export function exposure(request: { app: string; owner?: string }): Promise<RouteExposure>;
+/** Did this request reach the app through one of this process's routes? 'unknown' whenever Gozar cannot tell. */
+export function ingress(request: unknown): { through: 'route'; routeKey: string } | { through: 'not-a-route' } | { through: 'unknown' };
+/** True only for ingress 'not-a-route' (or `{ through: 'not-a-route' }`) with exposure 'none'. */
+export function mayTreatAsLocal(request: { ingress: 'route' | 'not-a-route' | 'unknown' | { through: string }; exposure: RouteExposure }): boolean;
 export function createGozar(options?: GozarOptions): import('./embedding-contract.js').HostEmbeddingMethods & {
  catalogRoutes: typeof catalogRoutes; expose: (request:ExposeRequest)=>Promise<RouteView>;
  ensureRoute: typeof ensureRoute; adoptRoute: typeof adoptRoute; routeStatus: typeof routeStatus;
@@ -762,4 +922,10 @@ export function createGozar(options?: GozarOptions): import('./embedding-contrac
  listRoutes:typeof listRoutes;
  /** The same `forward` as the package root, bound to this configured API: its registry, secret backend, host capabilities, identity and origin acknowledgment apply. */
  forward: typeof forward;
+ /** The same `exposure` as the package root, over this factory's `forwardHome`. */
+ exposure: typeof exposure;
+ /** The same `plan` as the package root, over this factory's registry. */
+ plan: typeof plan;
+ /** The same `settle` as the package root, over this factory's `forwardHome`. */
+ settle: typeof settle;
 };

@@ -1905,7 +1905,8 @@
         "artifact_integrity_failed",
         "configuration_migration_required",
         "proof_refresh_unsupported",
-        "operation_conflict"
+        "operation_conflict",
+        "step_changed"
       ]
     },
     "GozarError": {
