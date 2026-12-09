@@ -44,7 +44,8 @@ test('Serve discloses local TLS readers and public certificate names without pro
   assert.equal(definition.capabilities.reach, 'tailnet');
   assert.equal(definition.capabilities.traffic.tlsTermination, 'endpoint');
   assert.deepEqual(definition.capabilities.traffic.readers, ['this device (local tailscaled)']);
-  assert.equal(definition.capabilities.traffic.providerCanReadPayload, null);
+  assert.equal(definition.capabilities.traffic.providerCanReadPayload, false);
+  assert.match(definition.capabilities.traffic.evidenceRef, /kb\/1232\/derp-servers/);
   for (const id of ['public-names', 'certificate-logs']) {
     assert.equal(fact(definition, id).known, true);
     assert.equal(fact(definition, id).value, true);
