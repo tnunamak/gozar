@@ -176,14 +176,14 @@
       "transport": "https",
       "traffic": {
         "tlsTermination": "endpoint",
-        "providerCanReadPayload": null,
+        "providerCanReadPayload": false,
         "readers": [
           "this device (local tailscaled)"
         ],
         "metadataVisibleTo": [
           "unknown"
         ],
-        "evidenceRef": "https://tailscale.com/kb/1312/serve (accessed 2026-11-12) ; https://tailscale.com/pricing (accessed 2026-11-12)"
+        "evidenceRef": "https://tailscale.com/kb/1312/serve (accessed 2026-11-12) ; https://tailscale.com/pricing (accessed 2026-11-12) ; https://tailscale.com/kb/1232/derp-servers (accessed 2026-12-09): \"Because Tailscale private keys never leave the local device that generated them, it's impossible for a DERP server to decrypt your traffic.\" ; https://tailscale.com/kb/1153/enabling-https (accessed 2026-12-09): the certificate's private key is generated and stored locally and Tailscale never sees it"
       },
       "address": {
         "stability": "stable",

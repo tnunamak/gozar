@@ -30,6 +30,7 @@
 ### Changed
 
 - The managed forward record is now version 2. This release reads version 1 records; an earlier release refuses a version 2 record instead of misreading it.
+- **The Tailscale network way now says Tailscale cannot read the traffic.** Its traffic facts declare that the provider cannot read the payload, citing Tailscale's DERP relay page: "Because Tailscale private keys never leave the local device that generated them, it's impossible for a DERP server to decrypt your traffic." A route approved for that way is asked for approval once, because a disclosed fact changed.
 
 ## 0.5.12
 
