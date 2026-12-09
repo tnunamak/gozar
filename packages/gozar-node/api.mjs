@@ -62,8 +62,8 @@ export const detect = catalogRoutes;
 
 // Kept service and hand-back exports (also at @tnunamak/gozar/service).
 export { addService, statusServices, removeService, createServiceVerifier, releaseRoute, confirmHandBack, cancelHandBack } from './service.mjs';
-/** Which route, if any, carried this request: `ingress(req)` -> `{ through: 'route', routeKey } | { through: 'unknown' } | { through: 'not-a-route' }`. */
-export { classifyRequest as ingress, PROXIED_REQUEST as proxiedRequest } from './ingress-registry.mjs';
+/** The request an app receives through a gated route, as data (see `ingress` above). */
+export { PROXIED_REQUEST as proxiedRequest } from './ingress-registry.mjs';
 
 /**
  * `expose` is the route request (schemaVersion 1). The earlier port-and-flags call started the earlier session controller, which no

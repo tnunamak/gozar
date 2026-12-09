@@ -51,7 +51,7 @@ test('documented package install pins match the package version', async () => {
   let pins = 0;
   for (const path of documents) {
     const text = await readFile(join(root, path), 'utf8');
-    for (const match of text.matchAll(/@tnunamak\/gozar@(\d+\.\d+\.\d+)/g)) {
+    for (const match of text.matchAll(/@tnunamak\/gozar@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)) {
       assert.equal(match[1], version, `${path}: stale install pin ${match[0]}`);
       pins++;
     }
