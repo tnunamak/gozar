@@ -192,12 +192,19 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `operationId` | The operation id of the current start or rebuild, as the host's own origin acknowledgment receives it |
 | `error` | Why a start ended, with its typed code, or `null` |
 
-`status` is `'on'` exactly when `address` is set, and `address` is set only from a proof:
-a verified check of a public HTTPS address, taken from a public vantage or through the
-public address from this device, whose validity has not run out. An address that only
-this computer or its LAN can open never turns the route on. While the app holds the route,
-Gozar keeps that proof current: before the proof runs out it checks the route again through
-its public address. A provider can drop an address without warning while its own process
+`status` is `'on'` exactly when `address` is set, and `address` is set only from a proof
+whose validity has not run out, for the reach the app asked for in `needs`:
+
+| `needs` | The proof that turns the route on |
+|---|---|
+| `reach: 'internet'` (the default) | A verified check of an HTTPS address on a public host, taken from a public vantage or through the public address from this device |
+| `reach: 'tailnet'` | A verified check of an HTTPS address from a tailnet provider; a route whose check did not run is not on |
+| `reach: 'lan'` | A verified check of an address on a local network host from a local network provider, over HTTPS, or over plain HTTP only when the app asked for `transport: 'http'`; a route whose check did not run is not on |
+
+An address that only this computer can open never turns the route on, whatever the reach, and
+neither does an address of another reach than the one asked for (a local network address when the
+app asked for `'internet'`, say). While the app holds the route, Gozar keeps that proof current:
+before the proof runs out it checks the route again through its address. A provider can drop an address without warning while its own process
 keeps running; the address then fails that check. The route is `down` from the first failed
 check, with `down.cause: 'provider'`; after two failed checks Gozar removes it, confirms the
 removal, opens a new one under the same approval, and turns `on` again only once the new
@@ -211,8 +218,11 @@ proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfa
 is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
 or while every check fails on the network, the route is `down` with `down.cause: 'network'`; Gozar
 removes and opens nothing then, and proves the route again when the network is back. After the computer
-restarts, a session route from before the restart is gone with it, so the next start replaces it at once
-without waiting for its removal to be confirmed. A lasting route is renewed in
+restarts, a session route from before the restart ended with it: the next start does not wait for it or
+take it back. It asks the library to remove it, which finishes the removal from the saved record, and opens
+a new route as soon as that removal is confirmed. When the library still reports cleanup it could not
+confirm (the provider's own settings for the route, or the release of the configuration the route held), a
+restart does not settle it: the cleanup stays owed and nothing new opens beside it. A lasting route is renewed in
 place by its provider. A session route cannot overlap its replacement on the same port, so a session
 that ends is replaced after it ends, not before.
 
@@ -236,10 +246,17 @@ the stop, removes the route and resolves once the removal is confirmed, with `in
 off: nothing turns it on again until the app calls `forward.start`, which then begins a new run under the saved
 approval. While a live process manages the route, `settle` rejects with `busy`; that process stops it with `stop()`.
 
-`settle` answers within `deadlineMs` (default 60000, at most 600000). When a provider has not answered by then,
-Gozar saves the stop as unconfirmed cleanup and resolves at once with `status: 'cleanup-unconfirmed'`, the
-`cleanup_debt` error and `cleanup.next` saying how the removal is retried: the next `settle` or `forward.start`
-tries it again. The app is never left waiting on the provider, and the next call is not refused as `busy`.
+`settle` answers within `deadlineMs` (default 60000, at most 600000). When a provider, or settle's own read
+of the saved record, has not answered by then, Gozar saves the stop as unconfirmed cleanup and resolves at once
+with `status: 'cleanup-unconfirmed'`, the `cleanup_debt` error and `cleanup.next` saying how the removal is
+retried: the next `settle` or `forward.start` tries it again. If the stop cannot be saved either, the snapshot
+still says the cleanup is owed. The app is never left waiting on the provider, and the next call is not refused
+as `busy`. Taking the app's lock never waits (a live process is refused at once with `busy`). The deadline does
+not cover two reads and writes of the saved record on this computer: the first read, for the route's owner,
+and the write that saves the stop once the deadline has ended.
+
+`settle` acts for the owner the route was started with. Without `owner`, it reads the owner from the saved
+record; an `owner` that differs from the saved one is refused with `route_conflict`.
 
 A route left on by one release of Gozar can be removed by a later release, in the same boot, even when its
 approval changed and it cannot be taken over: removal rests on the configuration that release saved for exactly
@@ -275,7 +292,19 @@ the account or grant, the library version or the stated `protection`. Time alone
 
 `stop()` is the person turning the route off: it removes the route and resolves once removal
 is confirmed (or rejects with `cleanup_debt`). `release()` is the app shutting down: it keeps
-the intent, the route and any waiting step for the next start.
+the intent (on) and any waiting step for the next start, and the app stops holding the route.
+Who holds the route after `release()` depends on its kind:
+
+- A session route that reaches the app through Gozar's gate is tied to the app by a lease. Its
+  controller keeps the route for a grace period of about 20 seconds of awake time after the app's
+  last beat, then removes it by itself, unless the next `forward.start` takes the lease back first.
+- A lasting route, and an address the person runs themselves, stay until `stop()` or
+  `settle({ app, intent: 'off' })`.
+
+Until a process manages the app again, `exposure` is `'unknown'`, because the saved record still
+names the route. The next `forward.start` takes the route back when it still qualifies, or confirms
+that it was removed; a removal it cannot confirm is shown as cleanup owed (`cleanup-unconfirmed`), and
+nothing new opens beside it. `settle({ app, intent: 'off' })` removes the route without starting it.
 
 `owner` makes the route use the provider settings and credentials the app saved under that
 owner (through the configuration calls), so the host does not admit a second owner for `forward`.

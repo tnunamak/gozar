@@ -55,7 +55,7 @@ import { isAbsolute } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { adoptRouteLease } from './attached-route.mjs';
 import { observeRouteView, refreshInventory, savedRouteMark } from './ingress-registry.mjs';
-import { currentBoot } from './lease-clock.mjs';
+import { awakeClock, currentBoot } from './lease-clock.mjs';
 import { canonicalHome } from './service-state.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
@@ -112,6 +112,8 @@ const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup', 'st
 // A run in either phase is ended: no late result, request or write revives it.
 const STOPPING = new Set(['stopping', 'stopped']);
 const keepStop = (phase, next) => STOPPING.has(phase) ? phase : next;
+/** A run stopped with every removal confirmed and no setup operation left: it owes nothing. */
+const settledStop = content => content.run.phase === 'stopped' && content.cleanup.certainty === 'settled' && !content.run.setup;
 // Errors that say this computer has no network path, not that a route or its controller is gone.
 const NETWORK_ERRORS = new Set(['ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EAI_AGAIN']);
 const networkFailure = error => [error, error?.cause, error?.cause?.cause].some(item => NETWORK_ERRORS.has(item?.code) || NETWORK_ERRORS.has(item?.errno));
@@ -395,14 +397,15 @@ function reconnectPolicy(reconnect) {
 }
 
 export function createForward(api, { home, now = Date.now, reconnect, monotonicNow = () => performance.now(),
-    networkInterfaces = osInterfaces, pollMs = MONITOR_MS, bootId = systemBoot } = {}) {
+    networkInterfaces = osInterfaces, pollMs = MONITOR_MS, bootId = systemBoot, openState = openForwardState } = {}) {
   if (!api || typeof api !== 'object' || typeof api.catalogRoutes !== 'function')
     throw gozarError('invalid_input', 'createForward needs the configured Gozar route api');
   if (typeof home !== 'string' || !isAbsolute(home))
     throw gozarError('invalid_input', 'createForward needs an absolute managed home');
   const retry = reconnectPolicy(reconnect);
-  if (typeof monotonicNow !== 'function' || typeof networkInterfaces !== 'function' || typeof bootId !== 'function' || !Number.isInteger(pollMs) || pollMs < 10)
-    throw gozarError('invalid_input', 'createForward needs monotonicNow, networkInterfaces and bootId functions and an integer pollMs >= 10');
+  if (typeof monotonicNow !== 'function' || typeof networkInterfaces !== 'function' || typeof bootId !== 'function' || typeof openState !== 'function' ||
+      !Number.isInteger(pollMs) || pollMs < 10)
+    throw gozarError('invalid_input', 'createForward needs monotonicNow, networkInterfaces, bootId and openState functions and an integer pollMs >= 10');
 
   /**
    * forward({ app, port, policy, onAction }) resolves to ONE managed resource:
@@ -456,7 +459,7 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
 
   const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, owner: admitted.owner, needs: admitted.needs, way: admitted.way,
     ownerGiven: admitted.ownerGiven, adopt: admitted.adopt, protection: admitted.protection, routeId: admitted.routeId, target: `127.0.0.1:${admitted.port}`,
-    policy: admitted.policy, onAction: admitted.onAction, state: openForwardState({ home, app: admitted.app }),
+    policy: admitted.policy, onAction: admitted.onAction, state: openState({ home, app: admitted.app }),
     release: lease?.release ?? null, leasePath: lease?.leasePath ?? null, now, retry, managed, monotonicNow, networkInterfaces, pollMs, bootId });
 
   async function forward(request) {
@@ -520,8 +523,18 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     let release;
     try { release = await acquireProcessLock(leasePath, { waitMs: 0 }); }
     catch (cause) { throw gozarError('busy', `A live process manages the route of app ${app}; its own stop settles it`, null, cause); }
-    const run = new ManagedRun({ api, home, app, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, target: null, policy: {},
-      state: openForwardState({ home, app }), release, leasePath, now, retry, managed: true, monotonicNow, networkInterfaces, pollMs, bootId });
+    // The run is settled for the owner it was started with: read from its record when not given, and refused when another is given.
+    const state = openState({ home, app });
+    let recorded;
+    try {
+      const record = await state.read();
+      recorded = record ? record.owner ?? `forward:${app}` : null;
+      if (owner !== undefined && recorded !== null && owner !== recorded)
+        throw gozarError('route_conflict', `The route of app ${app} was started for another owner; settle it without owner, or with that owner`);
+    } catch (error) { await release(); throw normalizeError(error); }
+    const settleOwner = owner ?? recorded ?? `forward:${app}`;
+    const run = new ManagedRun({ api, home, app, owner: settleOwner, ownerGiven: settleOwner !== `forward:${app}`, target: null, policy: {},
+      state, release, leasePath, now, retry, managed: true, monotonicNow, networkInterfaces, pollMs, bootId });
     return run.settleNow({ off: intent === 'off', deadlineMs });
   };
 
@@ -640,6 +653,7 @@ class ManagedRun {
     this.offIntent = false;      // the person turned the route off (close, stop or a declined step)
     this.abandoned = false;      // settle ran out of time: this run makes no further provider call or write
     this.settleExpired = false;  // ...and its snapshot says how the removal is retried
+    this.unsavedDebt = false;    // ...and the owed cleanup it could not save is still shown as owed
     this.forcedReason = null;    // the reason the next approval is asked with, whatever the saved approval says
     this.booting = null;         // forward.start: the lease acquisition the run waits for
     this.expiryTimer = null;
@@ -654,12 +668,14 @@ class ManagedRun {
 
   /** Read-modify-commit with a revision fence. Only this manager writes, so contention is bounded. */
   async save(mutate, { late = false } = {}) {
-    if (!late) this.checkAbandoned();
     for (let attempt = 0; ; attempt++) {
+      if (!late) this.checkAbandoned();
       const record = await this.readRecord();
       if (this.runIdentity && !this.owns(record)) throw this.stoppedByUser('A successor owns this managed service');
       const next = mutate(record ? structuredClone(contentOf(record)) : null, record);
       if (!next) return record;
+      // settle may have run out of time while the record was read: only its own late write commits after that.
+      if (!late) this.checkAbandoned();
       try {
         const committed = await this.state.commit({ ...next, owner: this.owner === `forward:${this.app}` ? null : this.owner },
           { expectedRevision: record ? record.revision : 0 });
@@ -691,15 +707,24 @@ class ManagedRun {
     return this.track(Promise.resolve().then(() => { this.checkFenced(); return call(); }));
   }
 
-  /** Commit the run stopped with unconfirmed cleanup owned by the run it names; return the debt error. */
+  /**
+   * Commit the run stopped with unconfirmed cleanup owned by the run it names; return the debt error. The late write of a
+   * settle that ran out of time never reopens a stop its removal confirmed meanwhile: then it writes nothing and returns null.
+   */
   async persistDebt(message, { late = false } = {}) {
-    const debt = await this.save(content => ({ run: { ...content.run, phase: 'stopped' }, journal: content.journal, owner: content.owner, step: null,
-      approval: content.approval, origin: content.origin, downSince: content.downSince, bootId: content.bootId ?? null,
-      cleanup: { certainty: 'unconfirmed', debt: { runId: content.run.id, generation: content.run.generation, since: this.iso() } } }), { late });
+    let confirmed = false;
+    const debt = await this.save(content => {
+      confirmed = late && !!content && settledStop(content);
+      if (confirmed) return null;
+      if (!content) throw gozarError('cleanup_debt', 'The managed recovery record is missing; owned cleanup cannot be confirmed');
+      return { run: { ...content.run, phase: 'stopped' }, journal: content.journal, owner: content.owner, step: null,
+        approval: content.approval, origin: content.origin, downSince: content.downSince, bootId: content.bootId ?? null,
+        cleanup: { certainty: 'unconfirmed', debt: { runId: content.run.id, generation: content.run.generation, since: this.iso() } } };
+    }, { late });
     this.stopped = true;
     this.currentUrl = null;
     this.touch();
-    return this.debtError(debt, message);
+    return confirmed ? null : this.debtError(debt, message);
   }
 
   debtError(record, message) {
@@ -742,12 +767,26 @@ class ManagedRun {
     return this.bootRead;
   }
 
-  /** A session route recorded in another boot of this computer: its controller ended with that boot, so it is gone. */
+  /**
+   * A session route recorded in another boot of this computer: its controller and the processes it ran ended with that
+   * boot. That is all the boot shows: it is never waited on or reattached, but its cleanup is still the library's to confirm.
+   */
   async fromOtherBoot(record) {
     const handle = record?.run.handle;
     if (!handle || handle.kind === 'durable' || !record.bootId) return false;
     const now = await this.thisBoot();
     return !!now && now !== record.bootId;
+  }
+
+  /**
+   * Whether a removal leaves cleanup owed. Only the library's answer settles it. An answer that the cleanup is unconfirmed
+   * (the address, or the release of the configuration the route held) stays owed whatever the boot: a restart ends
+   * processes, it releases nothing. Only when the library holds no record of a route from another boot is nothing left
+   * to retry.
+   */
+  async removalOwed(removed, record) {
+    if (removed?.cleanup?.state === 'confirmed') return false;
+    return !(removed?.unknownRoute && await this.fromOtherBoot(record));
   }
 
   /** The stop is persisted before anything is waited on or removed; a stop cut short is finished, never undone. */
@@ -782,20 +821,32 @@ class ManagedRun {
   }
 
   /**
-   * settle ran out of time: a provider call it made has not answered. That call is left to finish on its own; this run
-   * makes no further call and no further write (abandoned). The stop is saved as unconfirmed cleanup with the exact
-   * retained references, so the next settle or forward.start retries the removal.
+   * settle ran out of time: its own read of the record, or a provider call it made, has not answered. That work is left
+   * to finish on its own; it makes no further call and no further write (abandoned). The run settle was asked to stop
+   * is the one recorded now, whether or not that read finished: with `off`, or a stop already saved, it is saved stopped
+   * with unconfirmed cleanup and the exact retained references, so the next settle or forward.start retries the removal.
+   * When the record cannot be read or written, the snapshot still says the cleanup is owed and how it is retried.
    */
   async expireSettle(off) {
     this.abandoned = true;
     this.settleExpired = true;
+    if (off) this.offIntent = true;
     try {
       const record = await this.readRecord();
-      if (!record || !this.owns(record) || !(off || STOPPING.has(record.run.phase)) ||
-          (record.run.phase === 'stopped' && record.cleanup.certainty === 'settled' && !record.run.setup)) return;
+      if (!record) { if (off) this.stopped = true; return; }  // nothing recorded, nothing owed
+      this.runIdentity ??= { id: record.run.id, generation: record.run.generation };
+      if (!this.owns(record)) return;
+      if (settledStop(record)) { this.offIntent = true; this.stopped = true; return; }  // already off, nothing owed
+      if (!(off || STOPPING.has(record.run.phase))) return;  // the app still wants this route
       this.offIntent = true;
-      this.failure = publicFailure(await this.persistDebt('The provider did not answer in time while settling this route', { late: true }));
-    } catch (error) { this.failure = publicFailure(normalizeError(error)); }
+      const debt = await this.persistDebt('The provider did not answer in time while settling this route', { late: true });
+      if (debt) this.failure = publicFailure(debt);
+    } catch (error) {
+      if (!this.offIntent) { this.failure = publicFailure(normalizeError(error)); return; }
+      this.unsavedDebt = true;
+      this.failure = publicFailure(gozarError('cleanup_debt', 'The provider did not answer in time while settling this route, and the stop '
+        + 'could not be saved. Settle again, or start the route, to retry the removal.'));
+    }
   }
 
   /** Before each provider call of a settlement: a settle that ran out of time starts nothing more. */
@@ -819,10 +870,11 @@ class ManagedRun {
       try { return await this.api.closeRoute({ home: this.home, handle, mode: 'remove' }); }
       catch (error) {
         const normalized = normalizeError(error);
-        if (normalized.code === 'cleanup_debt') return normalized.route ?? { cleanup: { state: 'unconfirmed' } };
+        // The library's own answer that cleanup is owed: it stays owed, whatever else is known about the route.
+        if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' } };
         // A missing or unreadable record is never confirmed cleanup: the debt path retains the handle.
         if (['route_not_found', 'provider_unavailable', 'busy', 'route_conflict'].includes(normalized.code))
-          return { cleanup: { state: 'unconfirmed' } };
+          return { cleanup: { state: 'unconfirmed' }, unknownRoute: normalized.code === 'route_not_found' };
         throw normalized;
       }
     })());
@@ -859,7 +911,7 @@ class ManagedRun {
         if (normalizeError(error).code === 'route_not_found') return 'settled';
         throw error;
       }
-      if (!SETUP_DONE.has(view?.state)) view = await this.api.cancelSetupOperation(reference);
+      if (!SETUP_DONE.has(view?.state)) { this.checkAbandoned(); view = await this.api.cancelSetupOperation(reference); }
       return SETUP_DONE.has(view?.state) ? 'settled' : 'unconfirmed';
     } catch { return 'unconfirmed'; }
   }
@@ -873,7 +925,7 @@ class ManagedRun {
     let record = await this.readRecord();
     if (!record && this.runIdentity) throw gozarError('cleanup_debt', 'The managed recovery record is missing; owned cleanup cannot be confirmed', instructionAction('restore-managed-state', 'Restore the managed recovery record', 'Keep the saved route references until cleanup is confirmed.'));
     if (!record || !this.owns(record)) return;
-    if (record.run.phase === 'stopped' && record.cleanup.certainty === 'settled' && !record.run.setup) { this.stopped = true; return; }
+    if (settledStop(record)) { this.stopped = true; return; }
     await this.writeTombstone();
     record = this.record;
     let unconfirmed = false;
@@ -892,8 +944,7 @@ class ManagedRun {
     }
     if (record.run.handle) {
       this.checkAbandoned();
-      const view = await this.removeRoute(record.run.handle);
-      if (view?.cleanup?.state !== 'confirmed' && !await this.fromOtherBoot(record)) unconfirmed = true;
+      if (await this.removalOwed(await this.removeRoute(record.run.handle), record)) unconfirmed = true;
     }
     if (unconfirmed) throw await this.persistDebt(message);
     await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
@@ -1170,13 +1221,12 @@ class ManagedRun {
     else {
       seed = { id: record.run.id, generation: record.run.generation };
       if (record.run.handle) {
-        // A session route from another boot is gone with its controller: settled and replaced, not waited for.
-        const otherBoot = await this.fromOtherBoot(record);
-        const recovered = otherBoot ? null : await this.qualifiedRecovery(record);
+        // A session route from another boot ended with its controller: it is removed and replaced, never reattached or waited for.
+        const recovered = await this.fromOtherBoot(record) ? null : await this.qualifiedRecovery(record);
         if (recovered) return { ...recovered, reattached: true };
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
         const removed = await this.removeRoute(record.run.handle);
-        if (removed?.cleanup?.state !== 'confirmed' && !otherBoot) throw await this.persistDebt('The retained route of the previous run could not be removed');
+        if (await this.removalOwed(removed, record)) throw await this.persistDebt('The retained route of the previous run could not be removed');
         await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
           cleanup: { certainty: 'settled', debt: null } }));
         seed = { id: randomUUID(), generation: record.run.generation + 1 };
@@ -1261,8 +1311,7 @@ class ManagedRun {
     }
     if (record.cleanup.certainty === 'unconfirmed') {
       if (record.run.handle) {
-        const removed = await this.removeRoute(record.run.handle);
-        if (removed?.cleanup?.state !== 'confirmed' && !await this.fromOtherBoot(record)) owed = true;
+        if (await this.removalOwed(await this.removeRoute(record.run.handle), record)) owed = true;
       }
       if (owed) throw await this.persistDebt('The previous managed run still has unconfirmed cleanup');
       return this.save(content => ({ ...content, cleanup: { certainty: 'settled', debt: null } }));
@@ -1714,6 +1763,8 @@ class ManagedRun {
       try { this.routeLease = await adoptRouteLease({ home: this.home, handle: view.handle }); }
       catch { this.routeLease = null; }
       mark = this.routeLease?.mark ?? await this.savedMark(view.handle);
+      // A stop or release that came while the lease was taken back has already ended the beats it knew of: end these too.
+      if (this.closing) await this.endRouteLease();
     }
     await this.registerMark(view, mark);
     this.pub = { kind, provider: this.providerFacts(candidate), reach: candidate.properties?.reach ?? null };
@@ -1853,7 +1904,7 @@ class ManagedRun {
     const fenced = this.stopped || (this.closing && !this.released);
     const address = fenced ? null : currentAddress(this.proof, { url: this.currentUrl, providerReach: this.pub?.reach ?? null,
       canChange: this.pub ? this.pub.provider.address.stability !== 'stable' : true, needs: this.needs }, at);
-    const debt = record?.cleanup?.certainty === 'unconfirmed';
+    const debt = record?.cleanup?.certainty === 'unconfirmed' || this.unsavedDebt;
     const status = address ? 'on'
       : debt ? 'cleanup-unconfirmed'
       : this.closing && !this.released && !this.stopped ? 'stopping'
@@ -1968,13 +2019,15 @@ class ManagedRun {
   }
 
   /**
-   * While the route is held: a wall clock that moved differently from the monotonic clock (the computer slept,
-   * or its clock was set) ends the proof taken before it, and the route is proven again at once; a change of
-   * this computer's network interfaces proves it again at once too.
+   * While the route is held: a resume (the computer slept, or its clock was set) ends the proof taken before it, and
+   * the route is proven again at once; a change of this computer's network interfaces proves it again at once too.
+   * A resume is the owner lease's rule (lease-clock.mjs): the wall and monotonic clocks moved apart (a Linux suspend,
+   * a clock set), or a tick came far later than asked (a macOS sleep, where the monotonic clock keeps counting).
    */
   async monitorLoop(handle, controller) {
     const { signal } = controller;
-    let wall = this.at(), mono = this.monotonicNow(), interfaces = this.interfacesKey();
+    const clock = awakeClock({ now: () => this.at(), monotonicNow: () => this.monotonicNow(), tickMs: this.pollMs, jumpMs: CLOCK_JUMP_MS });
+    let interfaces = this.interfacesKey();
     while (!signal.aborted && !this.closing && !this.stopped && this.handle === handle) {
       await new Promise(resolve => {
         const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
@@ -1983,10 +2036,9 @@ class ManagedRun {
         signal.addEventListener('abort', done, { once: true });
       });
       if (signal.aborted || this.closing || this.stopped || this.handle !== handle) return;
-      const nowWall = this.at(), nowMono = this.monotonicNow(), nowInterfaces = this.interfacesKey();
-      const jumped = Math.abs((nowWall - wall) - (nowMono - mono)) > CLOCK_JUMP_MS;
+      const jumped = clock.sample().resumed, nowInterfaces = this.interfacesKey();
       const moved = interfaces !== null && nowInterfaces !== null && nowInterfaces !== interfaces;
-      wall = nowWall; mono = nowMono; if (nowInterfaces !== null) interfaces = nowInterfaces;
+      if (nowInterfaces !== null) interfaces = nowInterfaces;
       if (jumped) {
         // A proof taken before the jump says nothing about now.
         try { await this.markDown('sleep'); } catch { /* the outage is recorded by the next observation */ }
@@ -2175,7 +2227,8 @@ class ManagedRun {
   /**
    * The lost route's exact cleanup is confirmed before anything replaces it: a route that may still be live never
    * has a second one opened beside it. A managed route keeps retrying (shown as cleanup not yet confirmed); the
-   * 0.5 forward keeps it as debt after bounded retries. A session route from another boot is already gone.
+   * 0.5 forward keeps it as debt after bounded retries. A session route from another boot is not waited for; only the
+   * library's answer confirms its cleanup.
    */
   async settleLost() {
     const record = await this.readRecord();
@@ -2185,7 +2238,7 @@ class ManagedRun {
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           const removed = await this.removeRoute(handle);
-          if (removed?.cleanup?.state === 'confirmed' || await this.fromOtherBoot(record)) break;
+          if (!await this.removalOwed(removed, record)) break;
           if (!this.managed && attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
           if (!this.removing) { this.removing = true; this.touch(); }
           await this.nap(this.backoff(Math.min(attempt, 30)));

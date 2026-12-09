@@ -932,6 +932,7 @@ export namespace plan {
 }
 export type SettleRequest = {
   app: string;
+  /** The owner the route was started with. Omitted, it is read from the saved record; another owner is refused with route_conflict. */
   owner?: string;
   /**
    * 'off': the person turned the route off while the app is not running it. Gozar saves the stop, removes what the app left on
@@ -940,9 +941,10 @@ export type SettleRequest = {
    */
   intent?: 'off';
   /**
-   * How long settle may take, in ms (default 60000, at most 600000). A provider that has not answered by then leaves the
-   * stop saved as unconfirmed cleanup: settle resolves at once with `cleanup_debt` and `cleanup.next`, and the next settle
-   * or `forward.start` retries the removal.
+   * How long settle may take, in ms (default 60000, at most 600000). A provider, or settle's own read of the saved record,
+   * that has not answered by then leaves the stop saved as unconfirmed cleanup: settle resolves at once with `cleanup_debt`
+   * and `cleanup.next`, and the next settle or `forward.start` retries the removal. Taking the app's lock never waits; the
+   * first read of the record (for its owner) and the write that saves the stop after the deadline are not counted.
    */
   deadlineMs?: number;
 };

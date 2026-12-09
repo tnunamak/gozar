@@ -1161,6 +1161,26 @@ test('after the computer sleeps the earlier proof is dropped and the route is pr
   assert.ok(Date.parse(route.snapshot().address.validUntil) > s.clock.at);
 });
 
+test('a long gap between monitor ticks with both clocks moved together (a sleep on macOS) also proves the route again', async t => {
+  const mono = { at: 0 };
+  const s = await scripted(t, { validMs: 7_200_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await sleep(100);
+  const checks = s.count('routeStatus');
+  const causes = [];
+  route.on('snapshot', x => { if (x.status === 'down') causes.push(x.down.cause); });
+  // macOS keeps the monotonic clock counting through sleep: wall and monotonic time both move an hour.
+  s.clock.at += 3_600_000;
+  mono.at += 3_600_000;
+  const again = await waitFor(() => s.count('routeStatus') > checks && route.snapshot().status === 'on', 3000);
+  assert.ok(again, 'proven again and on');
+  assert.deepEqual([...new Set(causes)], ['sleep'], 'down only while unproven, as a sleep');
+});
+
 test('a change of network interfaces proves the route again at once; a failed check then says network', async t => {
   let interfaces = { eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] };
   const s = await scripted(t, { validMs: 3_600_000, options: { networkInterfaces: () => interfaces, pollMs: 20 } });
@@ -1355,6 +1375,66 @@ test('settle answers within its deadline when a provider never answers, and leav
   assert.equal(s.w.routes.size, 0);
 });
 
+for (const answers of [false, true]) test(`settle with intent off saves the stop even when its deadline ends before it reads the record (provider ${answers ? 'answers' : 'never answers'})`, async t => {
+  // The run's first read of the record (after settle reads its owner) is held until settle has answered: its 1 ms deadline ends first.
+  let hold = null;
+  const openState = scope => { const real = openForwardState(scope); return { ...real,
+    read: async () => { if (hold && hold.skip-- === 0) { const { gate } = hold; hold = null; await gate; } return real.read(); } }; };
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await route.release({ deadlineMs: 1000 });
+  const close = s.w.api.closeRoute;
+  if (!answers) s.w.api.closeRoute = request => { s.w.calls.push(['closeRoute', request]); return new Promise(() => {}); };
+  let open;
+  hold = { skip: 1, gate: new Promise(resolve => { open = resolve; }) };
+  const owed = await s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 1 });
+  open();
+  assert.equal(owed.intent, 'off', JSON.stringify(owed));
+  assert.deepEqual([owed.status, owed.cleanup.state, owed.error?.code, owed.cleanup.next?.retrying], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt', false]);
+  const record = await s.state();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'unconfirmed'], 'the stop is saved as owed cleanup');
+  assert.deepEqual(record.run.handle, handle, 'with the exact route to remove');
+  // The removal the expired settle may have left running finishes on its own; the next settle confirms it, and nothing reattaches.
+  s.w.api.closeRoute = close;
+  const done = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([done.status, done.intent, done.cleanup.state], ['off', 'off', 'confirmed']);
+  assert.equal(s.w.routes.size, 0);
+  assert.equal(s.count('expose'), 1, 'settle starts nothing');
+});
+
+test('settle with intent off still reports owed cleanup when its deadline ends and the stop cannot be saved', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  // The record turns unreadable once the stop is saved and the removal asked: the expiry can neither read nor save it.
+  const dir = join(s.home, 'forward');
+  const [file] = (await readdir(dir)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); await writeFile(join(dir, file), 'not a record'); return new Promise(() => {}); };
+  const owed = await s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 300 });
+  assert.equal(s.count('closeRoute'), 1);
+  assert.equal(owed.intent, 'off');
+  assert.deepEqual([owed.status, owed.cleanup.state, owed.error?.code, owed.cleanup.next?.retrying], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt', false]);
+});
+
+test('settle acts for the owner the route was started with: omitted, it is read from the record; another owner is refused', async t => {
+  const s = await scripted(t);
+  const route = s.start({ owner: 'consumer-owner' });
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  await rejects(s.engine().settle({ app: 'faravan', owner: 'another-owner', intent: 'off' }), 'route_conflict');
+  assert.equal((await s.state()).run.phase, 'active', 'a refused settle changes nothing');
+  const off = await s.engine().settle({ app: 'faravan', intent: 'off' });
+  assert.deepEqual([off.status, off.cleanup.state], ['off', 'confirmed']);
+  assert.equal((await s.state()).owner, 'consumer-owner', 'the record keeps its owner');
+  assert.equal(s.w.routes.size, 0);
+});
+
 test('startup finishes a stop cut short before it starts: the earlier route is removed, never reattached', async t => {
   const s = await scripted(t);
   const first = s.start();
@@ -1374,7 +1454,7 @@ test('startup finishes a stop cut short before it starts: the earlier route is r
   assert.equal((await s.state()).run.generation, 2, 'under a fresh run');
 });
 
-test('fromOtherBoot: a session route recorded in another boot is gone, and the next start replaces it without waiting for its removal', async t => {
+test('fromOtherBoot: a session route recorded in another boot that the library no longer knows is gone, and the next start replaces it without waiting for it', async t => {
   let boot = 'boot-a';
   const s = await scripted(t, { options: { bootId: async () => boot } });
   const first = s.start();
@@ -1383,10 +1463,10 @@ test('fromOtherBoot: a session route recorded in another boot is gone, and the n
   assert.equal((await s.state()).bootId, 'boot-a', 'a session route is recorded with its boot');
   const firstId = [...s.w.routes.keys()][0];
   await first.release({ deadlineMs: 1000 });
-  // The computer restarted: the route's controller is gone and cannot confirm a removal.
+  // The computer restarted: the route's controller ended with it, and the library holds no record of the route.
   boot = 'boot-b';
   const close = s.w.api.closeRoute;
-  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return { cleanup: { state: 'unconfirmed' } }; };
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); throw Object.assign(new Error('gone'), { code: 'route_not_found' }); };
   const mark = s.w.calls.length;
   const second = s.start();
   const on = await until(second, x => x.status === 'on');
@@ -1400,6 +1480,43 @@ test('fromOtherBoot: a session route recorded in another boot is gone, and the n
   assert.notEqual(record.run.handle.id, firstId);
   assert.equal(record.bootId, 'boot-b');
   assert.equal(record.cleanup.certainty, 'settled');
+});
+
+const referenceOwed = request => { throw Object.assign(new Error('Resource removal is confirmed but configuration reference release is unconfirmed'),
+  { code: 'cleanup_debt', route: { handle: request.handle, state: 'uncertain', cleanup: { state: 'unconfirmed', nextAction: { id: 'retry-reference-release' } } } }); };
+for (const [label, answer] of [
+  ['the route is removed but its configuration release is unconfirmed', referenceOwed],
+  ['its removal is unconfirmed', request => ({ handle: request.handle, cleanup: { state: 'unconfirmed' } })],
+]) test(`after a restart, cleanup the library reports owed stays owed when ${label}: no second route, and settle keeps the exact route`, async t => {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { bootId: async () => boot } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await first.release({ deadlineMs: 1000 });
+  boot = 'boot-b';
+  const close = s.w.api.closeRoute;
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return answer(request); };
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const blocked = await until(second, x => !['starting', 'down'].includes(x.status), 5000);
+  assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
+  assert.equal(s.count('expose'), 1, 'no route is opened beside the owed one');
+  let record = await s.state();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'unconfirmed']);
+  assert.deepEqual(record.run.handle, handle, 'the exact route is kept for the retry');
+  await second.stop().catch(() => {});
+  // Turning it off from another process keeps the same debt while the library still reports it.
+  const off = await s.engine().settle({ app: 'faravan', intent: 'off' });
+  assert.deepEqual([off.status, off.cleanup.state, off.error?.code], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt']);
+  record = await s.state();
+  assert.deepEqual([record.cleanup.certainty, record.run.handle], ['unconfirmed', handle]);
+  // Once the library confirms the cleanup, the debt is settled.
+  s.w.api.closeRoute = close;
+  const done = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([done.status, done.cleanup.state], ['off', 'confirmed']);
+  assert.equal(s.w.routes.size, 0);
 });
 
 test('offline: with no usable network the route is down for the network, nothing is removed or opened, and it is proven again when the network is back', async t => {
