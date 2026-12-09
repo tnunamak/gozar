@@ -25,7 +25,8 @@
 // ForwardRecord = {
 //   schemaVersion: 2, kind: 'gozar-forward-state', app, revision,
 //   run: { id: uuid, generation: positive integer, operationId: uuid|null, handle: Handle|null,
-//          provider: provider id|null, phase: 'starting'|'awaiting'|'active'|'stopped',
+//          provider: provider id|null, phase: 'starting'|'awaiting'|'active'|'stopping'|'stopped',
+//          ('stopping' is written before a stop removes anything: a stop cut short is finished, never undone)
 //          setup?: null | { operationId: uuid, provider } },     // a live SDK setup operation this run owns
 //   (operationId with a null handle is an allocation whose result was never recorded: its effects are
 //    uncertain and are resolved through the SDK operation journal, never assumed absent.)
@@ -41,6 +42,7 @@
 //   owner: null | string,                                      // the configuration owner; null is forward:<app>
 //   journal: null | { operationId, owner, configurationRevision|null,
 //                     effect: null | { actionId, actionDigest|null, setupRevision } },
+//   bootId?: null | string,                                   // the boot a session route's controller ran in
 // }
 // `journal` belongs to run.setup (same operationId) and is cleared with it. A setup with a journal is resumed
 // by the next manager of a run still in flight; a setup without one (written by 0.5) is settled by cancel.
@@ -77,9 +79,8 @@ const SCHEMA = 2;
 const V1_RECORD_FIELDS = ['schemaVersion', 'kind', 'app', 'revision', 'run', 'approval', 'origin', 'downSince', 'cleanup'];
 const RECORD_FIELDS = [...V1_RECORD_FIELDS, 'step', 'owner', 'journal'];
 const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup'];
-const OPTIONAL_CONTENT = ['step', 'owner', 'journal', 'remnants'];
-const REMNANT_FIELDS = ['handle', 'provider', 'since'];
-const MAX_REMNANTS = 16;
+const OPTIONAL_CONTENT = ['step', 'owner', 'journal', 'bootId'];
+const BOOT_ID = /^[\x21-\x7e]{1,128}$/;
 const RUN_FIELDS = ['id', 'generation', 'operationId', 'handle', 'provider', 'phase'];
 const SETUP_FIELDS = ['operationId', 'provider'];
 const JOURNAL_FIELDS = ['operationId', 'owner', 'configurationRevision', 'effect'];
@@ -95,7 +96,7 @@ const OWNER = /^[\x21-\x7e]{1,256}$/;
 const ORIGIN_FIELDS = ['url', 'observedAt'];
 const CLEANUP_FIELDS = ['certainty', 'debt'];
 const DEBT_FIELDS = ['runId', 'generation', 'since'];
-const PHASES = new Set(['starting', 'awaiting', 'active', 'stopped']);
+const PHASES = new Set(['starting', 'awaiting', 'active', 'stopping', 'stopped']);
 const APP = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const CONSENT_DIGEST = /^consent-v1:[0-9a-f]{64}$/;
@@ -202,21 +203,6 @@ function validateSetup(setup) {
 
 // The setup journal: the owner and configuration revision the operation runs under, and the one effect that may
 // be in flight (written before its SDK call, cleared after the call returns).
-/**
- * Earlier routes of this app whose removal is not confirmed but whose provider already withdrew their address
- * (a failed check through it): visible cleanup debt, retried in the background, that does not block a new route.
- */
-function validateRemnants(remnants) {
-  if (remnants === undefined || remnants === null) return [];
-  if (!Array.isArray(remnants) || remnants.length > MAX_REMNANTS) throw gozarError('invalid_input', `remnants must be a list of at most ${MAX_REMNANTS}`);
-  return remnants.map(remnant => {
-    requireFields(remnant, REMNANT_FIELDS, 'remnant');
-    if (remnant.handle === null) throw gozarError('invalid_input', 'remnant.handle must be a route handle');
-    return { handle: validateHandle(remnant.handle), provider: opaqueOrNull(remnant.provider, 'remnant.provider'),
-      since: isoString(remnant.since, 'remnant.since') };
-  });
-}
-
 function validateJournal(journal, setup) {
   if (journal === undefined || journal === null) return null;
   requireFields(journal, JOURNAL_FIELDS, 'journal');
@@ -262,7 +248,7 @@ function validateRun(run) {
   if (run.provider !== null && (typeof run.provider !== 'string' || !PROVIDER.test(run.provider)))
     throw gozarError('invalid_input', 'run.provider must be a provider id or null');
   if (typeof run.phase !== 'string' || !PHASES.has(run.phase))
-    throw gozarError('invalid_input', 'run.phase must be starting, awaiting, active or stopped');
+    throw gozarError('invalid_input', 'run.phase must be starting, awaiting, active, stopping or stopped');
   return { id: run.id, generation: run.generation, operationId: run.operationId,
     handle, provider: run.provider, phase: run.phase, setup: setupRef };
 }
@@ -318,7 +304,11 @@ function validateContent(value) {
   })();
   const content = { run: validateRun(value.run), approval: validateApproval(value.approval),
     origin, downSince: value.downSince === null ? null : isoString(value.downSince, 'downSince'), cleanup,
-    step: validateStep(value.step), owner: value.owner ?? null, remnants: validateRemnants(value.remnants) };
+    step: validateStep(value.step), owner: value.owner ?? null,
+    // The boot of this computer the route's controller ran in: after a reboot that controller is gone.
+    bootId: value.bootId === undefined || value.bootId === null ? null
+      : typeof value.bootId === 'string' && BOOT_ID.test(value.bootId) ? value.bootId
+      : (() => { throw gozarError('invalid_input', 'bootId must be a printable id or null'); })() };
   content.journal = validateJournal(value.journal, content.run.setup);
   // Unconfirmed cleanup is owned by the stopped run it names; the debt cannot describe another run.
   if (content.cleanup.certainty === 'unconfirmed' &&
@@ -342,6 +332,8 @@ function checkTransition(current, content) {
       throw gozarError('invalid_input', 'The run generation cannot change within one run');
     if (current.run.phase === 'stopped' && content.run.phase !== 'stopped')
       throw gozarError('stopped_by_user', 'This managed run was stopped; start a fresh run instead of restarting it');
+    if (current.run.phase === 'stopping' && !['stopping', 'stopped'].includes(content.run.phase))
+      throw gozarError('stopped_by_user', 'This managed run is being stopped; it only finishes stopping');
     return;
   }
   // A fresh run replaces the current one only in the documented order.
@@ -361,11 +353,11 @@ function checkStoredRecord(app, value) {
   try {
     const version = value?.schemaVersion;
     if (version !== 1 && version !== SCHEMA) throw new Error('version');
-    requireFields(value, version === 1 ? V1_RECORD_FIELDS : [...RECORD_FIELDS, ...(Object.hasOwn(value, 'remnants') ? ['remnants'] : [])], 'the stored forward record');
+    requireFields(value, version === 1 ? V1_RECORD_FIELDS : [...RECORD_FIELDS, ...(Object.hasOwn(value, 'bootId') ? ['bootId'] : [])], 'the stored forward record');
     if (value.kind !== KIND || value.app !== app ||
         !Number.isSafeInteger(value.revision) || value.revision < 1) throw new Error('envelope');
     const content = validateContent({ run: value.run, approval: value.approval, origin: value.origin,
-      downSince: value.downSince, cleanup: value.cleanup, ...(version === 1 ? {} : { step: value.step, owner: value.owner, journal: value.journal, remnants: value.remnants }) });
+      downSince: value.downSince, cleanup: value.cleanup, ...(version === 1 ? {} : { step: value.step, owner: value.owner, journal: value.journal, bootId: value.bootId }) });
     return { schemaVersion: SCHEMA, kind: KIND, app, revision: value.revision, ...content };
   } catch (error) {
     throw gozarError('internal_error', `The stored forward state for app ${app} is not a valid record`, null, error);

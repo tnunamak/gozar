@@ -208,16 +208,26 @@ While the app wants the route (its intent is on), Gozar does not give up: a lost
 until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. When
 the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
 proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
-is proven again at once too (`down.cause: 'network'` if that check fails). A lasting route is renewed in
+is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
+or while every check fails on the network, the route is `down` with `down.cause: 'network'`; Gozar
+removes and opens nothing then, and proves the route again when the network is back. After the computer
+restarts, a session route from before the restart is gone with it, so the next start replaces it at once
+without waiting for its removal to be confirmed. A lasting route is renewed in
 place by its provider. A session route cannot overlap its replacement on the same port, so a session
 that ends is replaced after it ends, not before.
 
-Only one route of an app is live at a time. When an earlier route's removal cannot be confirmed but its
-provider already withdrew its address (the check through it failed), that earlier route is kept as
-cleanup debt: `cleanup.state` is `'unconfirmed'` with `cleanup.next` saying what Gozar does next, the
-exposure is `'unknown'`, and Gozar keeps trying to remove it. Where the provider can open a new route
-beside it, the new route comes up at once; where it cannot (a session on the same port), the route
-comes back as soon as the earlier one is removed.
+Only one route of an app is live at a time. A route whose removal is not confirmed may still be live,
+so nothing new opens beside it: `cleanup.state` is `'unconfirmed'` with `cleanup.next` saying what Gozar
+does next, and Gozar keeps trying to remove it. The route comes back as soon as the earlier one is
+removed.
+
+`stop()` is final. Gozar saves the stop before it waits on or removes anything: a route request or a
+setup step still on its way to the provider when the person stops is never taken as the route coming
+on; a route that lands then is removed, and `exposure` is `'none'` only once nothing is left. Just before
+each call to a provider, Gozar reads the saved record again and makes the call only if the route is not
+stopping and its approval is still the one the call is made under. If the app exits while stopping,
+`gozar.settle({ app })` finishes the stop, even with the route turned off, and resolves with the
+snapshot; it also retries any removal that is not yet confirmed. `forward.start` settles first by itself.
 
 A step has `kind` (`approve`, `value`, `secret`, `choice`, `open` or `wait`), `words`,
 `facts` and, for an approval, `reason`: `'first-time'`, `'changed'`, `'library-updated'`,
@@ -268,9 +278,10 @@ A chosen `way` is the only one used. An address the person runs themselves is li
 only when chosen: it asks for the HTTPS origin (Gozar checks the format before anything acts), then shows
 its reach and how Gozar checks it before the approval.
 
-Two calls need no running route:
+These calls need no running route:
 
 ```js
+const settled = await gozar.settle({ app: 'faravan' });           // finish a stop cut short; starts nothing
 const exposure = await gozar.exposure({ app: 'faravan' });        // from the saved records alone
 const local = gozar.mayTreatAsLocal({ ingress: gozar.ingress(req), exposure });   // true only for 'not-a-route' with 'none'
 ```

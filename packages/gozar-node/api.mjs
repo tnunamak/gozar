@@ -16,6 +16,7 @@ function bindForward(api, forwardHome) {
   const engine = () => createForward(api, { home: forwardHome ?? defaultHome() });
   const forward = async (...request) => engine()(...request);
   forward.start = request => engine().start(request);
+  forward.settle = request => engine().settle(request);
   forward.plan = request => engine().plan(request);
   forward.plan.diagnostics = request => engine().plan.diagnostics(request);
   return forward;
@@ -33,12 +34,17 @@ export function createGozar({ forwardHome, manifest, root, secretBackend, hostCa
     throw gozarError('invalid_input', 'forwardHome must be an absolute path');
   const api = createRouteApi({ manifest, root, secretBackend, hostCapabilities, identity, acknowledgeOrigin, originAckTimeoutMs, runtimeModules, detectionTtlMs, registryLineage, socketDirectory });
   const bound = bindForward(api, forwardHome);
-  return { ...api, forward: bound, plan: bound.plan, exposure: bindExposure(api, forwardHome) };
+  return { ...api, forward: bound, plan: bound.plan, settle: bound.settle, exposure: bindExposure(api, forwardHome) };
 }
 /** Publish an existing loopback listener as a managed public HTTPS route, using the bundled providers and the default Gozar home. */
 export const forward = bindForward(routes, undefined);
 /** `plan({ app, port, needs, protection, owner?, policy? })`: the ways to reach this app now, recommended first. Read-only. */
 export const plan = forward.plan;
+/**
+ * `settle({ app, owner? })`: finish what a stopped or interrupted route of this app still owes (a stop cut short,
+ * an unconfirmed removal), even with the route turned off. Starts nothing; resolves with the snapshot.
+ */
+export const settle = forward.settle;
 /** May any route of this app be reachable now, from the persisted records of the default Gozar home. */
 export const exposure = bindExposure(routes, undefined);
 /** True only for a request that came through no route while nothing of the app is exposed. */

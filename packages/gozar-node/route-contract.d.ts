@@ -834,6 +834,8 @@ export function forward(request: ForwardRequest): Promise<ForwardRoute>;
 export namespace forward {
   /** The managed route, returned at once; read `snapshot()` and answer steps by id. Invalid input throws. */
   function start(request: ManagedRouteRequest): ManagedRoute;
+  /** The same as the package's `settle`. */
+  function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
   /** The same as the package's `plan`. */
   function plan(request: RoutePlanRequest): Promise<RouteWay[]>;
   namespace plan {
@@ -846,6 +848,12 @@ export namespace plan {
   /** Every way that is not offered, with its reasons. */
   function diagnostics(request: RoutePlanRequest): Promise<RouteWayAbsence[]>;
 }
+/**
+ * Finish what a stopped or interrupted route of this app still owes: a stop cut short is finished and unconfirmed
+ * removals are retried, even with the route turned off. Starts and removes nothing the app still wants. Resolves
+ * with the snapshot; rejects with `busy` while a live process manages the app. `forward.start` settles first too.
+ */
+export function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
 /** From the persisted records alone, no live manager needed: may any route of this app (or `owner`) be reachable now. */
 export function exposure(request: { app: string; owner?: string }): Promise<RouteExposure>;
 /** Did this request reach the app through one of this process's routes? 'unknown' whenever Gozar cannot tell. */
@@ -868,4 +876,6 @@ export function createGozar(options?: GozarOptions): import('./embedding-contrac
  exposure: typeof exposure;
  /** The same `plan` as the package root, over this factory's registry. */
  plan: typeof plan;
+ /** The same `settle` as the package root, over this factory's `forwardHome`. */
+ settle: typeof settle;
 };
