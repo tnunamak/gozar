@@ -182,7 +182,7 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `intent` | `'on'` while the app wants the route; `'off'` after `stop()` |
 | `status` | `'off'`, `'starting'`, `'needs-you'`, `'on'`, `'down'`, `'stopping'` or `'cleanup-unconfirmed'` |
 | `exposure` | Whether any route of this app may be reachable now: `'none'`, `'applying'`, `'published'` or `'unknown'` |
-| `address` | The only address to give other programs, or `null` |
+| `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; it is `null` for a lasting route or one that does not say |
 | `way` | The provider and route kind in use, or `null` |
 | `step` | The one step waiting for the person, or `null` |
 | `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |

@@ -125,7 +125,7 @@ async function scripted(t, { url = 'https://one.fixture.example', validMs = 3_60
     routes: new Map(), calls: [], offer: null, setup: null, secretStore: 'open', statusScript: null, clock };
   const call = (name, request) => { w.calls.push([name, structuredClone(request)]); };
   const viewOf = (handle, route) => routeView({ handle, url: route.url, target: route.target, consentFactsDigest: route.digest,
-    operationId: route.operationId, validUntil: iso(clock.at + w.validMs), vantage: w.vantage });
+    operationId: route.operationId, validUntil: iso(clock.at + w.validMs), vantage: w.vantage, expiresAt: w.expiresAt });
   w.api = {
     async catalogRoutes(query) {
       call('catalogRoutes', query);
@@ -268,6 +268,28 @@ for (const url of ['https://[::ffff:808:808]', 'https://[2606:4700::1111]']) tes
   assert.equal(on?.status, 'on', JSON.stringify(route.snapshot()));
   assert.deepEqual([on.address.url, on.address.reach], [url, 'internet']);
   await route.stop();
+});
+
+test('a session address says when the route ends, and the approval step says who it reaches in the closed set', async t => {
+  const s = await scripted(t);
+  s.w.expiresAt = iso(s.clock.at + 4 * 3_600_000);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.equal(asked.step.reach, 'internet');
+  assert.ok(['internet', 'tailnet', 'lan', 'this-device', 'unknown'].includes(asked.step.reach));
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.address.expiresAt, s.w.expiresAt, 'the time the session route ends');
+});
+
+test('an address whose route does not say when it ends has expiresAt null', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.address.expiresAt, null);
 });
 
 test('an answer acts only on the step offered now: another id, revision or generation is refused with the current step', async t => {

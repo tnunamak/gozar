@@ -612,7 +612,11 @@ export type RegistryLineage={id:string;replaces:string[]};
 export type GozarOptions={registryLineage?:RegistryLineage;
   /** Where `forward` keeps its managed state: an absolute path. Without it, `forward` uses the default Gozar home. Calls that take `home` still take it themselves. */
   forwardHome?: string;manifest?: string | {providers: {id:string; module:string; definition:string}[]}; root?: string;secretBackend?:import('./embedding-contract.js').SecretBackend;hostCapabilities?:import('./embedding-contract.js').HostCapabilities;identity?:import('./embedding-contract.js').HostIdentity;
-  /** Existing canonical absolute directory for private runtime sockets. Defaults to the system temporary directory. */
+  /**
+   * Existing canonical absolute directory for private runtime sockets. Defaults to `/tmp` (not TMPDIR). Every socket Gozar binds
+   * lives here, never under the Gozar home, so the home's length does not matter; this directory's must leave the socket path
+   * within 103 bytes, and a longer one is refused with invalid_input that says the most it can be.
+   */
   socketDirectory?: string;
   /** Awaited exact-origin host boundary; see OriginAcknowledgmentRequest. */
   acknowledgeOrigin?: OriginAcknowledgmentHandler;
@@ -789,7 +793,7 @@ export type RouteStep = {
   /** kind 'approve' for a route: the loopback listener, as host:port. */
   target?: string;
   /** kind 'approve' for a route: who can reach the address, and from where Gozar checks it. */
-  reach?: string;
+  reach?: Reach;
   check?: { vantage: string };
 };
 
@@ -814,6 +818,8 @@ export type RouteSnapshot = {
   exposure: RouteExposure;
   /** The only address to give other programs: verified, inside its proof validity, public HTTPS. */
   address: null | { url: string; reach: 'internet' | 'tailnet' | 'lan'; canChange: boolean; verifiedAt: string; validUntil: string;
+    /** When the route itself ends (a session route's lifetime, UTC ISO-8601), or null for a lasting route or one that does not say. */
+    expiresAt: string | null;
     check: { vantage: string; streaming: boolean } };
   way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
   step: RouteStep | null;

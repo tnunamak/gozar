@@ -83,6 +83,8 @@ const RECONNECT = Object.freeze({ attempts: 5, baseMs: 1000, capMs: 60_000 });
 // re-established. A relay can drop an address while the provider's process stays up; the check through the
 // address is the only signal, so waiting longer only lengthens the outage.
 const REPROOF_FAILURES = 2;
+// Who an address reaches, as a route step and a way say it (Reach in route-contract.d.ts); anything else is 'unknown'.
+const REACHES = new Set(['internet', 'tailnet', 'lan', 'this-device', 'unknown']);
 const DEFAULT_NEEDS = Object.freeze({ reach: 'internet', transport: 'https', addressMayChange: true });
 const REQUIREMENTS = Object.freeze({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] });
 const CONSENT_REFUSALS = ['consent_mismatch', 'consent_unknown', 'consent_expired', 'consent_required', 'candidate_stale'];
@@ -251,7 +253,10 @@ function proofOf(view) {
   if (!verification || verification.status !== 'verified' || typeof view.published !== 'string' || !view.published) return null;
   const until = typeof verification.validUntil === 'string' ? verification.validUntil
     : verification.validUntil?.known === true && typeof verification.validUntil.value === 'string' ? verification.validUntil.value : null;
+  // When the route itself ends (a session's lifetime), when its view says so; a lasting route, or one that does not say, has none.
+  const ends = typeof view.expiresAt === 'string' ? view.expiresAt : view.expiresAt?.known === true ? view.expiresAt.value : null;
   return { url: view.published, verifiedAt: verification.observedAt ?? verification.checkedAt ?? null, validUntil: until,
+    expiresAt: typeof ends === 'string' && Number.isFinite(Date.parse(ends)) ? new Date(Date.parse(ends)).toISOString() : null,
     vantage: typeof verification.vantage === 'string' ? verification.vantage : 'none',
     streaming: Array.isArray(verification.checks) && verification.checks.includes('sse') };
 }
@@ -284,7 +289,7 @@ function currentAddress(proof, { url, providerReach, canChange, needs = DEFAULT_
   const until = Date.parse(proof.validUntil ?? ''), verified = Date.parse(proof.verifiedAt ?? '');
   if (!Number.isFinite(until) || until <= at || !Number.isFinite(verified)) return null;
   if (!addressFits(url, proof.vantage, providerReach, needs)) return null;
-  return { url, reach: needs.reach, canChange, verifiedAt: proof.verifiedAt, validUntil: proof.validUntil,
+  return { url, reach: needs.reach, canChange, verifiedAt: proof.verifiedAt, validUntil: proof.validUntil, expiresAt: proof.expiresAt ?? null,
     check: { vantage: proof.vantage, streaming: proof.streaming } };
 }
 
@@ -1085,7 +1090,7 @@ class ManagedRun {
       ...(meta.blocked ? { blocked: meta.blocked } : {}),
       ...(meta.outcome ? { outcome: meta.outcome } : {}),
       ...(consent ? { target: descriptor.target, disclosures: descriptor.disclosures ?? null } : {}),
-      ...(consent && meta.reach ? { reach: meta.reach, check: { vantage: meta.vantage } } : {}),
+      ...(consent && meta.reach ? { reach: REACHES.has(meta.reach) ? meta.reach : 'unknown', check: { vantage: meta.vantage } } : {}),
     };
     return { id, revision: `rev_${digest24([body, meta.digest ?? null])}`, generation: record?.run.generation ?? null, ...body };
   }

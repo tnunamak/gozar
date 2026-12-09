@@ -114,11 +114,11 @@ export function setupAction(over = {}) {
 
 /** A RouteView with a proof: `validUntil` and `vantage` as the real views carry them. */
 export function routeView({ handle, url = 'https://one.fixture.example', state = 'usable', target, consentFactsDigest, operationId = null,
-    validUntil = new Date(Date.now() + 3_600_000).toISOString(), vantage = 'public', cleanup = { state: 'none' } }) {
+    validUntil = new Date(Date.now() + 3_600_000).toISOString(), vantage = 'public', cleanup = { state: 'none' }, expiresAt }) {
   const verified = state === 'usable';
   return { handle, state, ownership: 'gozar-owned', published: verified ? url : null, origin: url, operationId,
     ...(consentFactsDigest ? { consentFactsDigest } : {}),
     verification: { status: verified ? 'verified' : 'unverified', checkedAt: new Date().toISOString(), observedAt: new Date().toISOString(),
       vantage, checks: ['tls', 'nonce', 'sse'], validUntil: validUntil ? { known: true, value: validUntil } : { known: false, reason: 'fixture' } },
-    cleanup, hostConfiguration: { target: { known: true, value: target } } };
+    cleanup, hostConfiguration: { target: { known: true, value: target } }, ...(expiresAt ? { expiresAt: { known: true, value: expiresAt } } : {}) };
 }
