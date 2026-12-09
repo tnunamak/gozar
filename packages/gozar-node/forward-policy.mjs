@@ -129,9 +129,24 @@ const usableNow = candidate => candidate.eligible === true && candidate.setup?.s
 const trafficKnown = (candidate, chosen = false) => { const t = candidate.properties?.traffic ?? {};
   // The owner's own proxy is the only reader of an address the owner runs: known to the person who chose it.
   if (chosen && candidate.ownership === 'external-owned') return true;
-  return typeof t.providerCanReadPayload === 'boolean' && ['endpoint', 'provider'].includes(t.tlsTermination); };
+  if (typeof t.providerCanReadPayload !== 'boolean') return false;
+  if (['endpoint', 'provider'].includes(t.tlsTermination)) return true;
+  // Plain LAN HTTP has no TLS termination; its named network reader is the disclosure.
+  return candidate.properties?.reach === 'lan' && candidate.properties?.transport === 'http' && t.tlsTermination === 'unknown' &&
+    Array.isArray(t.readers) && t.readers.some(reader => typeof reader === 'string' && reader.trim()) &&
+    typeof t.evidenceRef === 'string' && t.evidenceRef.trim().length > 0;
+};
 const reachOk = (candidate, needs) => candidate.properties?.reach === needs.reach &&
   (candidate.properties?.transport === 'https' || (needs.transport === 'http' && candidate.properties?.transport === 'http'));
+
+// An explicitly chosen owner-run address can ask for its origin before its reach is known.
+// This is only a setup offer; a ready route still has to match reach and transport.
+const pendingOwnerOrigin = (candidate, chosen, needs) => chosen && candidate.providerId === 'own-address' &&
+  candidate.ownership === 'external-owned' && needs.reach === 'internet' &&
+  candidate.properties?.reach === 'unknown' && candidate.properties?.transport === 'https' &&
+  candidate.setup?.state === 'action-required' && Array.isArray(candidate.setup.actions) &&
+  candidate.setup.actions[0]?.id === 'origin' && candidate.setup.actions[0].kind === 'provide-value' &&
+  candidate.setup.actions[0].valueFormat === 'https-origin';
 
 /** The observed facts that keep one entry from serving this policy. Closed vocabulary, fixed order. */
 function missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetime, needs = DEFAULT_NEEDS }) {
@@ -140,7 +155,8 @@ function missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetim
   if (available === 'detect-only') return ['detect-only'];
   if (available !== 'available') return ['usage'];
   const missing = [];
-  if (!reachOk(candidate, needs)) missing.push(defaultNeeds(needs) ? 'public-internet-https' : 'reach-transport');
+  if (!reachOk(candidate, needs) && !pendingOwnerOrigin(candidate, chosen, needs))
+    missing.push(defaultNeeds(needs) ? 'public-internet-https' : 'reach-transport');
   if (!needs.addressMayChange && candidate.properties?.address?.stability !== 'stable') missing.push('stable address');
   if (!trafficKnown(candidate, chosen)) missing.push('traffic-readability');
   if (standing === 'unknown' && accounts === 'existing-only') missing.push('account');

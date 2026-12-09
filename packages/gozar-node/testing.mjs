@@ -10,7 +10,8 @@
 // processes see the same state. Pass `fakeReadContext({ verified })` to the route API and the durable route check answers as told.
 import { mkdtemp, mkdir, writeFile, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { bindExposure, bindForward } from './forward-binding.mjs';
 import { createRouteApi as createCoreRouteApi } from './route-api.mjs';
 import { createReadContext } from './adapter-runtime.mjs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -171,7 +172,9 @@ export function createTestingWorld({ now = 0, monotonicNow = 0, interfaces = {},
 const syntheticFact = () => ({ id: 'gozar-testing-effects', label: 'Fixture evidence', value: 'Synthetic provider effects and isolated local transport; real provider acceptance is unverified.', known: true, group: 'proof', affectsConsent: false, source: '@tnunamak/gozar/testing', asOf: null });
 
 /** Explicit fixture effects for the shipped trusted adapters. No ambient switch enables this. */
-export async function createTestingGozar({effects,...options}={}){
+export async function createTestingGozar({effects,forwardHome,...options}={}){
+  if (forwardHome !== undefined && (typeof forwardHome !== 'string' || !isAbsolute(forwardHome)))
+    throw gozarError('invalid_input', 'forwardHome must be an absolute path');
   if(!Array.isArray(effects))throw gozarError('invalid_input','Testing effects must be an explicit mapping array');
   const handlers=new Map(),events=[],active=new Map(),starting=new Set(),abort=new AbortController();let closing;
   for(const effect of effects){
@@ -215,6 +218,12 @@ export async function createTestingGozar({effects,...options}={}){
     }
     return route;
   };
+  // Bind to the decorated route methods so managed operations also use fixture effects and tracking.
+  // The default is fixture-owned; a test can never fall through to the user's normal forward home.
+  const ownedForwardHome = forwardHome === undefined ? await mkdtemp(join(tmpdir(), 'gozar-testing-forward-')) : null;
+  const managedHome = forwardHome ?? ownedForwardHome;
+  const forward = bindForward(gozar, managedHome);
+  Object.assign(gozar, { forward, plan: forward.plan, settle: forward.settle, exposure: bindExposure(gozar, managedHome) });
   return {gozar,events,close:()=>closing??=(async()=>{
     const errors=[];
     await Promise.allSettled([...starting]);
@@ -233,6 +242,7 @@ export async function createTestingGozar({effects,...options}={}){
     // Repeated disposal returns the same outcome. Exact explicit recovery
     // remains an API operation; it cannot resurrect this fixture dispatcher.
     if(errors.length)throw errors[0];
+    if (ownedForwardHome !== null) await rm(ownedForwardHome, { recursive: true, force: true });
   })()};
 }
 
