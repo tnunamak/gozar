@@ -36,13 +36,15 @@ test('conservative canonical setup authority changes for each bound dimension',(
   d=>d.draftId=null,d=>d.action.id=randomUUID(),d=>d.action.digest=randomUUID(),
   d=>d.action.disclosure.revision=randomUUID(),d=>d.action.disclosure.text='Changed disclosure',
   d=>d.action.valueFormat='text',d=>d.facts[0].reason='different unknown',
-  d=>d.facts[0].label='Different label',d=>d.facts[0].group='Different group',
+  d=>d.facts[0].group='Different group',
   d=>{d.facts[0].known=true;d.facts[0].value=true;},
  ];
  for(const change of changes){
   const data=structuredClone(base);change(data);
   assert.notEqual(setupConsentReview(data).consentFactsDigest,digest);
  }
+ const reworded=structuredClone(base);reworded.facts[0].label='Different label';
+ assert.equal(setupConsentReview(reworded).consentFactsDigest,digest,'a fact label is a word, not part of the approval');
 });
 test('conservative canonical draft review never inherits applied scope or facts',()=>{
  const applied=input(),draft=structuredClone(applied);applied.draftId=null;
