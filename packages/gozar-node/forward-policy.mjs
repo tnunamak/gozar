@@ -141,7 +141,7 @@ const reachOk = (candidate, needs) => candidate.properties?.reach === needs.reac
 
 // An explicitly chosen owner-run address can ask for its origin before its reach is known.
 // This is only a setup offer; a ready route still has to match reach and transport.
-const pendingOwnerOrigin = (candidate, chosen, needs) => chosen && candidate.providerId === 'own-address' &&
+const pendingOwnerOrigin = (candidate, chosen, needs) => chosen &&
   candidate.ownership === 'external-owned' && needs.reach === 'internet' &&
   candidate.properties?.reach === 'unknown' && candidate.properties?.transport === 'https' &&
   candidate.setup?.state === 'action-required' && Array.isArray(candidate.setup.actions) &&

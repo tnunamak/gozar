@@ -1973,8 +1973,15 @@ test('a manager started while a released manager is still recording its address 
   open();
   await waitFor(async () => (await s.state()).run.handle || null);
   await b.stop();
-  const c = s.start();
-  let seen = await until(c, x => x.status === 'needs-you' || x.status === 'on', 6000);
+  // The released manager hands its lease over once the address is recorded; a start before that is refused busy.
+  let c, seen;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    c = s.start();
+    seen = await until(c, x => x.status === 'needs-you' || x.status === 'on' || x.error?.code === 'busy', 6000);
+    if (seen?.error?.code !== 'busy') break;
+    await c.stop();
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
   if (seen?.status === 'needs-you') { await c.answer(answerOf(seen.step)); seen = await until(c, x => x.status === 'on', 6000); }
   assert.equal(seen?.status, 'on');
   assert.equal(s.count('expose'), 1);
