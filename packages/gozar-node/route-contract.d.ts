@@ -970,7 +970,18 @@ export function exposure(request: { app: string; owner?: string }): Promise<Rout
 export function ingress(request: unknown): { through: 'route'; routeKey: string } | { through: 'not-a-route' } | { through: 'unknown' };
 /** True only for ingress 'not-a-route' (or `{ through: 'not-a-route' }`) with exposure 'none'. */
 export function mayTreatAsLocal(request: { ingress: 'route' | 'not-a-route' | 'unknown' | { through: string }; exposure: RouteExposure }): boolean;
-export function createGozar(options?: GozarOptions): import('./embedding-contract.js').HostEmbeddingMethods & {
+/** Managed lifecycle methods shared by configured and fixture APIs. */
+export interface ManagedForwardMethods {
+ /** The same `forward` as the package root, bound to this configured API: its registry, secret backend, host capabilities, identity and origin acknowledgment apply. */
+ forward: typeof forward;
+ /** The same `exposure` as the package root, over this factory's `forwardHome`. */
+ exposure: typeof exposure;
+ /** The same `plan` as the package root, over this factory's registry. */
+ plan: typeof plan;
+ /** The same `settle` as the package root, over this factory's `forwardHome`. */
+ settle: typeof settle;
+}
+export function createGozar(options?: GozarOptions): import('./embedding-contract.js').HostEmbeddingMethods & ManagedForwardMethods & {
  catalogRoutes: typeof catalogRoutes; expose: (request:ExposeRequest)=>Promise<RouteView>;
  ensureRoute: typeof ensureRoute; adoptRoute: typeof adoptRoute; routeStatus: typeof routeStatus;
  closeRoute: typeof closeRoute; suspendRoute: typeof suspendRoute; watchRoutes: typeof watchRoutes;
@@ -980,12 +991,4 @@ export function createGozar(options?: GozarOptions): import('./embedding-contrac
  resolveClientAddress: typeof resolveClientAddress;
  reviewRouteConsent:typeof reviewRouteConsent;approveRouteConsent:typeof approveRouteConsent;
  listRoutes:typeof listRoutes;
- /** The same `forward` as the package root, bound to this configured API: its registry, secret backend, host capabilities, identity and origin acknowledgment apply. */
- forward: typeof forward;
- /** The same `exposure` as the package root, over this factory's `forwardHome`. */
- exposure: typeof exposure;
- /** The same `plan` as the package root, over this factory's registry. */
- plan: typeof plan;
- /** The same `settle` as the package root, over this factory's `forwardHome`. */
- settle: typeof settle;
 };

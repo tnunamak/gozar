@@ -108,7 +108,7 @@
           "the local network path (unencrypted HTTP)"
         ],
         "metadataVisibleTo": [],
-        "evidenceRef": "adapters/lan.definition.json"
+        "evidenceRef": "adapters/providers/lan/definition.json#adapter.capabilities.traffic"
       },
       "address": {
         "stability": "unknown",
@@ -277,7 +277,7 @@
         "known": true,
         "group": "privacy",
         "affectsConsent": true,
-        "source": "adapters/lan.definition.json",
+        "source": "adapters/providers/lan/definition.json",
         "asOf": "2026-11-12"
       },
       {

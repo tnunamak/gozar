@@ -1553,8 +1553,12 @@ class ManagedRun {
     let offers = 0, blocked = null;
     const provider = base.providerId;
     const scopeCandidate = candidate ?? { providerId: provider, configuration: { scopeId: view?.scope?.scopeId, revision: configurationRevision } };
-    while (view && !['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state)) {
+    while (view) {
       const offer = view.nextAction;
+      // An expired or denied setup can explicitly offer a fresh authorization, never a retry of the old approval.
+      const reauthorize = ['expired', 'denied'].includes(view.state) &&
+        offer?.kind === 'provide-secret' && offer.step?.purpose === 'authorize';
+      if (['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state) && !reauthorize) break;
       if (!offer) { view = await this.pollOperation(); await this.setupResult(operationId); continue; }
       if (++offers > STEP_BUDGET) throw gozarError('provider_unavailable', 'The setup operation did not settle within its offer budget');
       const answer = await this.ask(this.setupDescriptor(offer), { purpose: 'setup', provider, operationId, actionId: offer.id,

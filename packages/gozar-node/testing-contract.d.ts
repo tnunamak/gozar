@@ -35,7 +35,9 @@ export type ArtifactEffectRequest=
  |{kind:'artifact';operation:'fetch';input:{artifact:NonNullable<import('./route-contract.js').Action['artifact']>}}
  |{kind:'artifact';operation:'execute';input:{artifact:NonNullable<import('./route-contract.js').Action['artifact']>;effects:NonNullable<import('./route-contract.js').Action['effects']>;bytes:string}};
 export type ArtifactEffectResult={bytes:string}|{executed:boolean;exitCode:number};
+/** The configured route API, including the managed methods, all backed by the declared fixture effects. */
 export interface TestingHarness {gozar:ReturnType<typeof createGozar>;events:{sequence:number;kind:string;operation:string;state:'requested'|'completed'|'failed';fixture:true}[];close():Promise<void>}
+/** The managed methods use the supplied absolute forwardHome or an isolated temporary home owned by this harness. */
 export function createTestingGozar(options:GozarOptions&{effects:TestingEffect[]}):Promise<TestingHarness>;
 export interface TestingClock {
   now(): number;

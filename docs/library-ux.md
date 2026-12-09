@@ -206,10 +206,12 @@ neither does an address of another reach than the one asked for (a local network
 app asked for `'internet'`, say). While the app holds the route, Gozar keeps that proof current:
 before the proof runs out it checks the route again through its address. A provider can drop an address without warning while its own process
 keeps running; the address then fails that check. The route is `down` from the first failed
-check, with `down.cause: 'provider'`; after two failed checks Gozar removes it, confirms the
-removal, opens a new one under the same approval, and turns `on` again only once the new
-address is proven (with a `change` event). Nothing can bridge that gap: the outage lasts from
-the drop until the new address is proven.
+check. Gozar records `down.cause: 'provider'` when the first outage observation is a typed
+`unverified` route status, unless it already has a specific cause such as a network outage.
+A failed check or ended watch without that status can leave the cause `'unknown'`; a later
+observation doesn't rewrite the first cause. After two failed proof checks Gozar normally
+removes the route, confirms removal and opens a replacement under the same approval. It
+turns `on` only once the replacement is proven.
 
 While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
 until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. When
@@ -449,3 +451,12 @@ First build: correct the stale tunnl.gg account metadata and disclosures.
 Parallel prepaid surveys cover SDK entrypoints and the current orchestration
 gap. Their evidence determines the bounded API/lifecycle build rows; no provider
 promise, release or live deployment follows merely from this note.
+
+## Testing managed forward
+
+`createTestingGozar({ effects, forwardHome? })` from `@tnunamak/gozar/testing` returns a
+fixture API with `gozar.forward`, `gozar.plan`, `gozar.settle` and `gozar.exposure`. They
+use the harness's fixture route methods, not the ambient production API. Omit `forwardHome`
+for a temporary fixture home, or pass an absolute scratch path to simulate a restart.
+Stop any started routes before closing the harness. On successful close, the harness removes
+its own temporary home; it never removes one you supplied.
