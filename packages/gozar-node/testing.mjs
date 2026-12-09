@@ -23,6 +23,151 @@ import {disposeTestingRouteHosts} from './attached-route.mjs';
 
 export { createReadContext };
 
+let nextTestingWorld = 0;
+
+/**
+ * Plain, in-memory fixtures. No real network, OS clocks, subprocess, or secret
+ * storage; in particular these PIDs must never be passed to OS process effects.
+ */
+export function createTestingWorld({ now = 0, monotonicNow = 0, interfaces = {}, providers = {} } = {}) {
+  const milliseconds = (value, field) => {
+    if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${field} must be a non-negative safe integer`);
+    return value;
+  };
+  let wall = milliseconds(now, 'now');
+  let monotonic = milliseconds(monotonicNow, 'monotonicNow');
+  const clock = {
+    now: () => wall,
+    monotonicNow: () => monotonic,
+    advance(ms) {
+      const delta = milliseconds(ms, 'advance');
+      const nextWall = milliseconds(wall + delta, 'now');
+      monotonic = milliseconds(monotonic + delta, 'monotonicNow');
+      wall = nextWall;
+    },
+    async sleep(ms) {
+      wall = milliseconds(wall + milliseconds(ms, 'sleep'), 'now');
+    },
+  };
+
+  let inventory = structuredClone(interfaces);
+  const network = {
+    networkInterfaces: () => structuredClone(inventory),
+    change: next => { inventory = structuredClone(next); },
+  };
+  const effects = [{
+    kind: 'recipe',
+    operation: 'probe',
+    async handle({ recipe }) {
+      if (recipe?.kind !== 'interfaces') throw new Error('The testing world only supplies interface inventory');
+      return { stdout: JSON.stringify({ interfaces: network.networkInterfaces() }), stderr: '', exitCode: 0 };
+    },
+  }];
+
+  const processes = new Map();
+  let nextPid = 1;
+  const processTable = {
+    spawn({ parentPid = null, label = null } = {}) {
+      if (parentPid !== null && processes.get(parentPid)?.state !== 'running') {
+        throw new Error('The simulated parent is not running');
+      }
+      const pid = nextPid++;
+      processes.set(pid, { pid, parentPid, label, state: 'running', orphaned: false, exitCode: null, signal: null });
+      return pid;
+    },
+    read(pid) {
+      const entry = processes.get(pid);
+      return entry ? structuredClone(entry) : null;
+    },
+    list: () => structuredClone([...processes.values()]),
+    exit: (pid, code = 0) => stopProcess(pid, code, null),
+    kill9: pid => stopProcess(pid, null, 'SIGKILL'),
+  };
+  function stopProcess(pid, exitCode, signal) {
+    const target = processes.get(pid);
+    if (!target || target.state !== 'running') return false;
+    Object.assign(target, { state: 'exited', exitCode, signal });
+    for (const child of processes.values()) {
+      if (child.parentPid === pid && child.state === 'running') {
+        Object.assign(child, { parentPid: null, orphaned: true });
+      }
+    }
+    return true;
+  }
+
+  const scripts = new Map(Object.entries(structuredClone(providers)).map(([id, steps]) => [id, {
+    steps, cursor: 0, pid: null, origin: null, generation: 0,
+  }]));
+  const providerStatus = script => script ? {
+    pid: script.pid,
+    origin: script.origin,
+    generation: script.generation,
+    running: processTable.read(script.pid)?.state === 'running',
+    remaining: script.steps.length - script.cursor,
+  } : null;
+  const provider = {
+    read: id => providerStatus(scripts.get(id)),
+    next(id) {
+      const script = scripts.get(id);
+      const event = script?.steps[script.cursor];
+      if (!event) return null;
+      const { running } = providerStatus(script);
+      switch (event.kind) {
+        case 'issue':
+        case 'restart':
+          if (running || (event.kind === 'issue' ? script.generation !== 0 : script.generation === 0)) {
+            throw new Error(`Cannot ${event.kind} the simulated provider from its current state`);
+          }
+          script.pid = processTable.spawn({ label: id });
+          script.origin = event.origin ?? script.origin;
+          script.generation += 1;
+          break;
+        case 'rotate':
+          if (!running) throw new Error('Cannot rotate a stopped simulated provider');
+          script.origin = event.origin;
+          break;
+        case 'exit':
+          if (!running) throw new Error('The simulated provider is already stopped');
+          processTable.exit(script.pid, event.code ?? 0);
+          break;
+        default:
+          throw new Error('Unknown simulated provider event');
+      }
+      script.cursor += 1;
+      return providerStatus(script);
+    },
+  };
+
+  const world = ++nextTestingWorld;
+  let nextSecret = 0;
+  const secrets = new Map();
+  const secretInScope = ({ scopeId, handle }) => {
+    const entry = secrets.get(handle);
+    return entry?.scopeId === scopeId ? entry : undefined;
+  };
+  const secretBackend = {
+    async put({ scopeId, bytes }) {
+      const handle = `testing-secret-${world}-${++nextSecret}`;
+      secrets.set(handle, { scopeId, bytes: Uint8Array.from(bytes) });
+      return { handle };
+    },
+    async withSecret(request, use) {
+      const entry = secretInScope(request);
+      if (!entry) throw new Error('The testing secret is absent in this scope');
+      const copy = Uint8Array.from(entry.bytes);
+      try { return await use(copy); } finally { copy.fill(0); }
+    },
+    async presence(request) { return { known: true, value: Boolean(secretInScope(request)) }; },
+    async delete(request) {
+      const entry = secretInScope(request);
+      if (!entry) return { deleted: false };
+      entry.bytes.fill(0);
+      return { deleted: secrets.delete(request.handle) };
+    },
+  };
+  return { clock, network, effects, processTable, provider, secretBackend };
+}
+
 const syntheticFact = () => ({ id: 'gozar-testing-effects', label: 'Fixture evidence', value: 'Synthetic provider effects and isolated local transport; real provider acceptance is unverified.', known: true, group: 'proof', affectsConsent: false, source: '@tnunamak/gozar/testing', asOf: null });
 
 /** Explicit fixture effects for the shipped trusted adapters. No ambient switch enables this. */

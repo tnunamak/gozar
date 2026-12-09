@@ -7,6 +7,10 @@
 - Apps can show the name, summary and traffic reader for each remote access option with the `person` fields from `listProviders`. Use `offered` to show options available in this release. An adapter can declare `notOfferedReason` to explain why a way is unavailable.
 - Setup actions and input requirements can show a title, directions for where to find the value, and a field label through `person`. Built-in adapters declare these strings in `setupCopy`.
 
+### Added
+
+- **`createTestingWorld()` in `@tnunamak/gozar/testing` gives tests a deterministic world.** It has a clock you move by hand (`clock.advance(ms)` moves wall and monotonic time, `await clock.sleep(ms)` moves wall time only), a network whose interface inventory you change, scripted tunnel providers, a pretend process list and an in-memory secret store. Nothing in it waits on a real timer, opens a port or starts a process.
+
 ### Changed
 
 - People can paste a domain or a full HTTP(S) address into a domain field. Setup keeps the domain name and discards the scheme, path, query and fragment. A bare name with a path, query, fragment or port is refused.

@@ -37,6 +37,58 @@ export type ArtifactEffectRequest=
 export type ArtifactEffectResult={bytes:string}|{executed:boolean;exitCode:number};
 export interface TestingHarness {gozar:ReturnType<typeof createGozar>;events:{sequence:number;kind:string;operation:string;state:'requested'|'completed'|'failed';fixture:true}[];close():Promise<void>}
 export function createTestingGozar(options:GozarOptions&{effects:TestingEffect[]}):Promise<TestingHarness>;
+export interface TestingClock {
+  now(): number;
+  monotonicNow(): number;
+  advance(ms: number): void;
+  sleep(ms: number): Promise<void>;
+}
+export interface TestingProcess {
+  pid: number;
+  parentPid: number | null;
+  label: string | null;
+  state: 'running' | 'exited';
+  orphaned: boolean;
+  exitCode: number | null;
+  signal: 'SIGKILL' | null;
+}
+export type TestingProviderEvent =
+  | { kind: 'issue' | 'rotate'; origin: string }
+  | { kind: 'exit'; code?: number }
+  | { kind: 'restart'; origin?: string };
+export interface TestingProvider {
+  pid: number | null;
+  origin: string | null;
+  generation: number;
+  running: boolean;
+  remaining: number;
+}
+export interface TestingWorld {
+  clock: TestingClock;
+  network: {
+    networkInterfaces(): InterfaceInventoryDocument['interfaces'];
+    change(interfaces: InterfaceInventoryDocument['interfaces']): void;
+  };
+  effects: TestingEffect[];
+  processTable: {
+    spawn(options?: { parentPid?: number | null; label?: string | null }): number;
+    read(pid: number): TestingProcess | null;
+    list(): TestingProcess[];
+    exit(pid: number, code?: number): boolean;
+    kill9(pid: number): boolean;
+  };
+  provider: {
+    read(id: string): TestingProvider | null;
+    next(id: string): TestingProvider | null;
+  };
+  secretBackend: import('./embedding-contract.js').SecretBackend;
+}
+export function createTestingWorld(options?: {
+  now?: number;
+  monotonicNow?: number;
+  interfaces?: InterfaceInventoryDocument['interfaces'];
+  providers?: Record<string, readonly TestingProviderEvent[]>;
+}): TestingWorld;
 export function fakeRegistry(options:{id:string;label?:string;kinds:import('./route-contract.js').Usage['kind'][];reach:Exclude<import('./route-contract.js').Reach,'unknown'>;transport?:import('./route-contract.js').Properties['transport'];protocols?:import('./route-contract.js').Requirements['protocols'];dir?:string;facts?:import('./route-contract.js').Fact[];setupActions?:import('./route-contract.js').Action[];proofProtocol?:'http'|'echo'}):Promise<{manifest:NonNullable<GozarOptions['manifest']>;root:string;cleanup():Promise<void>}>;
 export function fakeRouteScenarios(options?:{target?:string;now?:number}):import('./route-contract.js').RouteView[];
 export function fakeReadContext(options?:{home?:string;probeOk?:boolean;verified?:boolean;now?:()=>number}):import('./adapter-contract.js').ReadContext;
