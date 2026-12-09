@@ -1749,7 +1749,8 @@ for (const [label, answer] of [
   s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); return answer(request); };
   const second = s.start();
   t.after(() => second.stop().catch(() => {}));
-  const blocked = await until(second, x => !['starting', 'down'].includes(x.status), 5000);
+  // The owed cleanup is saved (and shown) a moment before the run reports its error: wait for both.
+  const blocked = await until(second, x => !['starting', 'down', 'cleanup-unconfirmed'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 5000);
   assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
   assert.equal(s.count('expose'), 1, 'no route is opened beside the owed one');
   let record = await s.state();
@@ -1846,7 +1847,8 @@ for (const [label, foreign] of [['no lineage', undefined], ['another lineage', {
     const old = await leftOn(t, w);
     const other = w.apiFor(await w.registryWith({ facts: [regionFact('b')] }), { lineage: foreign });
     const second = createForward(other, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
-    const ended = await until(second, x => ['needs-you', 'cleanup-unconfirmed', 'off', 'on'].includes(x.status), 60000);
+    // The owed cleanup is saved (and shown) a moment before the run reports its error: wait for both.
+    const ended = await until(second, x => ['needs-you', 'off', 'on'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 60000);
     assert.deepEqual([ended?.status, ended?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(ended));
     assert.ok([...w.transports.values()].some(resource => resource.url === old.origin), 'the route was not removed');
     assert.equal((await heldUses(w.home)).length, 1, 'its configuration use stays held');
