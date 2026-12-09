@@ -29,15 +29,15 @@ import { processIdentity } from './process-identity.mjs';
 // with its mtime staleness replaced by exact identity). It needs a filesystem with hard links.
 
 // The callback form, so that nothing that wraps fs/promises.link (tests that stop a process mid-publication) sees lock traffic.
-const link = promisify(linkCallback);
+const filesOnDisk = Object.freeze({ link: promisify(linkCallback), open, readdir, unlink });
 const pollMinMs = 5, pollMaxMs = 50;
 const breakContentionCapMs = 2000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const busy = message => Object.assign(new Error(message), { code: 'busy' });
 
-async function readRecord(path) {
+async function readRecord(path, files = filesOnDisk) {
   let file;
-  try { file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  try { file = await files.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   try {
     const stat = await file.stat();
@@ -54,18 +54,21 @@ async function readRecord(path) {
   } finally { await file.close(); }
 }
 
-async function writePrivate(path, value) {
-  const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+async function writePrivate(path, value, files) {
+  const file = await files.open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try { await file.writeFile(JSON.stringify(value)); } finally { await file.close(); }
 }
 
-const removeQuietly = path => unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+const removeQuietly = (path, files) => files.unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
 
 /**
  * Acquire the lock at `path`. Resolves with a release function. Rejects with code 'busy' when a live holder
  * keeps it for the whole wait. waitMs 0 fails at once while a live holder has it.
  */
-export async function acquireProcessLock(path, { waitMs = 0, identity = processIdentity } = {}) {
+export async function acquireProcessLock(path, { waitMs = 0, identity = processIdentity, files = filesOnDisk } = {}) {
+  // The optional file operations let the lock protocol be tested without a real filesystem.
+  const read = name => readRecord(name, files);
+  const remove = name => removeQuietly(name, files);
   const ownerPath = `${path}.owner`;
   const directory = dirname(path), prefix = `${basename(path)}.break-`;
   const self = await identity(process.pid);
@@ -76,13 +79,18 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
   const candidatePath = `${path}.cand-${token}`;
   const deadline = Date.now() + waitMs;
   let contentionDeadline = null;
-  await writePrivate(candidatePath, record);
+  await writePrivate(candidatePath, record, files);
   const alive = value => identity(value.pid).then(current => current === value.identity);
   let delay = pollMinMs, retries = 0;
   try {
     for (;;) {
       const outcome = await attempt();
-      if (outcome === 'held') { await sweep().catch(() => {}); return release; }
+      if (outcome === 'held') {
+        // Publication is the acquisition. Leftovers are token-scoped housekeeping, never another condition to own it.
+        remove(candidatePath).catch(() => {});
+        sweep().catch(() => {});
+        return release;
+      }
       if (outcome === 'retry' && ++retries < 100) continue; // the record changed under us: look again at once
       // A live holder stops a non-blocking caller at once. A break in progress is brief: wait it out.
       if (outcome === 'contended') contentionDeadline ??= Date.now() + breakContentionCapMs;
@@ -93,14 +101,14 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
       delay = Math.min(pollMaxMs, delay * 2);
     }
   } catch (error) {
-    await removeQuietly(candidatePath);
+    await remove(candidatePath);
     throw error;
   }
 
   async function attempt() {
-    try { await link(candidatePath, ownerPath); await removeQuietly(candidatePath); return 'held'; }
+    try { await files.link(candidatePath, ownerPath); return 'held'; }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
-    const holder = await readRecord(ownerPath);
+    const holder = await read(ownerPath);
     if (holder === null) return 'retry'; // released between our link and our read
     if (holder.invalid) return 'invalid';
     if (await alive(holder)) return 'live';
@@ -109,7 +117,7 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
 
   async function claims(stale) {
     const stem = `${prefix}${stale.token}-`;
-    const names = (await readdir(directory)).filter(name => name.startsWith(stem));
+    const names = (await files.readdir(directory)).filter(name => name.startsWith(stem));
     return names.map(name => ({ name, n: Number(name.slice(stem.length)) })).filter(entry => Number.isSafeInteger(entry.n)).sort((a, b) => a.n - b.n);
   }
 
@@ -118,7 +126,7 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
     let n = 0;
     if (existing.length) {
       const last = existing.at(-1);
-      const claimant = await readRecord(join(directory, last.name));
+      const claimant = await read(join(directory, last.name));
       if (claimant === null) return 'retry'; // cleared while we looked
       if (claimant.invalid) return 'invalid';
       if (await alive(claimant)) return 'contended';
@@ -126,46 +134,51 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
     }
     const claimPath = join(directory, `${prefix}${stale.token}-${n}`);
     // Linking the finished candidate makes the claim appear complete, so a dead creator never leaves half a claim.
-    try { await link(candidatePath, claimPath); }
+    try { await files.link(candidatePath, claimPath); }
     catch (error) { if (error.code === 'EEXIST') return 'contended'; throw error; }
+    let published = false;
+    const tidyClaims = async () => {
+      await remove(claimPath);
+      const current = await read(ownerPath).catch(() => null);
+      if (!current || current.token !== stale.token) for (const entry of await claims(stale)) await remove(join(directory, entry.name));
+    };
     try {
       // We are the only live breaker of this record. Confirm it is still the record we judged dead.
-      const current = await readRecord(ownerPath);
+      const current = await read(ownerPath);
       if (!current || current.invalid || current.token !== stale.token) return 'retry';
-      await removeQuietly(ownerPath);
-      try { await link(candidatePath, ownerPath); await removeQuietly(candidatePath); return 'held'; }
+      await remove(ownerPath);
+      try { await files.link(candidatePath, ownerPath); published = true; return 'held'; }
       catch (error) { if (error.code === 'EEXIST') return 'retry'; throw error; } // an ordinary acquirer won the gap
     } finally {
-      // This attempt is over, so our claim stops mattering. If the stale record is gone, every claim on it is moot.
-      await removeQuietly(claimPath);
-      const current = await readRecord(ownerPath).catch(() => null);
-      if (!current || current.token !== stale.token) for (const entry of await claims(stale)) await removeQuietly(join(directory, entry.name));
+      // After publication these claims can only refer to the obsolete, distinct token.
+      if (published) tidyClaims().catch(() => {});
+      else await tidyClaims();
     }
   }
 
   // Leftovers of holders that died mid-protocol. Every name carries a unique token, so removing one
   // that belongs to a dead process (or to a record that is gone for good) can never touch anything live.
   async function sweep() {
-    const names = await readdir(directory);
+    const names = await files.readdir(directory);
     const stem = basename(path);
     for (const name of names) {
       if (name.startsWith(`${stem}.cand-`) && name !== basename(candidatePath)) {
-        const other = await readRecord(join(directory, name)).catch(() => null);
-        if (other && !other.invalid && !await alive(other)) await removeQuietly(join(directory, name));
+        const other = await read(join(directory, name)).catch(() => null);
+        if (other && !other.invalid && !await alive(other)) await remove(join(directory, name));
       } else if (name.startsWith(prefix)) {
         const stale = /^(.+)-\d+$/.exec(name.slice(prefix.length))?.[1];
-        const current = await readRecord(ownerPath).catch(() => null);
+        const current = await read(ownerPath).catch(() => null);
         if (stale && current && !current.invalid && current.token !== stale) {
-          const claimant = await readRecord(join(directory, name)).catch(() => null);
-          if (claimant && !claimant.invalid && !await alive(claimant)) await removeQuietly(join(directory, name));
+          const claimant = await read(join(directory, name)).catch(() => null);
+          if (claimant && !claimant.invalid && !await alive(claimant)) await remove(join(directory, name));
         }
       }
     }
   }
 
   async function release() {
-    const current = await readRecord(ownerPath).catch(() => null);
-    if (current?.token === token) await removeQuietly(ownerPath);
+    const current = await read(ownerPath).catch(() => null);
+    if (current?.token === token) await remove(ownerPath);
   }
 }
 

@@ -4,6 +4,7 @@
 // cannot (a setup that reports complete while it still offers a step, an expiring proof, a locked secret store).
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { constants as fsConstants } from 'node:fs';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -16,7 +17,8 @@ import { fakeRegistry, fakeReadContext, createRouteApi as createTestingRouteApi 
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { stopController } from '../../packages/gozar-node/controller-start.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
-import { createForward, exposureOf, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
+import { acquireProcessLock } from '../../packages/gozar-node/process-lock.mjs';
+import { createForward, exposureOf, ManagedRun, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
 import { createGozar } from '../../packages/gozar-node/api.mjs';
 import { consentReview } from '../../packages/gozar-node/consent-facts.mjs';
 import { steppedRegistry, candidate, setupAction, routeView } from './forward-managed-fixture.mjs';
@@ -1786,3 +1788,197 @@ for (const [label, foreign] of [['no lineage', undefined], ['another lineage', {
     assert.deepEqual([settled.status, settled.cleanup.state, settled.exposure], ['off', 'confirmed', 'none'], JSON.stringify(settled.error));
     assert.deepEqual(await heldUses(w.home), []);
   });
+
+// Inert fixtures for the manager's handoff and settle boundaries. No HTTP listener or route provider runs.
+function inertManagedRun({ record = null, failRead = 0, failCommit = false, release = async () => {}, api = {} } = {}) {
+  let reads = 0, commits = 0;
+  const state = {
+    async read() {
+      if (++reads === failRead) throw Object.assign(new Error('fixture read failed'), { code: 'EIO' });
+      return structuredClone(record);
+    },
+    async commit(content, { expectedRevision }) {
+      if (++commits === 1 && failCommit) throw Object.assign(new Error('fixture commit failed'), { code: 'EIO' });
+      assert.equal(expectedRevision, record?.revision ?? 0);
+      record = { ...structuredClone(content), revision: expectedRevision + 1 };
+      return structuredClone(record);
+    },
+  };
+  const run = new ManagedRun({ api, home: '/not-opened', app: 'inert', owner: 'forward:inert', state, release,
+    now: () => 1000, bootId: async () => 'fixture-boot', managed: true });
+  run.takeSettleLease = async () => {};
+  return { run, record: () => structuredClone(record) };
+}
+
+const inertHandle = { kind: 'session', id: 'fixture-handle', generation: 1 };
+const inertRecord = (handle = null) => ({
+  owner: null, revision: 1, run: { id: 'fixture-run', generation: 1, provider: null, operationId: null,
+    handle, phase: handle ? 'active' : 'starting', setup: null },
+  approval: null, origin: null, downSince: null, cleanup: { certainty: 'settled', debt: null },
+  step: null, journal: null, bootId: 'fixture-boot',
+});
+
+test('inert handoff retains the manager lease until allocation records the handle', async () => {
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers(), unlocked = Promise.withResolvers();
+  let held = true;
+  const f = inertManagedRun({ record: inertRecord(), release: async () => { held = false; unlocked.resolve(); } });
+  f.run.performAllocation = async () => {
+    entered.resolve();
+    await finish.promise;
+    await f.run.recordHandle(inertHandle, 'fixture', 'active');
+    return { handle: inertHandle };
+  };
+  const allocation = f.run.allocate('session', { providerId: 'fixture' }, {}).catch(error => error);
+  await entered.promise;
+  try {
+    const released = await answerWithin(f.run.release({ deadlineMs: 1 }), 1500);
+    assert.notEqual(released, 'no answer');
+    assert.equal(held, true, 'a successor must not acquire the lease while the original allocation is still unrecorded');
+    assert.equal(f.record().run.handle, null);
+  } finally {
+    finish.resolve();
+    await allocation;
+    await unlocked.promise;
+  }
+  assert.deepEqual(f.record().run.handle, inertHandle);
+});
+
+test('inert allocation never clears a retained handle to reserve a new operation', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const effects = [];
+  f.run.performAllocation = async () => { effects.push('opened'); return null; };
+  await rejects(f.run.allocate('session', { providerId: 'fixture' }, {}), 'busy');
+  assert.deepEqual(effects, []);
+  assert.deepEqual(f.record().run.handle, inertHandle);
+});
+
+for (const fault of ['second state read', 'stop commit']) test(`inert settle reports owed cleanup after a failed ${fault}`, async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle), failRead: fault === 'second state read' ? 2 : 0,
+    failCommit: fault === 'stop commit' });
+  const result = await f.run.settleNow({ off: true, deadlineMs: 100 });
+  assert.deepEqual([result.status, result.exposure, result.cleanup.state, result.error?.code],
+    ['cleanup-unconfirmed', 'unknown', 'unconfirmed', 'cleanup_debt']);
+  assert.equal(f.record().run.phase, 'active', 'a failed write is not a saved off intent');
+  assert.match(result.cleanup.next.words, /settle again/i);
+  assert.doesNotMatch(result.cleanup.next.words + result.error.message, /start the route/i);
+  let closed = null;
+  const retry = inertManagedRun({ record: f.record(), api: { async closeRoute({ handle }) {
+    closed = handle; return { cleanup: { state: 'confirmed' } };
+  } } });
+  const settled = await retry.run.settleNow({ off: true, deadlineMs: 100 });
+  assert.equal(settled.cleanup.state, 'confirmed');
+  assert.deepEqual(closed, inertHandle);
+  assert.equal(retry.record().run.phase, 'stopped', 'an explicit fresh settle saved the stop');
+});
+
+test('inert unsaved stop tells the app to settle again, never to start', () => {
+  const f = inertManagedRun();
+  f.run.settleExpired = true;
+  f.run.owedUnsaved();
+  const answer = f.run.snapshot();
+  assert.match(answer.error.message, /settle again/i);
+  assert.match(answer.cleanup.next.words, /settle again/i);
+  assert.doesNotMatch(answer.error.message + answer.cleanup.next.words, /start the route/i);
+});
+
+test('inert successful settle gives an answer when a lock release does not resolve', async () => {
+  const gate = Promise.withResolvers(), begun = Promise.withResolvers();
+  const f = inertManagedRun({ release: () => { begun.resolve(); return gate.promise; } });
+  const work = f.run.settleNow({ off: true, deadlineMs: 1 });
+  await begun.promise;
+  try {
+    const answer = await answerWithin(work, 1500);
+    assert.notEqual(answer, 'no answer', 'the release cannot hold the answer beyond the fixed settle margin');
+    assert.equal(answer.status, 'off');
+  } finally { gate.resolve(); await work; }
+});
+
+function inertLockFiles(stall) {
+  const byPath = new Map();
+  if (stall === 'stale-claim') byPath.set('/inert.owner', {
+    text: JSON.stringify({ pid: process.pid + 1, identity: 'ended-fixture-process', token: 'stale-fixture' }),
+  });
+  const pending = Promise.withResolvers();
+  const error = code => Object.assign(new Error(code), { code });
+  const files = {
+    async open(name, flags) {
+      if (flags & fsConstants.O_CREAT) {
+        if (byPath.has(name)) throw error('EEXIST');
+        byPath.set(name, { text: '' });
+      }
+      const row = byPath.get(name);
+      if (!row) throw error('ENOENT');
+      return {
+        async stat() { return { isFile: () => true, mode: 0o600, uid: process.getuid() }; },
+        async writeFile(text) { row.text = text; },
+        async read(buffer) { return { bytesRead: buffer.write(row.text) }; },
+        async close() {},
+      };
+    },
+    async link(from, to) {
+      if (byPath.has(to)) throw error('EEXIST');
+      if (!byPath.has(from)) throw error('ENOENT');
+      byPath.set(to, byPath.get(from));
+    },
+    async readdir() { if (stall === 'sweep') await pending.promise; return []; },
+    async unlink(name) {
+      if ((stall === 'remove-candidate' && name.includes('.cand-')) ||
+          (stall === 'stale-claim' && name.includes('.break-'))) await pending.promise;
+      if (!byPath.delete(name)) throw error('ENOENT');
+    },
+  };
+  return { files, pending, byPath };
+}
+
+for (const stall of ['remove-candidate', 'sweep', 'stale-claim']) test(`inert process lock resolves after publication with stalled ${stall}`, async () => {
+  const { files, pending, byPath } = inertLockFiles(stall);
+  const options = { identity: async pid => pid === process.pid ? 'fixture-process' : null, files };
+  const work = acquireProcessLock('/inert', options);
+  let release;
+  try {
+    release = await answerWithin(work, 200);
+    assert.equal(typeof release, 'function', stall);
+    assert.equal(byPath.has('/inert.owner'), true);
+    await release();
+    assert.equal(byPath.has('/inert.owner'), false, 'owner was released while housekeeping was pending');
+  } finally {
+    pending.resolve();
+    if (typeof release !== 'function') await (await work)();
+  }
+});
+
+test('inert same-boot unknown route does not disguise unresolved cleanup as confirmed', async () => {
+  const record = inertRecord(inertHandle);
+  record.run.phase = 'stopped';
+  record.cleanup = { certainty: 'unconfirmed', debt: { runId: record.run.id, generation: record.run.generation, since: 'fixture' } };
+  const f = inertManagedRun({ record, api: { async closeRoute() { throw Object.assign(new Error('gone'), { code: 'route_not_found' }); } } });
+  const outcome = await f.run.settleNow({ off: true, deadlineMs: 100 });
+  assert.equal(outcome.cleanup.state, 'unconfirmed');
+  assert.deepEqual(f.record().run.handle, inertHandle);
+});
+
+test('a manager started while a released manager is still recording its address waits its turn, and one address results', async t => {
+  const s = await scripted(t);
+  let open; const gate = new Promise(resolve => { open = resolve; });
+  const expose = s.w.api.expose;
+  let first = true;
+  s.w.api.expose = async request => { if (first) { first = false; await gate; } return expose(request); };
+  const a = s.start();
+  await a.answer(answerOf((await until(a, x => x.status === 'needs-you')).step));
+  await waitFor(() => s.count('expose') === 1 || null);
+  await a.release({ deadlineMs: 10 });  // the address request is still on the wire
+  const b = s.start();
+  assert.equal(await until(b, x => x.status === 'on', 800), null);
+  assert.equal(b.snapshot().error?.code, 'busy');
+  open();
+  await waitFor(async () => (await s.state()).run.handle || null);
+  await b.stop();
+  const c = s.start();
+  let seen = await until(c, x => x.status === 'needs-you' || x.status === 'on', 6000);
+  if (seen?.status === 'needs-you') { await c.answer(answerOf(seen.step)); seen = await until(c, x => x.status === 'on', 6000); }
+  assert.equal(seen?.status, 'on');
+  assert.equal(s.count('expose'), 1);
+  assert.equal(s.w.routes.size, 1);
+  await c.stop();
+  assert.equal(s.w.routes.size, 0);
+});

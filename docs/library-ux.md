@@ -239,7 +239,9 @@ stopping and its approval is still the one the call is made under. If the app ex
 `gozar.settle({ app })` finishes the stop, even with the route turned off, and resolves with the
 snapshot; it also retries any removal that is not yet confirmed. `forward.start` settles first by itself.
 
-An app that exited with `release()` left its route on. To turn it off without starting it again (the person
+An app that exited with `release()` left its route on. If its deadline passed during allocation, a new manager
+gets `busy` until the first manager finishes recording the result; it does not open another address.
+To turn it off without starting it again (the person
 switched it off while the app was closed, say), call `gozar.settle({ app, owner, intent: 'off' })`: Gozar saves
 the stop, removes the route and resolves once the removal is confirmed, with `intent: 'off'`, `status: 'off'` and
 `cleanup.state: 'confirmed'`, or with `cleanup.state: 'unconfirmed'` and the `cleanup_debt` error. The route stays
@@ -251,12 +253,12 @@ covers everything settle does: taking the app's lock (which never waits; a live 
 `busy`), reading the saved record and its owner, and the provider calls. When any of them has not answered by
 then, Gozar takes at most one more second to save the stop as unconfirmed cleanup, and resolves with
 `status: 'cleanup-unconfirmed'`, the `cleanup_debt` error and `cleanup.next` saying how the removal is retried:
-the next `settle` or `forward.start` tries it again. If the stop cannot be saved in that second, `settle` still
-resolves, with `status: 'cleanup-unconfirmed'`, `exposure: 'unknown'` and an error saying the stop could not be
-saved; nothing it does after that is saved. The app is never left waiting on the provider or on storage, and
-settle gives the app's lock back as it answers, so the next call is not held off by it. With `intent: 'off'`, a
-saved record that fails to read before the deadline rejects with its own error, and the message says the stop
-was not saved.
+the next `settle` or `forward.start` tries it again **when that stop was saved**. When the stop could not be saved,
+the snapshot reports `status: 'cleanup-unconfirmed'`, `exposure: 'unknown'` and `cleanup_debt`. Call `settle` again,
+not `forward.start`: without a saved stop, there is no persistent off intent. After the deadline and margin,
+the expired settlement cannot save a new result. Returning the app's lock is also bounded by that margin;
+if the lock write is stalled it may finish after the answer. With `intent: 'off'`, a failure to read the initial
+saved record before the deadline still rejects with its own error and says the stop was not saved.
 
 `settle` acts for the owner the route was started with. Without `owner`, it reads the owner from the saved
 record; an `owner` that differs from the saved one is refused with `route_conflict`.

@@ -601,7 +601,8 @@ function publicWay(way, saved, protection) {
   };
 }
 
-class ManagedRun {
+/** @internal Manage one route; exported here for inert state-machine tests, not from the package API. */
+export class ManagedRun {
   constructor({ api, home, app, owner, needs = DEFAULT_NEEDS, way = null, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false,
     monotonicNow = () => performance.now(), networkInterfaces = osInterfaces, pollMs = MONITOR_MS, bootId = systemBoot }) {
     this.monotonicNow = monotonicNow;
@@ -628,6 +629,7 @@ class ManagedRun {
     this.closing = false;        // set at close() entry: the fence for late UI, proof, watch, resume and retry
     this.stopped = false;        // set once the persisted run is committed stopped
     this.inflight = new Set();   // effectful sections (allocation + custody, removal, setup step) close() waits out
+    this.allocationFlight = null; // write-ahead reservation, provider result, and custody must pass to the next manager together
     this.operation = null;       // the live setup operation reference while its offers are polled
     this.handle = null;          // the current SDK handle once a route is adopted
     this.pub = null;             // the current publication's provider facts: { kind, provider }
@@ -825,19 +827,24 @@ class ManagedRun {
       if (!off && !STOPPING.has(record.run.phase)) { this.released = true; return; }  // the app still wants this route
       this.offIntent = true;
       try { await this.settleOwned('Cleanup of the stopped route is unconfirmed'); }
-      catch (error) { if (!this.abandoned) this.failure = publicFailure(normalizeError(error)); }
+      catch (error) {
+        if (!this.abandoned) {
+          if (!this.record || !STOPPING.has(this.record.run.phase)) this.owedUnsaved();
+          else this.failure = publicFailure(normalizeError(error));
+        }
+      }
     })();
     const expired = await within(work.then(() => false, () => false), deadlineMs, true);
     if (!expired) {
       try { await work; }
       catch (error) {
-        await this.releaseLease();
+        await within(this.releaseLease().catch(() => {}), SETTLE_MARGIN_MS, undefined);
         const failure = normalizeError(error);
         // A refusal (busy, another owner) changed nothing; any other failure before the stop was saved says so.
         if (!off || failure.code === 'busy' || failure.code === 'route_conflict') throw failure;
         throw gozarError(failure.code, `The stop was not saved: ${failure.message}`, failure.nextAction, error);
       }
-      await this.releaseLease();
+      await within(this.releaseLease().catch(() => {}), SETTLE_MARGIN_MS, undefined);
       return this.snapshot();
     }
     // The deadline passed. The expiry gets one fixed margin of its own; settle answers when it ends, finished or not.
@@ -875,8 +882,7 @@ class ManagedRun {
   /** settle with off answers without the stop saved: the cleanup is still owed, and nothing says the route is gone. */
   owedUnsaved() {
     this.unsavedDebt = true;
-    this.failure = publicFailure(gozarError('cleanup_debt', 'The provider or the saved state did not answer in time while settling this route, '
-      + 'and the stop could not be saved. Settle again, or start the route, to retry the removal.'));
+    this.failure = publicFailure(gozarError('cleanup_debt', 'The stop could not be saved. Settle again to retry the removal.'));
   }
 
   /**
@@ -1729,16 +1735,24 @@ class ManagedRun {
    * custody of its result is ONE tracked flight, so close() cannot resolve while either is pending.
    */
   async allocate(kind, candidate, identity) {
+    if (this.allocationFlight) throw gozarError('busy', 'An allocation for this run is still being recorded');
     const operationId = randomUUID();
-    await this.save(content => ({ ...content, run: { ...content.run, operationId, handle: null,
-      provider: candidate.providerId, phase: 'starting' } }));
-    this.checkFenced();
-    this.setStage('opening');
-    let view;
-    try { view = await this.effect(() => this.performAllocation(kind, candidate, identity, operationId)); }
-    finally { this.setStage(null); }
-    this.checkFenced();  // a close that began mid-proof fences here; its cleanup uses the recorded handle
-    return view;
+    const flight = this.effect(async () => {
+      await this.save(content => {
+        if (content.run.handle) throw gozarError('busy', 'Settle the retained route before opening another address');
+        return { ...content, run: { ...content.run, operationId, provider: candidate.providerId, phase: 'starting' } };
+      });
+      this.checkFenced();
+      this.setStage('opening');
+      try { return await this.performAllocation(kind, candidate, identity, operationId); }
+      finally { this.setStage(null); }
+    });
+    this.allocationFlight = flight;
+    try {
+      const view = await flight;
+      this.checkFenced();  // a close that began mid-proof fences here; its cleanup uses the recorded handle
+      return view;
+    } finally { this.allocationFlight = null; }
   }
 
   async performAllocation(kind, candidate, identity, operationId) {
@@ -1983,7 +1997,7 @@ class ManagedRun {
     const view = {
       intent: this.offIntent ? 'off' : 'on',
       status,
-      exposure: this.unsavedDebt ? 'unknown' : exposureOf(record, !!this.releaseManager),
+      exposure: this.unsavedDebt ? 'unknown' : exposureOf(record, !!this.releaseManager && !this.released),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
         words: { name: this.pub.provider.label ?? this.pub.provider.id }, provider: this.pub.provider } : null,
@@ -1995,8 +2009,9 @@ class ManagedRun {
         ? { state: 'unconfirmed', next: { retrying: true,
           words: 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
         : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none',
-          next: debt && this.settleExpired ? { retrying: false,
-            words: 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
+          next: debt && (this.settleExpired || this.unsavedDebt) ? { retrying: false,
+            words: this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
+              : 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
       protection: this.protection,
       operationId: record?.run.operationId ?? null,
       error: this.failure,
@@ -2025,8 +2040,8 @@ class ManagedRun {
 
   /**
    * The app is shutting down: stop managing, keep the intent, the route and any pending step, and hand the
-   * app scope to the next manager. Effects already in flight get `deadlineMs`; whatever is still running then
-   * stays in the write-ahead record, and the snapshot's exposure says so.
+   * app scope to the next manager. The caller waits at most `deadlineMs` for effects already in flight.
+   * If an allocation is still recording its result, the manager lock stays held until that work settles.
    */
   async release({ deadlineMs = 5000 } = {}) {
     if (!Number.isInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 600_000)
@@ -2042,9 +2057,15 @@ class ManagedRun {
     const settled = (async () => { while (this.inflight.size) await Promise.all([...this.inflight]); })();
     await Promise.race([settled, new Promise(resolve => { timer = setTimeout(resolve, deadlineMs); timer.unref?.(); })]);
     clearTimeout(timer);
-    this.forgetMark();
-    await this.endRouteLease();
-    await this.releaseLease();
+    const handoff = async () => {
+      if (this.closeInFlight) return; // an explicit stop now owns cleanup and the manager lease
+      this.forgetMark();
+      await this.endRouteLease();
+      if (!this.closeInFlight) await this.releaseLease();
+    };
+    const allocation = this.allocationFlight;
+    if (allocation) allocation.then(handoff, handoff).catch(() => {});
+    else await handoff();
     this.touch();
     return this.snapshot();
   }
