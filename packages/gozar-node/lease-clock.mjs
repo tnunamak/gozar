@@ -40,9 +40,10 @@ function sysctl(name) {
 }
 
 /**
- * This boot's identity, or null when it cannot be read (then any recorded lease counts as gone).
- * linux: /proc/sys/kernel/random/boot_id. darwin: kern.bootsessionuuid; kern.boottime only when that is
- * missing, since boottime moves when the wall clock is stepped. other: null.
+ * This boot's identity, or null when it cannot be read. Only a value the kernel fixes for the whole boot counts:
+ * linux: /proc/sys/kernel/random/boot_id. darwin: kern.bootsessionuuid. kern.boottime is not used: macOS derives it
+ * from the wall clock, so it moves when the clock is set. other: null.
+ * The result names its source (`linux:` or `darwin:`); bootEnded compares only identities from the same source.
  * deps is a test seam: { platform, readProc(path, encoding), sysctl(name) }.
  */
 export async function bootIdentity(deps = {}) {
@@ -50,30 +51,32 @@ export async function bootIdentity(deps = {}) {
   try {
     if (platform === 'linux') {
       const id = (await (deps.readProc ?? readFile)('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
-      return /^[0-9a-f-]{32,36}$/i.test(id) ? `linux:${id.toLowerCase()}` : null;
+      return uuid.test(id) ? `linux:${id.toLowerCase()}` : null;
     }
     if (platform === 'darwin') {
-      const read = deps.sysctl ?? sysctl;
-      const session = await read('kern.bootsessionuuid');
-      if (session && /^[0-9A-F-]{32,36}$/i.test(session)) return `darwin:${session.toLowerCase()}`;
-      const boot = /sec = (\d+), usec = (\d+)/.exec(await read('kern.boottime') ?? '');
-      return boot ? `darwin-boottime:${boot[1]}.${boot[2]}` : null;
+      const session = await (deps.sysctl ?? sysctl)('kern.bootsessionuuid');
+      return session && uuid.test(session) ? `darwin:${session.toLowerCase()}` : null;
     }
   } catch { /* unreadable: unknown */ }
   return null;
 }
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let thisBoot;
 /** bootIdentity for this process, read once: a process never outlives its boot. */
 export const currentBoot = () => (thisBoot ??= bootIdentity().then(id => { if (id === null) thisBoot = undefined; return id; }));
 
+// The source an identity came from: the text before its first ':' ('' when there is none).
+const sourceOf = id => id.includes(':') ? id.slice(0, id.indexOf(':')) : '';
+
 /**
- * True when `recorded` names a boot and this machine is now on a different, known one: every process recorded on that
- * boot ended with it, whatever its PID now names. An unrecorded or unreadable boot proves nothing, so it is false.
+ * True only when `recorded` and this boot are both known, come from the same source, and differ: then every process
+ * recorded on that boot ended with it, whatever its PID now names. Anything else is unknown, and unknown is false:
+ * a missing, unreadable or differently sourced identity never counts as another boot.
  * `bootId` is a test seam (default: this boot).
  */
 export async function bootEnded(recorded, bootId = currentBoot) {
   if (typeof recorded !== 'string' || !recorded) return false;
   const current = await bootId();
-  return typeof current === 'string' && current !== recorded;
+  return typeof current === 'string' && current !== '' && sourceOf(current) === sourceOf(recorded) && current !== recorded;
 }

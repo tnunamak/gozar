@@ -396,6 +396,8 @@ export type ExposeRequest = Query & {
    * A session ends with its owner too: the calling process holds the same lease an attached route has
    * (5 s beat; the route is removed after 20 s of owner absence, counted while the machine is awake).
    * Default false: a session runs for its lifetime alone. An attached route always holds the lease.
+   * An address its owner runs (an `external-owned` provider) cannot end with the app: `true` is refused with
+   * `invalid_input` before the approval is used.
    */
   ownerLease?: boolean;
   /**
