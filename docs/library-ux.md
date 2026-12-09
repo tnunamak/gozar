@@ -182,7 +182,7 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `intent` | `'on'` while the app wants the route; `'off'` after `stop()` |
 | `status` | `'off'`, `'starting'`, `'needs-you'`, `'on'`, `'down'`, `'stopping'` or `'cleanup-unconfirmed'` |
 | `exposure` | Whether any route of this app may be reachable now: `'none'`, `'applying'`, `'published'` or `'unknown'` |
-| `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; it is `null` for a lasting route or one that does not say |
+| `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; the address is not offered past it. It is `null` for a lasting route or one that does not say |
 | `way` | The provider and route kind in use, or `null` |
 | `step` | The one step waiting for the person, or `null` |
 | `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |
@@ -246,14 +246,17 @@ the stop, removes the route and resolves once the removal is confirmed, with `in
 off: nothing turns it on again until the app calls `forward.start`, which then begins a new run under the saved
 approval. While a live process manages the route, `settle` rejects with `busy`; that process stops it with `stop()`.
 
-`settle` answers within `deadlineMs` (default 60000, at most 600000). When a provider, or settle's own read
-of the saved record, has not answered by then, Gozar saves the stop as unconfirmed cleanup and resolves at once
-with `status: 'cleanup-unconfirmed'`, the `cleanup_debt` error and `cleanup.next` saying how the removal is
-retried: the next `settle` or `forward.start` tries it again. If the stop cannot be saved either, the snapshot
-still says the cleanup is owed. The app is never left waiting on the provider, and the next call is not refused
-as `busy`. Taking the app's lock never waits (a live process is refused at once with `busy`). The deadline does
-not cover two reads and writes of the saved record on this computer: the first read, for the route's owner,
-and the write that saves the stop once the deadline has ended.
+`settle` answers within `deadlineMs` (default 60000, at most 600000), plus at most one second. The deadline
+covers everything settle does: taking the app's lock (which never waits; a live process is refused at once with
+`busy`), reading the saved record and its owner, and the provider calls. When any of them has not answered by
+then, Gozar takes at most one more second to save the stop as unconfirmed cleanup, and resolves with
+`status: 'cleanup-unconfirmed'`, the `cleanup_debt` error and `cleanup.next` saying how the removal is retried:
+the next `settle` or `forward.start` tries it again. If the stop cannot be saved in that second, `settle` still
+resolves, with `status: 'cleanup-unconfirmed'`, `exposure: 'unknown'` and an error saying the stop could not be
+saved; nothing it does after that is saved. The app is never left waiting on the provider or on storage, and
+settle gives the app's lock back as it answers, so the next call is not held off by it. With `intent: 'off'`, a
+saved record that fails to read before the deadline rejects with its own error, and the message says the stop
+was not saved.
 
 `settle` acts for the owner the route was started with. Without `owner`, it reads the owner from the saved
 record; an `owner` that differs from the saved one is refused with `route_conflict`.

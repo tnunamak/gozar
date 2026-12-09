@@ -816,7 +816,7 @@ export type RouteSnapshot = {
   intent: 'on' | 'off';
   status: 'off' | 'starting' | 'needs-you' | 'on' | 'down' | 'stopping' | 'cleanup-unconfirmed';
   exposure: RouteExposure;
-  /** The only address to give other programs: verified, inside its proof validity, public HTTPS. */
+  /** The only address to give other programs: verified, inside its proof validity and before its route ends, public HTTPS. */
   address: null | { url: string; reach: 'internet' | 'tailnet' | 'lan'; canChange: boolean; verifiedAt: string; validUntil: string;
     /** When the route itself ends (a session route's lifetime, UTC ISO-8601), or null for a lasting route or one that does not say. */
     expiresAt: string | null;
@@ -947,10 +947,13 @@ export type SettleRequest = {
    */
   intent?: 'off';
   /**
-   * How long settle may take, in ms (default 60000, at most 600000). A provider, or settle's own read of the saved record,
-   * that has not answered by then leaves the stop saved as unconfirmed cleanup: settle resolves at once with `cleanup_debt`
-   * and `cleanup.next`, and the next settle or `forward.start` retries the removal. Taking the app's lock never waits; the
-   * first read of the record (for its owner) and the write that saves the stop after the deadline are not counted.
+   * How long settle may take, in ms (default 60000, at most 600000). It covers everything settle does: taking the app's
+   * lock (which never waits), reading the saved record and its owner, and the provider calls. Whatever has not answered by
+   * then leaves the stop saved as unconfirmed cleanup: settle takes at most 1 s more to save it, then resolves with
+   * `cleanup_debt` and `cleanup.next`, and the next settle or `forward.start` retries the removal. When the save does not
+   * finish in that second, settle still resolves: `status: 'cleanup-unconfirmed'`, `exposure: 'unknown'` and an error
+   * saying the stop could not be saved. With `intent: 'off'`, a saved record that fails to read before the deadline rejects with its own
+   * error, saying the stop was not saved.
    */
   deadlineMs?: number;
 };

@@ -104,6 +104,7 @@ const PROTECTIONS = ['sign-in-required', 'open', 'unknown'];
 const OWNER = /^[\x21-\x7e]{1,256}$/;
 const WAIT_POLL_MS = 1000;
 const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits
+const SETTLE_MARGIN_MS = 1_000;       // after its deadline, settle answers within this, whether or not the owed cleanup was saved
 const REFRESH_FLOOR_MS = 250;
 const EXPOSURE_RANK = { none: 0, applying: 1, published: 2, unknown: 3 };
 const SECRET_STORE_DOWN = new Set(['secret_backend_locked', 'secret_backend_unavailable']);
@@ -261,6 +262,19 @@ function proofOf(view) {
     streaming: Array.isArray(verification.checks) && verification.checks.includes('sse') };
 }
 
+/** What `promise` resolves with, or `otherwise` once `ms` pass first. */
+async function within(promise, ms, otherwise) {
+  let timer;
+  const limit = new Promise(resolve => { timer = setTimeout(() => resolve(otherwise), ms); timer.unref?.(); });
+  try { return await Promise.race([promise, limit]); } finally { clearTimeout(timer); }
+}
+
+/** Until when an address may be offered: its proof's validity, or the end of its route when that comes first. NaN when unknown. */
+function offeredUntil(proof) {
+  const valid = Date.parse(proof?.validUntil ?? ''), ends = Date.parse(proof?.expiresAt ?? '');
+  return Number.isFinite(ends) ? Math.min(valid, ends) : valid;
+}
+
 /**
  * Can this address, checked from this vantage, give the reach the app needs? Never an address only this
  * computer can open. Internet: public HTTPS checked from the public side or through the public address from
@@ -286,7 +300,7 @@ function addressFits(url, vantage, providerReach, needs) {
  */
 function currentAddress(proof, { url, providerReach, canChange, needs = DEFAULT_NEEDS }, at) {
   if (!proof || proof.url !== url || typeof url !== 'string') return null;
-  const until = Date.parse(proof.validUntil ?? ''), verified = Date.parse(proof.verifiedAt ?? '');
+  const until = offeredUntil(proof), verified = Date.parse(proof.verifiedAt ?? '');
   if (!Number.isFinite(until) || until <= at || !Number.isFinite(verified)) return null;
   if (!addressFits(url, proof.vantage, providerReach, needs)) return null;
   return { url, reach: needs.reach, canChange, verifiedAt: proof.verifiedAt, validUntil: proof.validUntil, expiresAt: proof.expiresAt ?? null,
@@ -508,8 +522,10 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
    * with no route started: a stop cut short is finished, unconfirmed removals and setup operations are retried.
    * Without `intent` it never removes a route the app still wants. `intent: 'off'` is the person turning the route
    * off while no process manages it: the stop is saved first, then everything the run owns is removed and confirmed,
-   * exactly as route.stop() does. It resolves with the snapshot within `deadlineMs` (default 60 s): a provider that
-   * has not answered by then leaves the stop saved as unconfirmed cleanup for the next settle or start to retry.
+   * exactly as route.stop() does. It resolves with the snapshot within `deadlineMs` (default 60 s) plus SETTLE_MARGIN_MS,
+   * which covers its lease, its reads of the record and the provider calls: whatever has not answered by then leaves
+   * the stop saved as unconfirmed cleanup for the next settle or start to retry, or, when even that save does not
+   * answer, a snapshot that says the cleanup is owed and the stop was not saved.
    * Refused with busy while a live process manages the app (its own stop settles it).
    */
   forward.settle = async function settle(request) {
@@ -524,23 +540,10 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     if (intent !== undefined && intent !== 'off') throw gozarError('invalid_input', "settle takes intent: 'off' only; start a route with forward.start");
     if (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 600_000)
       throw gozarError('invalid_input', 'settle deadlineMs must be an integer from 1 to 600000');
-    const leasePath = await forwardManagerLock({ home, app });
-    let release;
-    try { release = await acquireProcessLock(leasePath, { waitMs: 0 }); }
-    catch (cause) { throw gozarError('busy', `A live process manages the route of app ${app}; its own stop settles it`, null, cause); }
-    // The run is settled for the owner it was started with: read from its record when not given, and refused when another is given.
-    const state = openState({ home, app });
-    let recorded;
-    try {
-      const record = await state.read();
-      recorded = record ? record.owner ?? `forward:${app}` : null;
-      if (owner !== undefined && recorded !== null && owner !== recorded)
-        throw gozarError('route_conflict', `The route of app ${app} was started for another owner; settle it without owner, or with that owner`);
-    } catch (error) { await release(); throw normalizeError(error); }
-    const settleOwner = owner ?? recorded ?? `forward:${app}`;
-    const run = new ManagedRun({ api, home, app, owner: settleOwner, ownerGiven: settleOwner !== `forward:${app}`, target: null, policy: {},
-      state, release, leasePath, now, retry, managed: true, monotonicNow, networkInterfaces, pollMs, bootId });
-    return run.settleNow({ off: intent === 'off', deadlineMs });
+    // The lease, the owner read from the record and the work all run inside the deadline (settleNow).
+    const run = new ManagedRun({ api, home, app, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, target: null, policy: {},
+      state: openState({ home, app }), release: null, leasePath: null, now, retry, managed: true, monotonicNow, networkInterfaces, pollMs, bootId });
+    return run.settleNow({ off: intent === 'off', deadlineMs, owner });
   };
 
   forward.plan = async function plan(request) {
@@ -659,6 +662,7 @@ class ManagedRun {
     this.abandoned = false;      // settle ran out of time: this run makes no further provider call or write
     this.settleExpired = false;  // ...and its snapshot says how the removal is retried
     this.unsavedDebt = false;    // ...and the owed cleanup it could not save is still shown as owed
+    this.answered = false;       // ...and once settle has answered, none of its writes commit
     this.forcedReason = null;    // the reason the next approval is asked with, whatever the saved approval says
     this.booting = null;         // forward.start: the lease acquisition the run waits for
     this.expiryTimer = null;
@@ -679,8 +683,10 @@ class ManagedRun {
       if (this.runIdentity && !this.owns(record)) throw this.stoppedByUser('A successor owns this managed service');
       const next = mutate(record ? structuredClone(contentOf(record)) : null, record);
       if (!next) return record;
-      // settle may have run out of time while the record was read: only its own late write commits after that.
+      // settle may have run out of time while the record was read: only its own late write commits after that,
+      // and only until settle answers.
       if (!late) this.checkAbandoned();
+      if (this.answered) throw gozarError('provider_unavailable', 'settle has answered; the next settle or start saves this');
       try {
         const committed = await this.state.commit({ ...next, owner: this.owner === `forward:${this.app}` ? null : this.owner },
           { expectedRevision: record ? record.revision : 0 });
@@ -806,39 +812,89 @@ class ManagedRun {
    * a run the app left on is stopped in place (the stop is saved before anything is removed), so the next
    * forward.start begins a fresh run instead of reattaching it.
    */
-  async settleNow({ off = false, deadlineMs = SETTLE_DEADLINE_MS } = {}) {
+  async settleNow({ off = false, deadlineMs = SETTLE_DEADLINE_MS, owner } = {}) {
+    if (off) this.offIntent = true;
+    const lease = this.takeSettleLease();  // both the work and the expiry write only under this lease
     const work = (async () => {
+      await lease;
       const record = await this.readRecord();
-      if (!record) { this.offIntent = true; this.stopped = true; return; }
+      if (this.abandoned) return;  // settle has answered without this read: the expiry speaks for it
+      if (!record) { this.stopped = true; return; }
+      this.adoptRecordOwner(record, owner);
       this.runIdentity = { id: record.run.id, generation: record.run.generation };
       if (!off && !STOPPING.has(record.run.phase)) { this.released = true; return; }  // the app still wants this route
       this.offIntent = true;
       try { await this.settleOwned('Cleanup of the stopped route is unconfirmed'); }
       catch (error) { if (!this.abandoned) this.failure = publicFailure(normalizeError(error)); }
     })();
-    let timer;
-    const expired = await Promise.race([work.then(() => false, () => false),
-      new Promise(resolve => { timer = setTimeout(() => resolve(true), deadlineMs); timer.unref?.(); })]);
-    clearTimeout(timer);
-    try { if (expired) await this.expireSettle(off); else await work; }  // a record that cannot be read still rejects
-    finally { await this.releaseLease(); }
+    const expired = await within(work.then(() => false, () => false), deadlineMs, true);
+    if (!expired) {
+      try { await work; }
+      catch (error) {
+        await this.releaseLease();
+        const failure = normalizeError(error);
+        // A refusal (busy, another owner) changed nothing; any other failure before the stop was saved says so.
+        if (!off || failure.code === 'busy' || failure.code === 'route_conflict') throw failure;
+        throw gozarError(failure.code, `The stop was not saved: ${failure.message}`, failure.nextAction, error);
+      }
+      await this.releaseLease();
+      return this.snapshot();
+    }
+    // The deadline passed. The expiry gets one fixed margin of its own; settle answers when it ends, finished or not.
+    const late = (async () => { await lease; try { await this.expireSettle(off, owner); } finally { await this.releaseLease(); } })();
+    const outcome = await within(late.then(() => 'done', error => error), SETTLE_MARGIN_MS, 'open');
+    this.answered = true;  // no write of this settle commits after its answer
+    if (outcome instanceof Error) throw normalizeError(outcome);  // busy, or another owner: a refusal that changed nothing
+    if (outcome === 'open') {
+      lease.then(() => this.releaseLease(), () => {}).catch(() => {});  // the app is free again, now or once the lease is taken
+      if (this.offIntent) this.owedUnsaved();
+      else this.failure ??= publicFailure(gozarError('provider_unavailable', 'settle ran out of time before the saved state of the route answered; settle again'));
+    }
     return this.snapshot();
   }
 
+  /** settle's manager lease, taken inside its deadline: refused with busy while a live process manages the app. */
+  async takeSettleLease() {
+    const leasePath = await forwardManagerLock({ home: this.home, app: this.app });
+    let release;
+    try { release = await acquireProcessLock(leasePath, { waitMs: 0 }); }
+    catch (cause) { throw gozarError('busy', `A live process manages the route of app ${this.app}; its own stop settles it`, null, cause); }
+    this.leasePath = leasePath;
+    this.releaseManager = release;
+  }
+
+  /** The run is settled for the owner it was started with: read from its record when not given, refused when another is given. */
+  adoptRecordOwner(record, owner) {
+    const recorded = record.owner ?? `forward:${this.app}`;
+    if (owner !== undefined && owner !== recorded)
+      throw gozarError('route_conflict', `The route of app ${this.app} was started for another owner; settle it without owner, or with that owner`);
+    this.owner = recorded;
+    this.ownerGiven = recorded !== `forward:${this.app}`;
+  }
+
+  /** settle with off answers without the stop saved: the cleanup is still owed, and nothing says the route is gone. */
+  owedUnsaved() {
+    this.unsavedDebt = true;
+    this.failure = publicFailure(gozarError('cleanup_debt', 'The provider or the saved state did not answer in time while settling this route, '
+      + 'and the stop could not be saved. Settle again, or start the route, to retry the removal.'));
+  }
+
   /**
-   * settle ran out of time: its own read of the record, or a provider call it made, has not answered. That work is left
-   * to finish on its own; it makes no further call and no further write (abandoned). The run settle was asked to stop
-   * is the one recorded now, whether or not that read finished: with `off`, or a stop already saved, it is saved stopped
-   * with unconfirmed cleanup and the exact retained references, so the next settle or forward.start retries the removal.
-   * When the record cannot be read or written, the snapshot still says the cleanup is owed and how it is retried.
+   * settle ran out of time: its lease, its read of the record, or a provider call it made, has not answered. That work
+   * is left to finish on its own; it makes no further call and no further write (abandoned). The run settle was asked to
+   * stop is the one recorded now, whether or not that read finished: with `off`, or a stop already saved, it is saved
+   * stopped with unconfirmed cleanup and the exact retained references, so the next settle or forward.start retries the
+   * removal. When the record cannot be read or written within the margin, the snapshot still says the cleanup is owed.
    */
-  async expireSettle(off) {
+  async expireSettle(off, owner) {
     this.abandoned = true;
     this.settleExpired = true;
     if (off) this.offIntent = true;
     try {
       const record = await this.readRecord();
+      if (this.answered) return;
       if (!record) { if (off) this.stopped = true; return; }  // nothing recorded, nothing owed
+      this.adoptRecordOwner(record, owner);
       this.runIdentity ??= { id: record.run.id, generation: record.run.generation };
       if (!this.owns(record)) return;
       if (settledStop(record)) { this.offIntent = true; this.stopped = true; return; }  // already off, nothing owed
@@ -847,10 +903,10 @@ class ManagedRun {
       const debt = await this.persistDebt('The provider did not answer in time while settling this route', { late: true });
       if (debt) this.failure = publicFailure(debt);
     } catch (error) {
+      if (this.answered) return;
+      if (error.code === 'route_conflict') throw error;  // settle refuses another owner, before or after its deadline
       if (!this.offIntent) { this.failure = publicFailure(normalizeError(error)); return; }
-      this.unsavedDebt = true;
-      this.failure = publicFailure(gozarError('cleanup_debt', 'The provider did not answer in time while settling this route, and the stop '
-        + 'could not be saved. Settle again, or start the route, to retry the removal.'));
+      this.owedUnsaved();
     }
   }
 
@@ -1444,7 +1500,8 @@ class ManagedRun {
           actionId: current.id, approval: this.setupApproval(current) };
         if (current.kind === 'provide-value') request.value = answer.value;
         if (current.kind === 'provide-secret') {
-          request.secretHandle = await this.storeSecret(candidate, current, answer, fresh.configuration);
+          // Stored against the configuration the step was shown from: a change since then refuses it as stale.
+          request.secretHandle = await this.storeSecret(candidate, current, answer, fresh.configuration, candidate.configuration?.revision);
           if (request.secretHandle === null) { blocked = 'secret-store-unavailable'; continue; }
         }
         await this.save(content => ({ ...content, step: null }));
@@ -1508,7 +1565,7 @@ class ManagedRun {
         operationId, actionId: offer.id, expectedSetupRevision: view.revision, approval: this.setupApproval(offer) };
       if (offer.kind === 'provide-value') request.value = answer.value;
       if (offer.kind === 'provide-secret') {
-        request.secretHandle = await this.storeSecret(scopeCandidate, offer, answer, view.scope);
+        request.secretHandle = await this.storeSecret(scopeCandidate, offer, answer, view.scope, request.expectedConfigurationRevision);
         // Nothing was stored and nothing ran: the same step is offered again, marked blocked.
         if (request.secretHandle === null) { blocked = 'secret-store-unavailable'; offers--; continue; }
       }
@@ -1604,8 +1661,11 @@ class ManagedRun {
       digest: action.digest, disclosureRevision: action.disclosure.revision };
   }
 
-  /** The host supplies the secret value; only its SDK-side private handle crosses into setup. */
-  async storeSecret(candidate, action, answer, scope) {
+  /**
+   * The host supplies the secret value; only its SDK-side private handle crosses into setup. It is stored only while
+   * the configuration is still at `configurationRevision`, the one the step was shown from.
+   */
+  async storeSecret(candidate, action, answer, scope, configurationRevision) {
     const inputId = action.inputId ?? scope?.inputRequirements?.find?.(row => row.actionId === action.id)?.id ?? action.id;
     const scopeId = scope?.scopeId ?? candidate.configuration?.scopeId;
     if (!scopeId) throw gozarError('setup_required', 'The offered secret step has no configuration scope');
@@ -1613,7 +1673,7 @@ class ManagedRun {
     await this.guardSend();
     try {
       stored = await this.effect(() => this.api.storeSecret({ home: this.home, owner: this.owner, providerId: candidate.providerId,
-        inputId, scopeId, bytes: new TextEncoder().encode(answer.secret) }));
+        inputId, scopeId, expectedConfigurationRevision: configurationRevision, bytes: new TextEncoder().encode(answer.secret) }));
     } catch (error) {
       if (SECRET_STORE_DOWN.has(normalizeError(error).code)) return null;
       throw error;
@@ -1765,7 +1825,8 @@ class ManagedRun {
     this.forgetMark();
     if (reattached && kind !== 'durable' && this.managed) {
       // The session route stays tied to this app across the restart; the route's mark is the one its controller holds.
-      try { this.routeLease = await adoptRouteLease({ home: this.home, handle: view.handle }); }
+      // Beats start only while this manager is open, and never over those of a manager that took the route back after it.
+      try { this.routeLease = await adoptRouteLease({ home: this.home, handle: view.handle }, { current: () => !this.closing }); }
       catch { this.routeLease = null; }
       mark = this.routeLease?.mark ?? await this.savedMark(view.handle);
       // A stop or release that came while the lease was taken back has already ended the beats it knew of: end these too.
@@ -1808,11 +1869,11 @@ class ManagedRun {
     try { await lease?.stop(); } catch { /* the controller's own lease expiry ends it */ }
   }
 
-  /** The current proof; the snapshot is re-derived when it lapses, so 'on' ends at validUntil exactly. */
+  /** The current proof; the snapshot is re-derived when it lapses, so 'on' ends at validUntil, or the route's end, exactly. */
   setProof(proof) {
     this.proof = proof;
     clearTimeout(this.expiryTimer);
-    const until = Date.parse(proof?.validUntil ?? '');
+    const until = offeredUntil(proof);
     if (Number.isFinite(until)) {
       this.expiryTimer = setTimeout(() => this.touch(), Math.min(2_147_483_647, Math.max(0, until - this.at()) + 1));
       this.expiryTimer.unref?.();
@@ -1922,7 +1983,7 @@ class ManagedRun {
     const view = {
       intent: this.offIntent ? 'off' : 'on',
       status,
-      exposure: exposureOf(record, !!this.releaseManager),
+      exposure: this.unsavedDebt ? 'unknown' : exposureOf(record, !!this.releaseManager),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
         words: { name: this.pub.provider.label ?? this.pub.provider.id }, provider: this.pub.provider } : null,
