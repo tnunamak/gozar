@@ -734,20 +734,33 @@ async function retireGroup(child){
  assert.equal(groupExists(child.pid),false,'owned fixture group was not observed gone');
 }
 for(const mode of ['timeout','overflow'])test('real inherited-pipe descendant is retired on '+mode,
- {skip:process.platform==='win32'},async()=>{
+ {skip:process.platform==='win32'},async t=>{
  let child,requestedDetached;
+ const scratch=await mkdtemp(join(tmpdir(),'gozar-inherited-term-'));
+ t.after(()=>rm(scratch,{recursive:true,force:true}));
+ const witness=join(scratch,'descendant-term');
  // The wrapper starts a real subprocess, not a simulated child. Force fixture
  // isolation even against the pre-fix runner so failed assertions can retire it.
  const spawnOwned=(command,args,options)=>{
   requestedDetached=options.detached;return child=spawn(command,args,{...options,detached:true});
  };
- const descendant="process.stdout.write('OWNED_READY\\n');process.send('ready');setInterval(()=>{},1000);";
+ const descendant=`
+  process.on('SIGTERM',()=>process.send('term',()=>process.exit(0)));
+  process.stdout.write('OWNED_READY\\n');
+  process.send('ready');
+  setInterval(()=>{},1000);
+ `;
  const source=`
   const {spawn}=require('node:child_process');
+  const {writeFileSync}=require('node:fs');
   const descendant=spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:['ignore',process.stdout,process.stderr,'ipc']});
-  process.on('SIGTERM',()=>{descendant.kill('SIGTERM');descendant.once('close',()=>process.exit(0));});
-  descendant.once('message',()=>{${mode==='overflow'?"process.stdout.write(Buffer.alloc(20*1024*1024,120));":""}});
-  setInterval(()=>{},1000);
+  process.on('SIGTERM',()=>{});
+  descendant.on('message',message=>{
+   if(message==='term')writeFileSync(${JSON.stringify(witness)},'term');
+   if(message==='ready'){${mode==='overflow'?"process.stdout.write(Buffer.alloc(20*1024*1024,120));":""}}
+  });
+  const hold=setInterval(()=>{},1000);
+  descendant.once('close',()=>clearInterval(hold));
  `;
  try{
   const result=await bounded(runProcess(process.execPath,['-e',source],{timeoutMs:1500},{spawnProcess:spawnOwned}),5000);
@@ -756,6 +769,10 @@ for(const mode of ['timeout','overflow'])test('real inherited-pipe descendant is
   assert.equal(result[mode==='timeout'?'timedOut':'overflow'],true);
   assert.ok(Buffer.byteLength(result.stdout)+Buffer.byteLength(result.stderr)<=16*1024*1024);
   assert.equal(result.cleanup.scope,'process-group');
+  assert.equal(await readFile(witness,'utf8').catch(error=>{
+   if(error.code==='ENOENT')return null;
+   throw error;
+  }),'term','the descendant received TERM without its leader forwarding it');
   assert.equal(result.cleanup.state,'confirmed');
   assert.equal(groupExists(child.pid),false);
  }finally{await retireGroup(child);}

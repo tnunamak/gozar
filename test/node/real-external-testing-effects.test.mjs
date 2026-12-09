@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import {randomUUID} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createServiceVerifier} from '@tnunamak/gozar';
@@ -22,9 +23,10 @@ test('owner-kept HTTP proof binds the host subject and close only withdraws the 
  let harness,app;t.after(async()=>{await harness?.close();if(app)await new Promise(resolve=>app.close(resolve));});
  const home=await scratch(t);const verifier=createServiceVerifier();app=http.createServer((req,res)=>{if(!verifier(req,res))res.end('owner app');});await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
  let fetches=0;const target=`127.0.0.1:${app.address().port}`,origin='https://owner.fixture.invalid';
- harness=await createTestingGozar({effects:[{kind:'network',operation:'fetch',handle:async request=>{
+ const effects=[{kind:'network',operation:'fetch',handle:async request=>{
   fetches++;return forwardChallenge(target,new URL(request.url),request.headers);
- }}]});const api=harness.gozar;
+ }}];
+ harness=await createTestingGozar({effects});const api=harness.gozar;
  const q=query({home,target,origin,providerId:'own-address',operationId:'owner-before-call',usage:{kind:'durable',routeId:'owner-fixture'},requirements:{reach:'internet',transport:'https',payloadAccess:'allow-provider',address:'stable',setup:'allow',protocols:[]}});
  const choice=(await api.catalogRoutes(q)).candidates[0];assert.ok(choice.candidateToken);
  const request={...q,approval:{kind:'route',candidateToken:choice.candidateToken,disclosureRevision:choice.disclosure.revision,consentFactsDigest:choice.consentFactsDigest}};
@@ -32,6 +34,28 @@ test('owner-kept HTTP proof binds the host subject and close only withdraws the 
  const review=await api.reviewRouteConsent({home,handle:route.handle});assert.equal(review.subject.target,target);assert.equal(review.scope.kind,'route');assert.equal((await api.routeStatus({home,handle:route.handle})).published,null);
  await assert.rejects(api.approveRouteConsent({home,handle:route.handle,approvalToken:review.approvalToken,consentFactsDigest:'consent-v1:wrong'}),{code:'consent_mismatch'});
  const reviewed=await api.approveRouteConsent({home,handle:route.handle,approvalToken:review.approvalToken,consentFactsDigest:review.consentFactsDigest});assert.deepEqual(reviewed.handle,route.handle);assert.equal(reviewed.verification.status,'verified');
+ // Public host identity can change on restart while the owner-kept handle and address stay the same.
+ const prior=await api.reviewRouteConsent({home,handle:route.handle});
+ const identity={instanceId:prior.subject.instanceId,bootId:randomUUID()};
+ const restarted=await createTestingGozar({effects,identity});
+ try{
+  const current=await restarted.gozar.reviewRouteConsent({home,handle:route.handle});
+  assert.deepEqual(current.subject,{...prior.subject,bootId:identity.bootId});
+  assert.equal(current.consentFactsDigest,prior.consentFactsDigest);
+  assert.deepEqual(current.facts,prior.facts);
+  const before=fetches;
+  await assert.rejects(restarted.gozar.approveRouteConsent({home,handle:route.handle,
+   approvalToken:prior.approvalToken,consentFactsDigest:prior.consentFactsDigest}),{code:'consent_mismatch'});
+  assert.equal(fetches,before,'the stale subject does not start a new proof');
+  const withdrawn=await restarted.gozar.routeStatus({home,handle:route.handle});
+  assert.deepEqual(withdrawn.handle,route.handle);
+  assert.equal(withdrawn.published,null);
+  const restored=await restarted.gozar.approveRouteConsent({home,handle:route.handle,
+   approvalToken:current.approvalToken,consentFactsDigest:current.consentFactsDigest});
+  assert.deepEqual(restored.handle,route.handle);
+  assert.deepEqual(restored.verification.subject,current.subject);
+  assert.equal(restored.published,origin);
+ }finally{await restarted.close();}
  assert.equal((await api.closeRoute({home,handle:route.handle,mode:'remove'})).cleanup.state,'confirmed');assert.equal(await (await fetch(`http://${target}`)).text(),'owner app');
  assert.equal((await api.ensureRoute(request)).state,'released');
 });

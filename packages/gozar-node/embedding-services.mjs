@@ -349,7 +349,11 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
  const api={hostCapabilities,
   readConfiguration:r=>transaction(r.home,async(s,h)=>redacted(h,s,select(await config(s,h,r.providerId,r.owner),r.draftId))),
   readConfigurationDraft:r=>transaction(r.home,async(s,h)=>{if(!r.draftId)fail('invalid_input');const c=await config(s,h,r.providerId,r.owner),d=select(c,r.draftId);return {draftId:r.draftId,scopeId:d.scopeId,baseRevision:d.baseRevision,configuration:await redacted(h,s,d)};},{readOnly:true}),
-  resolveConfiguration:r=>transaction(r.home,async(s,h)=>{const c=select(await config(s,h,r.providerId,r.owner),r.draftId);return resolvedValues(h,s,c,r.providerId);},{readOnly:true}),
+  resolveConfiguration:(r,{expectedRevision}={})=>transaction(r.home,async(s,h)=>{
+   const c=select(await config(s,h,r.providerId,r.owner),r.draftId);
+   if(expectedRevision!==undefined)compare(c,expectedRevision);
+   return resolvedValues(h,s,c,r.providerId);
+  },{readOnly:true}),
   // Trusted host decision: carry one named earlier registry's configuration into the stable scope. Used to choose
   // between several candidates or to name a predecessor that no lineage declares. Never overwrites a used configuration.
   adoptConfiguration:r=>transaction(r.home,async(s,h)=>{
