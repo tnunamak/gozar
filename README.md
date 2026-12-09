@@ -423,9 +423,10 @@ What the mark proves: the request arrived through this app's live route, by way 
 
 - who the caller is. It is provenance, not authentication, and it carries no user identity.
 - that a request without it came from this computer. `'not-a-route'` means no Gozar route carried the request; a proxy of your own or a port forward can still deliver requests from elsewhere. An app may treat a request as local only when `ingress(req)` is `'not-a-route'`, the route's exposure is `'none'`, and the app's own listener is bound to loopback only.
+- that the request came from outside this computer. The gate listens on a loopback port, so a process on this computer that connects to that port is stamped like a request that arrived from the provider.
 - anything about routes that reach your app without the gate, such as a durable route or a route you keep yourself. Such a route is recorded as ungated; while one is recorded, an unmarked request is `'unknown'`, not `'not-a-route'`.
 
-Trust boundary: any process running as the same operating-system user can read the Gozar home, including the bootstrap file, and so can forge the header on a direct connection to your port. Other users and remote callers cannot.
+Trust boundary: any process running as the same operating-system user can read the Gozar home, including the bootstrap file, and so can forge the header on a direct connection to your port. Other users and remote callers cannot read the mark, so they cannot send it to your port themselves.
 
 ## Session output
 
