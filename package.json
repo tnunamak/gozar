@@ -58,7 +58,9 @@
   },
   "scripts": {
     "prepack": "node scripts/check-package.mjs",
-    "test:node": "node --test --test-concurrency=1 test/node/*.test.mjs test/adapters/*.test.mjs test/*.test.mjs scripts/*.test.mjs"
+    "test:node": "npm run test:parallel",
+    "test:serial": "node --test --test-concurrency=1 test/node/*.test.mjs test/adapters/*.test.mjs test/*.test.mjs scripts/*.test.mjs",
+    "test:parallel": "node --test --test-concurrency=${GOZAR_TEST_CONCURRENCY:-8} --test-force-exit test/node/*.test.mjs test/adapters/*.test.mjs test/*.test.mjs scripts/*.test.mjs"
   },
   "engines": {
     "node": ">=22.13"

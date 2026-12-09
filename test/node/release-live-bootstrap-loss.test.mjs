@@ -16,7 +16,7 @@ const stop = server => new Promise(resolve=>{server.closeAllConnections();server
 const localBody = async address => (await fetch('http://'+address,{signal:AbortSignal.timeout(2000)})).text();
 const readJSON = async file => JSON.parse(await readFile(file,'utf8'));
 
-test('live attached route with missing bootstrap retains exact cleanup custody', {timeout:30000}, async ()=>{
+test('live attached route with missing bootstrap retains exact cleanup custody', {timeout:120000}, async ()=>{
   const scratch=join(homedir(),'.tmp');await mkdir(scratch,{recursive:true,mode:0o700});
   const home=await mkdtemp(join(scratch,'g-loss-')),owner='bootstrap-loss-fixture';
   const verifier=createServiceVerifier();

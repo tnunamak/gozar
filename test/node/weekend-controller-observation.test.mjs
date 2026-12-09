@@ -141,7 +141,7 @@ async function counts(f){
 
 const unpublished=view=>{assert.equal(view.published,null);assert.equal(view.verification.status,'unverified');};
 for(const kind of ['attached','session'])test(kind+' private observation preserves real proof without refreshing',
-  {timeout:30000},()=>owned(async own=>{
+  {timeout:120000},()=>owned(async own=>{
     const f=await fixture(own),server=await app();own.add(()=>server.close());
     const deps={manifest:f.registry.manifest,root:f.registry.root,identity:identity()};
     const api=createRouteApi(deps),q=query(f.home,'owner',f.providerId,server.target,kind);

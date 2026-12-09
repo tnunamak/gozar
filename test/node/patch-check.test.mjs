@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {discoverFiles, planChecks, runPatchCheck} from '../../scripts/check-patch.mjs';
@@ -234,7 +234,7 @@ test('full mode preserves the registered Node gate families',()=>{
 });
 
 test('a shared installed runner checks the caller worktree rather than its own directory',()=>{
- const before=process.cwd(),root=mkdtempSync(join(tmpdir(),'gozar-runner-cwd-'));
+ const before=process.cwd(),root=realpathSync(mkdtempSync(join(tmpdir(),'gozar-runner-cwd-')));
  const calls=[];
  try{
   process.chdir(root);

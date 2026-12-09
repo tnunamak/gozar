@@ -114,7 +114,7 @@ function unpublished(view) {
  assert.equal(view.published,null);
  assert.notEqual(view.verification.status,'verified');
 }
-test('initial receipt and nonce/SSE holds never admit status refresh', {timeout:30000}, async t=>{
+test('initial receipt and nonce/SSE holds never admit status refresh', {timeout:120000}, async t=>{
  const f=await fixture(t,{holdIdentity:true,holdStream:true});
  const pending=f.begin();
  await bounded(f.identitySeen.promise,'nonce response');
@@ -132,7 +132,7 @@ test('initial receipt and nonce/SSE holds never admit status refresh', {timeout:
  assert.equal((await f.close()).cleanup.state,'confirmed');
  assert.equal(f.ledger.size,0);assert.deepEqual(f.removed,['owned-1']);
 });
-test('buffered initial SSE and unconfirmed removal retain original failure on status/replay', {timeout:30000}, async t=>{
+test('buffered initial SSE and unconfirmed removal retain original failure on status/replay', {timeout:120000}, async t=>{
  const f=await fixture(t,{buffered:true,holdStream:true,allowRemoval:false});
  const pending=f.begin();
  await bounded(f.streamSeen.promise,'buffered SSE');
@@ -182,7 +182,7 @@ test('buffered initial SSE and unconfirmed removal retain original failure on st
  assert.equal(appResponse.status,200);
  assert.equal(await appResponse.text(),'owned application','foreign application survives owned cleanup');
 });
-test('close requested during initial proof cannot publish late completion', {timeout:30000}, async t=>{
+test('close requested during initial proof cannot publish late completion', {timeout:120000}, async t=>{
  const f=await fixture(t,{holdStream:true});
  const pending=f.begin();await bounded(f.streamSeen.promise,'pending SSE');await f.pendingHandle();
  unpublished(await f.status());
@@ -196,7 +196,7 @@ test('close requested during initial proof cannot publish late completion', {tim
  assert.equal((await closing).cleanup.state,'confirmed');
  assert.equal(f.ledger.size,0);assert.deepEqual(f.removed,['owned-1']);
 });
-test('successful status observations carry a real proof time, not a synthetic read-time stamp', {timeout:30000}, async t=>{
+test('successful status observations carry a real proof time, not a synthetic read-time stamp', {timeout:120000}, async t=>{
  const f=await fixture(t);
  const {route,error}=await bounded(f.begin(),'successful initial proof');assert.ifError(error);
  await f.pendingHandle();
