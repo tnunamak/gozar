@@ -29,7 +29,7 @@ async function waitFor(check, ms = 8000, step = 20) {
 async function scratch(t) {
   await mkdir(join(homedir(), '.tmp'), { recursive: true });
   const home = await mkdtemp(join(homedir(), '.tmp', 'gozar-managed-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   return home;
 }
 
