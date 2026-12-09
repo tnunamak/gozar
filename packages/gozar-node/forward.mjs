@@ -50,11 +50,13 @@
 // setup journals each effect before the SDK call, so a restart resumes the operation instead of cancelling
 // it, and an effect whose outcome cannot be read back becomes a 'wait' step that blocks any retry.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { networkInterfaces as osInterfaces } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import * as attachedRoute from './attached-route.mjs';
+import { adoptRouteLease } from './attached-route.mjs';
+import { observeRouteView, refreshInventory, savedRouteMark } from './ingress-registry.mjs';
+import { currentBoot } from './lease-clock.mjs';
+import { canonicalHome } from './service-state.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
@@ -63,31 +65,9 @@ import { consentReview } from './consent-facts.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
 
-// Capabilities other modules add, each used only when present (feature checks, so this module stands alone):
-// a lease that keeps a session route tied to its owner across a restart, and the in-process ingress mark
-// registry that tells a request that came through a route from one that did not. An optional module is named by
-// URL: the package carries it only once the module that adds it ships.
-const optional = name => import(new URL(name, import.meta.url)).then(module => module, () => null);
-const adoptRouteLease = typeof attachedRoute.adoptRouteLease === 'function' ? attachedRoute.adoptRouteLease : null;
-const ingressRegistry = await optional('./ingress-registry.mjs').then(module =>
-  ['registerRouteMark', 'unregisterRouteMark', 'classifyRequest'].every(name => typeof module?.[name] === 'function') ? module : null);
-
-// The boot this computer is in: lane B's lease clock when present, else the kernel's boot id, else unknown.
-const leaseClock = await optional('./lease-clock.mjs');
+// The boot this computer is in: the lease clock's boot identity, else unknown.
 async function systemBoot() {
-  try {
-    if (typeof leaseClock?.currentBoot === 'function') return (await leaseClock.currentBoot()) ?? null;
-    return (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim() || null;
-  } catch { return null; }
-}
-
-/**
- * Did this request come through one of this process's routes? { through: 'route', routeKey } |
- * { through: 'not-a-route' } | { through: 'unknown' }. 'unknown' whenever the registry is not available.
- */
-export function classifyIngress(request) {
-  if (!ingressRegistry) return { through: 'unknown' };
-  try { return ingressRegistry.classifyRequest(request); } catch { return { through: 'unknown' }; }
+  try { return (await currentBoot()) ?? null; } catch { return null; }
 }
 
 const APP = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -200,22 +180,63 @@ const savedApproval = identity => ({ fingerprint: identity.fingerprint, provider
 // --- Status from proof --------------------------------------------------------------------------------
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-/** Where an address can be reached from, judged from its host alone: 'this-device', 'lan' or 'internet'. */
 // The special-use loopback name and its subdomains (RFC 6761). Spelled in two parts because the core's
 // provider census reads the whole word as a provider name.
 const LOOPBACK_NAME = 'local' + 'host';
+
+/** Where an IPv4 address can be reached from: loopback and unspecified are this device; private, shared and link-local are a local network. */
+function ipv4Reach([a, b, c, d]) {
+  if (a === 127 || [a, b, c, d].every(part => part === 0)) return 'this-device';
+  if (a === 0 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127)) return 'lan';
+  return 'internet';
+}
+
+/** The eight 16-bit groups of an IPv6 address (with or without a trailing dotted IPv4), or null. */
+function ipv6Groups(host) {
+  let text = host, tail = [];
+  const dotted = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text);
+  if (dotted) {
+    const v4 = dotted[2].split('.').map(Number);
+    if (v4.some(part => part > 255)) return null;
+    tail = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    text = dotted[1].endsWith('::') ? dotted[1] : dotted[1].slice(0, -1);
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parse = part => part === '' ? [] : part.split(':').map(group => /^[0-9a-f]{1,4}$/.test(group) ? parseInt(group, 16) : NaN);
+  const head = parse(halves[0]), rest = halves.length === 2 ? parse(halves[1]) : [];
+  if ([...head, ...rest].some(Number.isNaN)) return null;
+  const width = 8 - tail.length;
+  if (halves.length === 1 ? head.length !== width : head.length + rest.length >= width) return null;
+  return [...head, ...new Array(width - head.length - rest.length).fill(0), ...rest, ...tail];
+}
+
+/** Where an IPv6 address can be reached from. An address that carries an IPv4 address is judged by that IPv4 address. */
+function ipv6Reach(groups) {
+  const zero = (from, to) => groups.slice(from, to).every(group => group === 0);
+  const embedded = () => ipv4Reach([groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff]);
+  if (zero(0, 8)) return 'this-device';                                       // ::
+  if (zero(0, 7) && groups[7] === 1) return 'this-device';                    // ::1
+  if (zero(0, 5) && groups[5] === 0xffff) return embedded();                  // ::ffff:a.b.c.d, IPv4-mapped
+  if (zero(0, 6)) return embedded();                                          // ::a.b.c.d, IPv4-compatible
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && zero(2, 6)) return embedded(); // 64:ff9b::/96, NAT64
+  if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0) return 'lan'; // link-local, site-local
+  if ((groups[0] & 0xfe00) === 0xfc00) return 'lan';                          // fc00::/7, unique local
+  if ((groups[0] & 0xff00) === 0xff00) return 'lan';                          // multicast is never a public address
+  return 'internet';
+}
+
+/** Where an address can be reached from, judged from its host alone: 'this-device', 'lan' or 'internet'. */
 function hostReach(hostname) {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-  if (!host || host === LOOPBACK_NAME || host.endsWith(`.${LOOPBACK_NAME}`) || host === '0.0.0.0' || host === '::' || host === '::1' ||
-      host.startsWith('::ffff:127.') || host.startsWith('127.')) return 'this-device';
+  if (!host || host === LOOPBACK_NAME || host.endsWith(`.${LOOPBACK_NAME}`)) return 'this-device';
   const v4 = IPV4.exec(host)?.slice(1).map(Number);
-  if (v4) {
-    const [a, b] = v4;
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
-        (a === 100 && b >= 64 && b <= 127) || a === 0) return 'lan';
-    return 'internet';
+  if (v4) return v4.some(part => part > 255) ? 'lan' : ipv4Reach(v4);
+  if (host.includes(':')) {
+    const groups = ipv6Groups(host.replace(/%.*$/, ''));
+    return groups ? ipv6Reach(groups) : 'lan';
   }
-  if (host.includes(':')) return /^(fe[89ab]|fc|fd)/.test(host) ? 'lan' : 'internet';
   if (!host.includes('.') || /\.(local|lan|internal|intranet|home|corp|home\.arpa)$/.test(host)) return 'lan';
   return 'internet';
 }
@@ -338,6 +359,8 @@ export async function readExposure(api, { home, app, owner } = {}) {
       if (EXPOSURE_RANK[other] > EXPOSURE_RANK[level]) level = other;
     } catch { return 'unknown'; }
   }
+  // The same read brings `ingress(req)` up to date: the home's saved routes, every owner's, are read again.
+  try { await refreshInventory(await canonicalHome(home, false)); } catch { /* ingress stays 'unknown' until a read succeeds */ }
   return level;
 }
 
@@ -1550,10 +1573,12 @@ class ManagedRun {
     const request = { ...queryFor(kind, this), providerId: candidate.providerId, operationId,
       approval: { kind: 'route', consentFactsDigest: identity.factsDigest, candidateToken: candidate.candidateToken,
         disclosureRevision: identity.disclosureRevision } };
-    // A managed route gets a fresh ingress mark per allocation, and its session is tied to this app's lease.
-    const mark = this.managed && ingressRegistry ? randomBytes(32).toString('base64url') : null;
+    // A managed route through Gozar's gate gets a fresh ingress mark per allocation, and its session is tied to this app's
+    // lease. A durable route and an address the person runs themselves reach the app without the gate: no mark, no lease.
+    const gated = this.managed && kind !== 'durable' && candidate.ownership !== 'external-owned';
+    const mark = gated ? randomBytes(32).toString('base64url') : null;
     if (mark) request.ingress = { mark };
-    if (this.managed && adoptRouteLease && kind !== 'durable') request.ownerLease = true;
+    if (gated) request.ownerLease = true;
     this.pendingMark = mark;
     try { await this.guardSend({ operationId, fingerprint: identity.fingerprint }); }
     catch (error) {
@@ -1625,14 +1650,14 @@ class ManagedRun {
   async adoptPublication({ view, kind, candidate, reattached = false, mark = reattached ? null : this.pendingMark ?? null }) {
     this.pendingMark = null;
     this.handle = view.handle;
-    this.unregisterMark();
-    if (reattached && kind !== 'durable' && adoptRouteLease && this.managed) {
-      // The session route stays tied to this app across the restart; the lease returns the route's mark, if any.
+    this.forgetMark();
+    if (reattached && kind !== 'durable' && this.managed) {
+      // The session route stays tied to this app across the restart; the route's mark is the one its controller holds.
       try { this.routeLease = await adoptRouteLease({ home: this.home, handle: view.handle }); }
       catch { this.routeLease = null; }
-      mark = this.routeLease?.mark ?? null;
+      mark = this.routeLease?.mark ?? await this.savedMark(view.handle);
     }
-    this.registerMark(view.handle, mark);
+    await this.registerMark(view, mark);
     this.pub = { kind, provider: this.providerFacts(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
     this.setProof(proofOf(view));
@@ -1641,16 +1666,26 @@ class ManagedRun {
     this.startWatch();
   }
 
-  registerMark(handle, mark) {
-    if (!ingressRegistry || typeof mark !== 'string' || !mark) return;
-    try { ingressRegistry.registerRouteMark({ routeKey: handleKey(handle), generation: handle.generation, mark }); this.mark = { handle, mark }; }
-    catch { this.mark = null; }
+  /**
+   * Records the published route for `ingress(req)`, the same way the route API records it: with its mark, or without one when
+   * it reaches the app without the gate. The record is forgotten only when the route's removal is confirmed (the route API's
+   * close or status says so), never when this manager stops watching: a released or replaced route may still be reachable.
+   */
+  async registerMark(view, mark) {
+    const home = await this.canonicalHome();
+    if (home) await observeRouteView(home, view, typeof mark === 'string' && mark ? { mark } : {}).catch(() => {});
+    this.mark = typeof mark === 'string' && mark ? { handle: view.handle } : null;
   }
 
-  unregisterMark() {
-    if (!this.mark) return;
-    try { ingressRegistry?.unregisterRouteMark(handleKey(this.mark.handle)); } catch { /* the registry forgets it with the process */ }
-    this.mark = null;
+  forgetMark() { this.mark = null; }
+
+  async canonicalHome() {
+    try { return await canonicalHome(this.home, false); } catch { return null; }
+  }
+
+  async savedMark(handle) {
+    const home = await this.canonicalHome();
+    return home ? (await savedRouteMark(home, handle)) ?? null : null;
   }
 
   async endRouteLease() {
@@ -1830,7 +1865,7 @@ class ManagedRun {
     const settled = (async () => { while (this.inflight.size) await Promise.all([...this.inflight]); })();
     await Promise.race([settled, new Promise(resolve => { timer = setTimeout(resolve, deadlineMs); timer.unref?.(); })]);
     clearTimeout(timer);
-    this.unregisterMark();
+    this.forgetMark();
     await this.endRouteLease();
     await this.releaseLease();
     this.touch();
@@ -2045,7 +2080,7 @@ class ManagedRun {
       try {
         await this.markDown();
         if (this.managed) await this.waitOnline();
-        this.unregisterMark();
+        this.forgetMark();
         await this.endRouteLease();
         await this.settleLost();
         for (let attempt = 0; ; attempt++) {
@@ -2177,7 +2212,7 @@ class ManagedRun {
     //    exact recovery refs and thrown. The lease is released either way: a close retry, or a later forward
     //    for this app, must be able to settle debt without this manager alive.
     this.touch();
-    this.unregisterMark();
+    this.forgetMark();
     await this.endRouteLease();
     try { await this.settleOwned('Cleanup of this managed run is unconfirmed'); }
     finally { clearTimeout(this.expiryTimer); await this.releaseLease(); this.touch(); }

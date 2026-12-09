@@ -44,7 +44,10 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
   const configuration=await embeddingServices.readConfiguration({home,owner:request.owner,providerId});
   const intent={registryId,providerId,configurationRevision:configuration.revision,scopeId:configuration.scopeId,usage:request.usage,
     owner:request.owner,target:request.target,origin:request.origin??null,requirements:request.requirements,route:request.route??null,intent:request.intent??'create',
-    consentFactsDigest:request.approval?.consentFactsDigest??grant?.consentFactsDigest??prior?.intent.consentFactsDigest??null};
+    consentFactsDigest:request.approval?.consentFactsDigest??grant?.consentFactsDigest??prior?.intent.consentFactsDigest??null,
+    // A marked start is a different intent from an unmarked one or one with another mark, so a replay cannot swap the mark a
+    // route's gate writes. Only a digest of the mark is kept here; the mark itself stays in the controller's bootstrap.
+    ...(request.ingress!==undefined?{ingress:hash('gozar-route-mark:'+String(request.ingress?.mark))}:{})};
   const intentDigest=canonicalDigest(intent);
   if(prior){if(prior.intentDigest!==intentDigest)throw gozarError('operation_conflict','This operationId already names a different route intent');return prior;}
   const origin=request.origin??grant?.origin??(prior?.view.handle.kind==='external'?prior.view.handle.id:null);

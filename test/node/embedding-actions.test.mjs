@@ -70,3 +70,48 @@ test('setup reads its own draft and applied configuration for a dependency', asy
  assert.equal(await services.resolveConfiguration({...scope,draftId}),null);
  assert.deepEqual(await services.resolveConfiguration({...scope,providerId:dependencyId}),{region:'dependency-applied'});
 });
+
+test('setup preview reads a dependency at its own revision, while a stale revision of the requested provider refuses before any credential is read', async t => {
+ const home=await mkdtemp(join(tmpdir(),'embed-dependency-revision-'));
+ t.after(()=>rm(home,{recursive:true,force:true}));
+ const records=new Map(),reads=[];
+ const secretBackend={
+  async put({scopeId,bytes}){const handle=`h${records.size+1}`;records.set(handle,{scopeId,bytes:Uint8Array.from(bytes)});return {handle};},
+  async withSecret({handle},use){reads.push(handle);return use(Uint8Array.from(records.get(handle).bytes));},
+  async presence({handle}){return {known:true,value:records.has(handle)};},
+  async delete({handle}){return {deleted:records.delete(handle)};},
+ };
+ const services=createEmbeddingServices({registryId:'test',secretBackend});
+ const owner='test-owner',providerId='own',dependencyId='dependency';
+ // Each provider holds one saved credential; the two configurations have different revisions.
+ const bindCredential=async(id,text)=>{
+  const scope={home,owner,providerId:id},current=await services.readConfiguration(scope);
+  const {handle}=await services.storeSecret({...scope,scopeId:current.scopeId,expectedConfigurationRevision:current.revision,inputId:'token',bytes:new TextEncoder().encode(text)});
+  const bound=(await services.mutateConfiguration({...scope,expectedConfigurationRevision:current.revision},async tx=>tx.bindSecret('token',handle))).configuration;
+  return {handle,revision:bound.revision};
+ };
+ const own=await bindCredential(providerId,'own-secret'),dependency=await bindCredential(dependencyId,'dependency-secret');
+ assert.notEqual(own.revision,dependency.revision);
+ reads.length=0;
+
+ const action={id:'check',kind:'instructions',digest:'digest',disclosure:{revision:'v'}};
+ const seen=[];
+ const adapter={id:providerId,definition:{capabilities:{},supportedKinds:['attached'],disclosure:{revision:'v'}},
+  // The requested provider's own configuration is read first, then the dependency's.
+  detect:async context=>{seen.push(await context.providerConfiguration(providerId));seen.push(await context.providerConfiguration(dependencyId));return {state:'ready',facts:{}};},
+  properties:()=>({}),setupActions:()=>[action]};
+ const other={...adapter,id:dependencyId,detect:async()=>({state:'ready',facts:{}})};
+ const deps={embeddingServices:services,adapters:[adapter,other],readContext:{configuration:async()=>null}};
+ const request={home,owner,providerId,expectedConfigurationRevision:own.revision,actionId:action.id,approval:{kind:'setup',digest:action.digest,disclosureRevision:'v'}};
+
+ // The dependency's revision differs from the one the request names, and its read still passes.
+ assert.equal((await runEmbeddingSetup(request,deps)).state,'pending');
+ assert.ok(reads.includes(dependency.handle),'the dependency credential was read at its own revision');
+ assert.ok(seen.some(values=>values?.token==='dependency-secret'));
+
+ // A stale revision of the requested provider refuses at the first read, before either credential's bytes are read.
+ reads.length=0;seen.length=0;
+ await assert.rejects(runEmbeddingSetup({...request,expectedConfigurationRevision:dependency.revision},deps),{code:'configuration_stale'});
+ assert.deepEqual(reads,[],'no credential was read for a stale request');
+ assert.deepEqual(seen,[]);
+});

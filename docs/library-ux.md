@@ -287,7 +287,11 @@ const local = gozar.mayTreatAsLocal({ ingress: gozar.ingress(req), exposure }); 
 ```
 
 `gozar.ingress(req)` says whether a request reached the app through one of its routes. It answers
-`{ through: 'unknown' }` whenever Gozar cannot tell, so an app never treats such a request as local.
+`{ through: 'unknown' }` whenever Gozar cannot tell, so an app never treats such a request as local:
+until Gozar has read the saved routes of every home this process uses (on the first route call, and
+again on each `exposure()`), while a start is in progress, and while any route without a mark may reach
+the app. The mark is provenance, not authentication; keep it and the `gozar-route` header out of logs,
+traces and responses. See [Telling routed requests apart](../README.md#telling-routed-requests-apart).
 
 ## The same task without `forward`
 

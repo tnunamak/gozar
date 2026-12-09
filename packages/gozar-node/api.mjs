@@ -4,13 +4,15 @@ import { defaultHome } from './default-home.mjs';
 import { gozarError } from './error-normalizer.mjs';
 
 import { createRouteApi } from './route-api.mjs';
-import { createForward, readExposure, mayTreatAsLocal, classifyIngress } from './forward.mjs';
+import { createForward, readExposure, mayTreatAsLocal } from './forward.mjs';
 
 // The route API: by requirement, never by provider. See route-contract.d.ts.
 const routes = createRouteApi();
 // `forward` is bound to one configured route API, so its registry, secret backend, host capabilities, identity and
 // origin-acknowledgment hook are the ones every other call on that API uses. The managed-forward engine is
-// constructed on each call: importing this module or creating a factory starts no provider and touches no disk.
+// constructed on each call: creating a factory starts no provider and touches no disk. forward.mjs is imported
+// with this module, not on first use, because `forward.start` returns its route synchronously; that import runs
+// no top-level work beyond defining the engine.
 // `forward.start` returns the managed route at once; `await forward(request)` is the 0.5 first-result promise.
 function bindForward(api, forwardHome) {
   const engine = () => createForward(api, { home: forwardHome ?? defaultHome() });
@@ -49,11 +51,6 @@ export const settle = forward.settle;
 export const exposure = bindExposure(routes, undefined);
 /** True only for a request that came through no route while nothing of the app is exposed. */
 export { mayTreatAsLocal };
-/**
- * `ingress(req)`: did this request reach the app through one of this process's routes? { through: 'route',
- * routeKey } | { through: 'not-a-route' } | { through: 'unknown' }; 'unknown' when Gozar cannot tell.
- */
-export const ingress = classifyIngress;
 export const { catalogRoutes, inspectLegacyRoute, ensureRoute, adoptRoute, routeStatus, closeRoute, suspendRoute, watchRoutes,
   getRoutePreferences, setRoutePreferences, runSetupAction, readSetupOperation, cancelSetupOperation, resolveClientAddress, listProviders, storeSecret, discardSecret,
   beginConfigurationDraft,commitConfigurationDraft,discardConfigurationDraft,discardEarlierConfigurationDraft,readConfigurationDraft,clearConfigurationInput,reviewRouteConsent,approveRouteConsent,listRoutes } = routes;
@@ -62,8 +59,12 @@ export const detect = catalogRoutes;
 
 // Kept service and hand-back exports (also at @tnunamak/gozar/service).
 export { addService, statusServices, removeService, createServiceVerifier, releaseRoute, confirmHandBack, cancelHandBack } from './service.mjs';
-/** The request an app receives through a gated route, as data (see `ingress` above). */
-export { PROXIED_REQUEST as proxiedRequest } from './ingress-registry.mjs';
+/**
+ * `ingress(req)`: did this request reach the app through one of its routes? `{ through: 'route', routeKey }` |
+ * `{ through: 'not-a-route' }` | `{ through: 'unknown' }`. 'unknown' until Gozar has read every route the homes this process
+ * uses hold, and whenever one of them may reach the app without writing a mark. Provenance only, never authentication.
+ */
+export { classifyRequest as ingress, PROXIED_REQUEST as proxiedRequest } from './ingress-registry.mjs';
 
 /**
  * `expose` is the route request (schemaVersion 1). The earlier port-and-flags call started the earlier session controller, which no

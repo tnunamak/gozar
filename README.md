@@ -417,16 +417,23 @@ await expose({ ...request, ingress: { mark } });
 ingress(req); // { through: 'route', routeKey } | { through: 'unknown' } | { through: 'not-a-route' }
 ```
 
-The gate removes any `gozar-route` header the caller sent (in any case, however many times) and writes `gozar-route: <mark>` on every request it forwards for that route. The mark is held in the controller's private bootstrap file (mode 0600) and in your app's memory. It does not appear in a route view, status, error, log or receipt. Without `ingress`, routes behave as before.
+The gate removes any `gozar-route` header the caller sent (in any case, however many times) and writes `gozar-route: <mark>` on every request it forwards for that route. Gozar keeps the mark in the controller's private bootstrap file (mode 0600) and in your app's memory. It does not put the mark in a route view, status, error, log, receipt or any other file under the Gozar home. Without `ingress`, routes behave as before. Only a route through Gozar's gate can carry a mark: `expose` and `ensureRoute` refuse `ingress` for a durable route or an address you run yourself, before the approval is used.
 
-What the mark proves: the request arrived through this app's live route, by way of Gozar's gate. What it does not prove:
+`ingress(req)` gives one of three answers:
 
-- who the caller is. It is provenance, not authentication, and it carries no user identity.
-- that a request without it came from this computer. `'not-a-route'` means no Gozar route carried the request; a proxy of your own or a port forward can still deliver requests from elsewhere. An app may treat a request as local only when `ingress(req)` is `'not-a-route'`, the route's exposure is `'none'`, and the app's own listener is bound to loopback only.
-- that the request came from outside this computer. The gate listens on a loopback port, so a process on this computer that connects to that port is stamped like a request that arrived from the provider.
-- anything about routes that reach your app without the gate, such as a durable route or a route you keep yourself. Such a route is recorded as ungated; while one is recorded, an unmarked request is `'unknown'`, not `'not-a-route'`.
+- `{ through: 'route', routeKey }`: the request carries the mark of a route of this app that Gozar has not confirmed removed.
+- `{ through: 'not-a-route' }`: the request carries no such mark, and Gozar knows every route in the Gozar homes this process uses, and each one writes a mark.
+- `{ through: 'unknown' }`: anything else. Gozar answers `'unknown'` until it has read the saved routes of each home this process uses. It reads them on the first route call for that home and again on each `exposure()` call. It also answers `'unknown'` while a route start is in progress, while any route without a mark may still reach the app (a route started without `ingress`, a durable route, an address you run yourself, or a removal that is not confirmed), and when two records of one route disagree.
 
-Trust boundary: any process running as the same operating-system user can read the Gozar home, including the bootstrap file, and so can forge the header on a direct connection to your port. Other users and remote callers cannot read the mark, so they cannot send it to your port themselves.
+The mark is provenance, not authentication:
+
+- It does not say who the caller is. It carries no user identity, and your app still decides who may do what.
+- A request without the mark is not proof that it came from this computer. `'not-a-route'` means only that no Gozar route your app knows of carried the request. A forwarding proxy, a port forward, a tunnel made with another tool or a route in another Gozar home can still deliver requests from elsewhere. If your app runs behind a forwarding proxy, every request arrives from that proxy. An app may treat a request as local only when `ingress(req)` is `'not-a-route'`, `exposure` is `'none'` (`mayTreatAsLocal` checks both), and the app's own listener is bound to loopback only.
+- The mark does not prove that the request came from outside this computer. The gate listens on a loopback port, so a process on this computer that connects to that port gets the mark like a request that arrived from the provider.
+
+Keep the mark secret. Do not write it, or the `gozar-route` header, to logs, traces, error reports or responses, and remove the header before your app forwards a request to another service. Anyone who learns the mark can send it straight to your app's port.
+
+Trust boundary: any process that runs as the same operating-system user can read the Gozar home, including the bootstrap file, and so can forge the header on a direct connection to your port. Other users and remote callers cannot read the mark, so they cannot send it to your port themselves.
 
 ## Session output
 
