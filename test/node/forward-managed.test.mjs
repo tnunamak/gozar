@@ -1100,6 +1100,18 @@ test('a managed route through the gate is started with a fresh mark and an owner
   }
 });
 
+test('ingress answers unknown while Gozar does not know every route of the app', async () => {
+  // A fresh process has read no home's saved routes yet, so no request is 'not-a-route' and none may be treated as local.
+  const source = `const api = await import(${JSON.stringify(new URL('../../packages/gozar-node/api.mjs', import.meta.url).href)});
+const answer = api.ingress({ headers: {} });
+process.stdout.write(JSON.stringify({ answer, local: api.mayTreatAsLocal({ ingress: answer, exposure: 'none' }) }));`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  assert.equal(await new Promise(resolve => child.once('exit', resolve)), 0);
+  assert.deepEqual(JSON.parse(out), { answer: { through: 'unknown' }, local: false });
+});
+
 // --- Model rules: a stop is final, every provider call is re-checked, nothing is left owed ---------------------
 
 test('setupResult: a setup step that completes after the person stopped is not taken, and the route stays off', async t => {
