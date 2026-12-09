@@ -18,6 +18,7 @@ import { selectedInterfaceAddress } from './interfaces.mjs';
 import { loadCore } from './core.mjs';
 import { materializePrivateBinding, privateMaterializationScope } from './materialization.mjs';
 import { attributable, processIdentity } from './journal.mjs';
+import { bootEnded, currentBoot } from './lease-clock.mjs';
 import { createProgramResolver } from './program-resolution.mjs';
 
 const mutates = effect => ['create', 'remove'].includes(effect.operation);
@@ -78,6 +79,8 @@ export class EffectDriver {
     this.observeProcessOutput = observeProcessOutput; this.onProcessOutput = onProcessOutput;
     this.outputEvents = []; this.outputBytes = 0; this.outputSequence = 0;
     this.recoveryOnly = recoveryOnly;
+    // This boot's identity (a test seam). An owned process records it, so cleanup after a restart treats that process as gone.
+    this.currentBoot = currentBoot;
     this.children = new Map();
     this.routeLineBuffers = new Map();
     this.routeOutputReady = new Set();
@@ -419,7 +422,8 @@ export class EffectDriver {
         throw error;
       }
       const id = randomUUID();
-      resource = { id, kind: 'process', pid: child.pid, startIdentity: await processIdentity(child.pid),
+      const bootId = await this.currentBoot();
+      resource = { id, kind: 'process', pid: child.pid, startIdentity: await processIdentity(child.pid), ...(bootId ? { bootId } : {}),
         nonce: randomUUID(), artifacts: [...artifacts], ...(privateMaterialized ? { privateMaterialized: true, dispatchEffectId: effect.id } : {}), continuityRef: randomUUID(), bindings: effect.bindings ?? {}, details: processDetails, baseline: this.intentRecords.get(this.receiptKey(effect))?.baseline ?? {}, sessionId: this.sessionId, adapterId: this.selectedAdapter, generation: effect.generation };
       if (!resource.startIdentity) { child.kill('SIGTERM'); throw new Error('Cannot establish process ownership'); }
       if (effect.lifetimeMs) {
@@ -487,10 +491,14 @@ export class EffectDriver {
     if (!isDeepStrictEqual(expected, observed)) throw new Error('Declared ownership ledger differs from actual local resource');
     return observed;
   }
+  /** The recorded process still runs: same boot, same PID, same start identity. */
+  async stillRunning(resource) {
+    return !await bootEnded(resource.bootId, this.currentBoot) && await processIdentity(resource.pid) === resource.startIdentity;
+  }
   async proveProcessAbsent(resource) {
     const observedAtMs = this.nowMs();
     if (resource?.sessionId !== this.sessionId || resource.kind !== 'process' || !resource.startIdentity || !resource.continuityRef ||
-        await processIdentity(resource.pid) === resource.startIdentity) throw new Error('Recorded process is still running or its birth identity is unavailable');
+        await this.stillRunning(resource)) throw new Error('Recorded process is still running or its birth identity is unavailable');
     const adapter = this.adapters.find(item => item.id === resource.adapterId), remove = adapter?.recipes?.remove;
     if (this.journal.value.state) {
       const ledger = this.journal.value.state.resources?.find(item => item.id === resource.id)?.ledger;
@@ -502,7 +510,7 @@ export class EffectDriver {
       Array.isArray(remove.before) && !remove.before.length && Array.isArray(remove.after) && !remove.after.length &&
       Array.isArray(remove.requires) && !remove.requires.length;
     if (adapter?.planVersion === 1 && adapter.admission?.state === 'admitted' && processLifetime) {
-      if (await processIdentity(resource.pid) === resource.startIdentity || this.nowMs() >= observedAtMs + 5000) throw new Error('Owned endpoint absence changed or expired; retry stop');
+      if (await this.stillRunning(resource) || this.nowMs() >= observedAtMs + 5000) throw new Error('Owned endpoint absence changed or expired; retry stop');
       return { sessionId: this.sessionId, handleRef: resource.id, continuityRef: resource.continuityRef,
         processGone: true, providerAbsent: true, observedAtMs, expiresAtMs: observedAtMs + 5000 };
     }
@@ -544,7 +552,7 @@ export class EffectDriver {
         if (!matched) throw new Error(stage === 'absence' ? `Recorded process is gone; listener ${resource.bindings?.port?.value ?? '(recorded port)'} may still be configured. Inspect the current mapping or stop its owning session, then retry stop.` : 'Identity readback did not match the recorded resource; inspect the current provider identity before retrying stop');
       }
     }
-    if (await processIdentity(resource.pid) === resource.startIdentity) throw new Error('Recorded process is still running; absence cannot be proved');
+    if (await this.stillRunning(resource)) throw new Error('Recorded process is still running; absence cannot be proved');
     if (this.nowMs() >= observedAtMs + 5000) throw new Error('Absence readbacks expired; retry stop for a fresh check');
     return { sessionId: this.sessionId, handleRef: resource.id, continuityRef: resource.continuityRef,
       processGone: true, providerAbsent: true, observedAtMs, expiresAtMs: observedAtMs + 5000 };
@@ -558,7 +566,7 @@ export class EffectDriver {
       if (!stillGone) return null;
       const nowMs = this.nowMs(); return { handleRef: id, continuityRef: resource.continuityRef, sessionId: this.sessionId, observedAtMs: nowMs, expiresAtMs: nowMs + 5000, continuous: true };
     }
-    const owned = resource.kind === 'process' ? await attributable(resource, this.sessionId) :
+    const owned = resource.kind === 'process' ? await attributable(resource, this.sessionId, this.currentBoot) :
       resource.kind === 'local-forwarder' && this.forwarders.has(id) && resource.daemonPid === process.pid && resource.daemonStartIdentity === await processIdentity(process.pid);
     if (!owned) return null;
     const nowMs = this.nowMs();
@@ -575,12 +583,12 @@ export class EffectDriver {
     this.routeOutputReady.delete(id);
     if ((effect.signal && effect.signal !== 'SIGTERM') || (effect.thenSignal && effect.thenSignal !== 'SIGKILL')) throw new Error('Unsupported owned-process signal');
     const attempts = Math.ceil(bounded(effect.graceMs, 500, 5000) / 25);
-    if (await attributable(resource, this.sessionId)) {
+    if (await attributable(resource, this.sessionId, this.currentBoot)) {
       process.kill(resource.pid, 'SIGTERM');
-      for (let attempt = 0; attempt < attempts && await attributable(resource, this.sessionId); attempt++) await sleep(25);
-      if (await attributable(resource, this.sessionId)) process.kill(resource.pid, 'SIGKILL');
-      for (let attempt = 0; attempt < 20 && await attributable(resource, this.sessionId); attempt++) await sleep(25);
-      if (await attributable(resource, this.sessionId)) throw new Error('Owned process removal unconfirmed');
+      for (let attempt = 0; attempt < attempts && await attributable(resource, this.sessionId, this.currentBoot); attempt++) await sleep(25);
+      if (await attributable(resource, this.sessionId, this.currentBoot)) process.kill(resource.pid, 'SIGKILL');
+      for (let attempt = 0; attempt < 20 && await attributable(resource, this.sessionId, this.currentBoot); attempt++) await sleep(25);
+      if (await attributable(resource, this.sessionId, this.currentBoot)) throw new Error('Owned process removal unconfirmed');
     }
     for (const handle of resource.artifacts ?? []) {
       if (this.journal.value.owned[handle]) await this.privateFiles.remove(handle);

@@ -43,7 +43,8 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   const home = join(root, 'h'), directory = join(home, 'attached', 'att_0123456789abcdef');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const appPort = await listener(t), foreignPort = await listener(t);
-  const clock = { t: Date.parse('2026-11-18T12:00:00Z') };
+  // Both clocks stand still until expire(): owner absence is awake time, so it accrues only as the monotonic clock moves.
+  const clock = { t: Date.parse('2026-11-18T12:00:00Z'), mono: 0 };
   const iso = () => new Date(clock.t).toISOString();
   const seen = { removes: [], gatePort: null, closes: 0, forwardingOpenAtRemove: null, release: null };
   let release;
@@ -95,7 +96,7 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   await writeFile(join(directory, 'bootstrap.json'), JSON.stringify(bootstrap));
   const handle = { kind: 'attached', id: bootstrap.id, generation: 1 };
   const runtime = { adapters: [adapter], effectContext: () => ({}), readContext: { now: () => clock.t, configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) },
-    now: () => clock.t, ownerLossTeardownMs: TEARDOWN_MS, ownerLossLocalCloseMs: 1_000 };
+    now: () => clock.t, monotonicNow: () => clock.mono, bootId: () => 'fixture-boot', ownerLossTeardownMs: TEARDOWN_MS, ownerLossLocalCloseMs: 1_000 };
   let settled = false;
   const run = runAttachedController(directory, runtime).finally(() => { settled = true; });
   run.catch(() => {});
@@ -121,7 +122,9 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   assert.equal(listeningOn(seen.gatePort), true, 'the listener check sees this test\'s own forwarding');
   const foreignBefore = await accepts(foreignPort);
   return { adapter, clock, seen, run, directory, handle, bootstrap, foreignPort, foreignBefore, release, releaseClose, isSettled: () => settled,
-    expire: () => { clock.t += 60_000; } };
+    // The owner stays away while the machine is awake: both clocks advance by less than a monitor tick per step, so no
+    // step reads as a sleep, until the absence exceeds the lease expiry. (One 60 s jump would read as a resume.)
+    expire: () => { void (async () => { for (let i = 0; i < 2 * EXPIRY_MS / 20; i++) { clock.t += 20; clock.mono += 20; await sleep(25); } })(); } };
 }
 const exitBounded = run => Promise.race([run, sleep(EXIT_BOUND_MS).then(() => { throw new Error('controller outlived its owner past the teardown bound'); })]);
 
