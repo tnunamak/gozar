@@ -423,7 +423,7 @@ export async function openAttachedRoute(request, deps = {}) {
       }
     } catch (error) {
       dropLease(hostKey);
-      const cleanup=await controlAttached(directory, { type: 'close', generation:handle.generation, handleId:handle.id }, 60_000).catch(() => null);
+      const cleanup=await controlAttached(directory, { type: 'close', startFailed: true, generation:handle.generation, handleId:handle.id }, 60_000).catch(() => null);
       if (cleanup?.view) error.route=cleanup.view;
       if(cleanup?.view?.cleanup.state==='unconfirmed'){
         error.route=cleanup.view;
@@ -565,7 +565,7 @@ export async function adoptRouteLease(request, deps = {}) {
     try { await controlAttached(directory, { type: 'adopt-lease', handleKind: handle.kind, handleId: handle.id, generation: handle.generation, bootId }, 5_000); }
     catch (error) { if (error.gone) throw gozarError('route_not_found', 'The route controller is gone; the route was released'); throw error; }
     const key = localKey(home, handle), entry = holdLease(directory, key, deps.heartbeatMs ?? HEARTBEAT_MS, deps.dispatchEffect ?? null);
-    const mark = bootstrap.ingress?.mark;
+    const mark = bootstrap.ingressMark;
     return { stop: async () => { if (leases.get(key) === entry) dropLease(key); }, ...(typeof mark === 'string' ? { mark } : {}) };
   } catch (error) { throw normalizeError(error); }
 }
@@ -708,8 +708,8 @@ export async function genericSessionRecord(request) {
 }
 
 
-/** Dispose controller ownership after exact recorded reference release. */
-export async function finishCleanupController(request){
+/** Dispose controller ownership after exact recorded reference release. deps.bootId is a test seam (default: this boot). */
+export async function finishCleanupController(request,deps={}){
   const handle=checkRef(request);
   if(!['attached','session'].includes(handle.kind))return;
   const hostKey=localKey(await canonicalHome(request.home,false),handle);
@@ -717,11 +717,13 @@ export async function finishCleanupController(request){
   if(handle.kind==='session'&&!await genericSessionRecord(request))return; // An earlier version's session has no controller here to finalize.
   const home=await canonicalHome(request.home,false);
   const directory=handle.kind==='attached'?await routeDirectory(home,handle):join(home,handle.id.split(':')[0]);
+  // A controller recorded on an earlier boot ended with it: decide that first, so its PID and socket are never asked.
+  if(await endedWithBoot(directory,deps)){await settleOrphanedRemoval(home,directory,handle,request.owner,deps);return;}
   // The reference release is confirmed, so the controller may end. Its own persisted removal milestone, the handle, the generation
   // and its private nonce fence the order; a controller that is already gone has nothing left to end.
   try{await controlAttached(directory,{type:'finalize-removal',handleKind:handle.kind,handleId:handle.id,generation:handle.generation,
     ...(typeof request.owner==='string'?{owner:request.owner}:{})},30_000);}
-  catch(error){if(!error.gone)throw error;await settleOrphanedRemoval(home,directory,handle,request.owner);}
+  catch(error){if(!error.gone)throw error;await settleOrphanedRemoval(home,directory,handle,request.owner,deps);}
 }
 
 /**
@@ -729,7 +731,7 @@ export async function finishCleanupController(request){
  * The caller has just released that reference, so the record ends released, as the controller's own finalize-removal would
  * have left it. Only the controller's own matching removal milestone qualifies, and only while no controller runs for it.
  */
-async function settleOrphanedRemoval(home,directory,handle,owner){
+async function settleOrphanedRemoval(home,directory,handle,owner,deps={}){
   if(!(await readJson(join(directory,'state.json')))?.resourceRemoval)return;
   const root=await attachedRoot(home,false);
   await withExclusiveLock(join(root,'.open.lock'),async()=>{
@@ -739,7 +741,7 @@ async function settleOrphanedRemoval(home,directory,handle,owner){
     if(!matches(state.handle)||!matches(state.lastView?.handle)||!matches(evidence.handle)||evidence.schemaVersion!==1||
        evidence.providerId!==state.adapterId||(owner!==undefined&&evidence.owner!==owner))return;
     const control=await readJson(join(directory,'control.json'));
-    if(control&&!await endedWithBoot(directory)&&Number.isInteger(control.pid)&&control.startIdentity&&
+    if(control&&!await endedWithBoot(directory,deps)&&Number.isInteger(control.pid)&&control.startIdentity&&
        await processIdentity(control.pid)===control.startIdentity)return;
     await atomicWrite(join(directory,'state.json'),{...state,phase:'released',lastView:releasedView(state.lastView,handle),resourceRemoval:null});
     if(control)await unlink(join(directory,'control.json')).catch(error=>{if(error.code!=='ENOENT')throw error;});
@@ -1006,6 +1008,9 @@ export async function runAttachedController(directory, runtime = {}) {
   // lastBeat and releasingAt are awake time (clock.sample), never wall time.
   let receipt = null, lastBeat = 0, releasing = null, releasingAt = 0, failure = null, gate = null, proofSession = null,initialSettled=false;
   let ownerLost = false, gateClosing = null, proofClosing = null, localCloseUnconfirmed = false;
+  // A start that failed, or that its owner gave up on, publishes nothing more and ends like a lost owner once no close is in flight.
+  let startAbandoned = false;
+  const startEnded = () => Boolean(failure) || startAbandoned;
   const visibleLease = () => {
     if (localCloseUnconfirmed) return { ...lease, state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' } };
     return ownerLost && lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
@@ -1014,7 +1019,7 @@ export async function runAttachedController(directory, runtime = {}) {
   const lastView = () => ({...projectAttached(expired()&&visibleLease().state==='usable'?{...visibleLease(),state:'unverified'}:visibleLease(), { handle, now: now() }),operationId:bootstrap.operationId??null,...(lease.consentChange?{consentChange:lease.consentChange}:{}),consentFactsDigest:lease.approvedReview?.consentFactsDigest??bootstrap.consentReview?.consentFactsDigest??null});
   let resourceRemoval=null;
   let saving = Promise.resolve();
-  // The lease record names its boot: a reader on another boot, or one that cannot read its own, takes the lease as gone.
+  // The lease record names its boot: a reader on a known other boot takes the lease as gone; one that cannot read its own boot cannot adopt it.
   const ownerLease = { kind: !leased ? 'none' : runtime.lease?.kind === 'stdin' && !session ? 'stdin' : 'heartbeat', bootId };
   const save = () => saving = saving.catch(() => {}).then(() => atomicWrite(join(directory, 'state.json'), { schemaVersion: 1, adapterId: adapter.id, request: bootstrap.request, plan: bootstrap.plan,
     receipt, handle, phase: visibleLease().state, lastView: lastView(), resourceRemoval, ownerLease }));
@@ -1359,6 +1364,11 @@ export async function runAttachedController(directory, runtime = {}) {
     localCloseUnconfirmed = !confirmed;
     return confirmed;
   }
+  // Closes local forwarding for a start that ended without confirmed cleanup, and records a closure it cannot confirm.
+  async function stopLocalPublication(){
+    if(await closeForwarding())return;
+    await within(LOCAL_CLOSE_MS, save);
+  }
   // Owner loss ends forwarding even when remote removal or reference reconciliation remains uncertain.
   // Failed journal writes retain the previous record and cannot prevent the detached controller from exiting.
   // The owner is absent once its last beat is older than the expiry in awake time. An explicit close still in flight
@@ -1491,6 +1501,8 @@ export async function runAttachedController(directory, runtime = {}) {
           reply({view:lastView()});finish();return;
         }
         if (command.type === 'close') {
+          // The owner's start gave up: stop serving locally at once, whatever the removal below concludes.
+          if (command.startFailed === true) { startAbandoned = true; void stopLocalPublication(); }
           // A close that joins a removal already in flight (an automatic retry after the provider process ended) must not return that older
           // attempt's debt as its own answer: the provider may have recovered since it started. Debt from a joined attempt earns one fresh attempt.
           const joined = Boolean(releasing);
@@ -1534,12 +1546,15 @@ export async function runAttachedController(directory, runtime = {}) {
     const awake = observeClock();
     if (ownerLost) return;
     if (session && !releasing && expired()) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
-    if (ownerLease.kind === 'heartbeat' && ownerAbsent(awake)) void abandonOwnerless();
+    if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) void abandonOwnerless();
   }, tickMs);
   // A stop request (the detached controller was signalled) ends the route the way a lost owner does.
   const stopRequested = () => void abandonOwnerless();
   if (runtime.stopSignal?.aborted) stopRequested(); else runtime.stopSignal?.addEventListener('abort', stopRequested, { once: true });
-  creation.then(() => { if (failure&&lease.cleanup.state==='confirmed') finish(); });
+  // A failed start with confirmed cleanup is done. One that still owes cleanup closes local forwarding now and keeps its exact
+  // receipt in the record; the monitor then ends it like a lost owner (one bounded removal retry), and a later close removes the
+  // route from that record.
+  creation.then(() => { if (!failure) return; if (lease.cleanup.state==='confirmed') finish(); else void stopLocalPublication(); });
   await finished;
   clearInterval(monitor);
   // Let the reply to the last command leave before the socket goes away.
@@ -1580,49 +1595,94 @@ export async function openSessionRoute(request, deps = {}) {
 // --- Detached controller entry ------------------------------------------------------------------
 
 // Helpers end with the controller. The detached controller leads its own process group, and every helper it starts
-// without `detached` joins it. A /bin/sh lifeline outside that group reads a pipe only the controller holds open: when
-// the controller ends for any reason, SIGKILL and native crashes included, the pipe closes and the lifeline sends the
-// group SIGTERM, then SIGKILL to whatever is left after about 3.5 s, and exits once the group is empty. A helper that
-// starts its own group (token-process.mjs) ends itself on its stdin pipe or that SIGTERM, escalating to SIGKILL after
-// 3 s; the lifeline waits longer than that so it never kills such a supervisor before the supervisor's own escalation.
-// Together: every helper is gone within HELPER_EXIT_BOUND_MS of the controller's exit.
+// without `detached` joins it. The lifeline is a /bin/sh child that stays IN that group and reads a pipe only the
+// controller holds open: when the controller ends for any reason, SIGKILL and native crashes included, the pipe closes
+// and the lifeline sends the group SIGTERM, then SIGKILL after 3.5 s, or as soon as no other member is left. That
+// SIGKILL ends the lifeline too.
+// Because the lifeline is a member until that last signal, the group cannot end and its id cannot be reused while it
+// signals (POSIX: a process group ID is not reused until the group's lifetime ends), so it only ever signals the group
+// the controller led. The lifeline ignores the catchable stop signals, so a SIGTERM to the group (stopController) does
+// not end it before the helpers. A helper that starts its own group (token-process.mjs) ends itself on its stdin pipe
+// or that SIGTERM, escalating to SIGKILL after 3 s; the lifeline waits longer than that so it never kills such a
+// supervisor before the supervisor's own escalation. Together: every helper is gone within HELPER_EXIT_BOUND_MS of the
+// controller's exit (measured on Linux by route-supervision-process-tree.test.mjs).
 export const HELPER_EXIT_BOUND_MS = 5_000;
-const LIFELINE = `g=$1
+// `others` counts the group's members that are not the lifeline or its own children; it prints "unknown" when ps lists
+// nothing. A timer child sends the group SIGKILL 3.5 s after the SIGTERM whatever the count says; once no other member
+// is left the lifeline sends it at once. Either SIGKILL also ends the lifeline and its children, while they are members.
+const LIFELINE = `trap '' HUP INT QUIT TERM USR1 USR2 ALRM PIPE
+echo ready || exit 1
+exec 1>/dev/null
+others() {
+  ps -A -o pgid= -o pid= -o ppid= 2>/dev/null | awk -v g="$1" -v me="$$" '
+    { pg[$2] = $1; pp[$2] = $3; rows++ }
+    END {
+      if (!rows) { print "unknown"; exit }
+      n = 0
+      for (p in pg) if (pg[p] == g) { q = p; d = 0; while (q != "" && q != me && d < 6) { q = pp[q]; d++ } if (q != me) n++ }
+      print n
+    }'
+}
 while read -r _; do :; done
-kill -s TERM -- -"$g" 2>/dev/null
-n=0
-while kill -s 0 -- -"$g" 2>/dev/null; do
-  n=$((n+1))
-  if [ "$n" -gt 35 ]; then kill -s KILL -- -"$g" 2>/dev/null; exit 0; fi
-  sleep 0.1
-done`;
+kill -s TERM -- -"$1" 2>/dev/null
+( sleep 3.5; kill -s KILL -- -"$1" ) &
+while [ "$(others "$1")" != 0 ]; do sleep 0.1; done
+kill -s KILL -- -"$1"`;
+const LIFELINE_READY_MS = 5_000;
 // Signals that would end the controller without an exit event. The controller removes its route first, like a lost owner.
 const STOP_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGUSR2', 'SIGALRM', 'SIGXCPU', 'SIGXFSZ', 'SIGVTALRM'];
 
-async function leadsOwnGroup() {
+/** true when this process leads its own process group, false when it does not, null when that cannot be read. */
+export async function leadsOwnGroup({ platform = process.platform, pid = process.pid, readProc = readFile, run } = {}) {
   try {
-    if (process.platform === 'linux') {
-      const stat = await readFile('/proc/self/stat', 'utf8');
-      return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) === process.pid;
+    if (platform === 'linux') {
+      const stat = await readProc('/proc/self/stat', 'utf8');
+      const pgid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+      return Number.isInteger(pgid) && pgid > 0 ? pgid === pid : null;
     }
-    if (process.platform === 'darwin') {
-      const { execFile } = await import('node:child_process');
-      const pgid = await new Promise(resolve => execFile('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { timeout: 5_000 }, (error, stdout) => resolve(error ? null : Number(String(stdout).trim()))));
-      return pgid === process.pid;
+    if (platform === 'darwin') {
+      const read = run ?? (async () => { const { execFile } = await import('node:child_process');
+        return new Promise(resolve => execFile('/bin/ps', ['-o', 'pgid=', '-p', String(pid)], { timeout: 5_000 }, (error, stdout) => resolve(error ? null : String(stdout)))); });
+      const text = await read();
+      const pgid = Number(String(text ?? '').trim());
+      return text !== null && Number.isInteger(pgid) && pgid > 0 ? pgid === pid : null;
     }
-  } catch { /* unknown: no lifeline */ }
-  return false;
+  } catch { /* unknown */ }
+  return null;
 }
 
-// Only a group leader may signal its group: a controller started any other way (a test, a foreground owner) shares
-// its parent's group, and gets the exit-event hook and the stop signals only.
-async function startHelperLifeline() {
-  if (!await leadsOwnGroup()) return null;
-  // Its own session, so a signal to the controller's group (stopController) never ends the lifeline before the helpers.
-  const lifeline = spawn('/bin/sh', ['-c', LIFELINE, 'gozar-helper-lifeline', String(process.pid)],
-    { stdio: ['pipe', 'ignore', 'ignore'], detached: true, env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
-  lifeline.on('error', () => {}); lifeline.stdin.on('error', () => {});
+/**
+ * Starts the lifeline and resolves once it is ready: running in this process's group with its signal traps in place.
+ * Only a group leader may signal its group: a controller started any other way (a test, a foreground owner) shares its
+ * parent's group and gets no lifeline (null). When this process may lead its group but that cannot be read, or the
+ * lifeline does not become ready, it throws, so the controller never starts a helper without one.
+ * deps (test seams): { leads(), spawn, readyMs }.
+ */
+export async function startHelperLifeline(deps = {}) {
+  const leads = await (deps.leads ?? leadsOwnGroup)();
+  if (leads === false) return null;
+  if (leads !== true) throw gozarError('unsupported', 'The route controller cannot tell whether it leads its process group, so it cannot supervise helpers');
+  // Not detached: the lifeline inherits this process's group, which is what keeps that group's id from being reused.
+  const lifeline = (deps.spawn ?? spawn)('/bin/sh', ['-c', LIFELINE, 'gozar-helper-lifeline', String(process.pid)],
+    { stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
+  lifeline.stdin?.on('error', () => {});
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(gozarError('provider_unavailable', 'The helper lifeline did not start')), deps.readyMs ?? LIFELINE_READY_MS);
+      lifeline.once('error', reject);
+      lifeline.once('exit', () => reject(gozarError('provider_unavailable', 'The helper lifeline exited before it was ready')));
+      let text = '';
+      lifeline.stdout.on('data', chunk => { text += chunk; if (text.includes('ready\n')) resolve(); });
+    });
+  } catch (error) {
+    try { lifeline.kill('SIGKILL'); } catch { /* already gone */ }
+    throw error;
+  } finally { clearTimeout(timer); lifeline.removeAllListeners('exit'); lifeline.removeAllListeners('error'); }
+  lifeline.on('error', () => {});
+  lifeline.stdout.destroy();
   lifeline.unref();
+  lifeline.stdin?.unref?.(); lifeline.stdout?.unref?.();
   return lifeline;
 }
 
@@ -1638,7 +1698,9 @@ if (process.argv[2] === '--controller' && process.argv[1] === here) {
   };
   for (const signal of STOP_SIGNALS) process.on(signal, onStopSignal);
   try {
-    await startHelperLifeline();
+    // Nothing is created or published before the lifeline is ready; a lifeline that ends early stops the route like a stop signal.
+    const lifeline = await startHelperLifeline();
+    lifeline?.once('exit', () => { if (!stop.signal.aborted) onStopSignal(); });
     const { controllerModule } = JSON.parse(await readFile(join(directory, 'bootstrap.json'), 'utf8'));
     const runtime = controllerModule ? await (await import(pathToFileURL(controllerModule).href)).default() : {};
     stopBoundMs = 2 * (runtime.ownerLossLocalCloseMs ?? LOCAL_CLOSE_MS) + (runtime.ownerLossTeardownMs ?? OWNER_LOSS_TEARDOWN_MS) + 5_000;

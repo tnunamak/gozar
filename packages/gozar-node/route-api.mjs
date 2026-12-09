@@ -128,6 +128,8 @@ export function createRouteApi(deps = {}) {
    */
   function validateOwnerKeptEnsure(request) {
     if (!['durable', 'session'].includes(request.usage?.kind) || (request.intent !== undefined && request.intent !== 'create')) throw gozarError('invalid_input', 'An owner-run route is created with usage durable or session and intent create');
+    // Gozar does not run an owner-run address, so it cannot end it with the app: refuse the lease before the approval is spent.
+    if (request.ownerLease !== undefined && request.ownerLease !== false) throw gozarError('invalid_input', 'An owner-run route cannot hold an owner lease: its owner keeps it running, so it cannot end with the app');
   }
   /** Does this request's approval name a route its owner keeps? Looks at the grant, never at an id; nothing is spent. */
   async function namesOwnerKept(request) {
@@ -276,7 +278,8 @@ export function createRouteApi(deps = {}) {
         if (current !== options.registryId) throw gozarError('artifact_integrity_failed', 'The route registry content changed');
       }
       if (request?.usage?.kind === 'attached') return withRouteGuidance(request,await tracked(request,()=>withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,run:reservedHandle=>openAttachedRoute(request,{...options,reservedHandle})}),mark));
-      if (request?.usage?.kind === 'session') return withRouteGuidance(request,await tracked(request,()=>withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,run:async reservedHandle=>(await verified(()=>ownerKept(request),request))??openSessionRoute(request,{...options,reservedHandle})}),mark));
+      if (request?.usage?.kind === 'session') return withRouteGuidance(request,await tracked(request,()=>withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,
+        prevalidate:async ({external})=>{if(external)validateOwnerKeptEnsure(request);},run:async reservedHandle=>(await verified(()=>ownerKept(request),request))??openSessionRoute(request,{...options,reservedHandle})}),mark));
       throw gozarError('invalid_input', "expose needs usage 'session' or 'attached'");
     }),
 

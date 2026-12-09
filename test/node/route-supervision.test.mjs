@@ -4,13 +4,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { adoptRouteLease, attachedStatus, closeAttachedRoute, controlAttached, observeAttachedRoute, preflightExpose, runAttachedController } from '../../packages/gozar-node/attached-route.mjs';
+import { adoptRouteLease, attachedStatus, closeAttachedRoute, controlAttached, finishCleanupController, observeAttachedRoute, preflightExpose, runAttachedController } from '../../packages/gozar-node/attached-route.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { fixture } from './helpers.mjs';
-import { awakeClock, bootIdentity } from '../../packages/gozar-node/lease-clock.mjs';
+import { awakeClock, bootEnded, bootIdentity } from '../../packages/gozar-node/lease-clock.mjs';
 import { canonicalHome } from '../../packages/gozar-node/service-state.mjs';
 import { registryIdentity } from '../../packages/gozar-node/registry-identity.mjs';
 import { query, scratch, stubAdapter } from './route-schema-check.mjs';
@@ -52,21 +53,35 @@ test('awake clock: steady ticks count; a sleep counts at most one tick whichever
   assert.equal(clock.resumes, 3);
 });
 
-test('boot identity: Linux boot_id, macOS boot session uuid then boottime, otherwise unknown', async () => {
+test('boot identity: Linux boot_id, macOS boot session uuid, otherwise unknown; boot time is never used', async () => {
   const uuid = '0f2c6a2e-5a0b-4d9e-9a51-6f8f3f7c1d2e';
   assert.equal(await bootIdentity({ platform: 'linux', readProc: async () => `${uuid.toUpperCase()}\n` }), `linux:${uuid}`);
   assert.equal(await bootIdentity({ platform: 'linux', readProc: async () => { throw Object.assign(new Error('no'), { code: 'ENOENT' }); } }), null);
   assert.equal(await bootIdentity({ platform: 'linux', readProc: async () => 'garbage' }), null);
   assert.equal(await bootIdentity({ platform: 'darwin', sysctl: async name => name === 'kern.bootsessionuuid' ? uuid.toUpperCase() : null }), `darwin:${uuid}`);
-  assert.equal(await bootIdentity({ platform: 'darwin', sysctl: async name => name === 'kern.boottime' ? '{ sec = 1765000000, usec = 42 } Mon Dec  8 12:00:00 2025' : null }), 'darwin-boottime:1765000000.42');
+  // kern.boottime follows the wall clock, so it is not a boot identity: without the session uuid the boot is unknown.
+  assert.equal(await bootIdentity({ platform: 'darwin', sysctl: async name => name === 'kern.boottime' ? '{ sec = 1765000000, usec = 42 } Mon Dec  8 12:00:00 2025' : null }), null);
   assert.equal(await bootIdentity({ platform: 'darwin', sysctl: async () => null }), null);
   assert.equal(await bootIdentity({ platform: 'win32' }), null);
   if (process.platform === 'linux') assert.match(await bootIdentity(), /^linux:[0-9a-f-]{36}$/);
 });
 
+test('another boot is proved only by two known identities from the same source; unknown is never another boot', async () => {
+  const a = 'darwin:0f2c6a2e-5a0b-4d9e-9a51-6f8f3f7c1d2e', b = 'darwin:7a1d0c3b-1111-4222-8333-944455556666';
+  const now = id => async () => id;
+  assert.equal(await bootEnded(a, now(b)), true, 'two known boot session uuids that differ');
+  assert.equal(await bootEnded(a, now(a)), false, 'the same boot');
+  assert.equal(await bootEnded(a, now(null)), false, 'this boot cannot be read: unknown');
+  assert.equal(await bootEnded(undefined, now(a)), false, 'nothing recorded: unknown');
+  assert.equal(await bootEnded(null, now(a)), false);
+  // A record from the old boot-time fallback, read now from the session uuid, compares unlike forms: unknown, not ended.
+  assert.equal(await bootEnded('darwin-boottime:1765000000.42', now(a)), false);
+  assert.equal(await bootEnded('linux:0f2c6a2e-5a0b-4d9e-9a51-6f8f3f7c1d2e', now(a)), false, 'another platform\'s form is not comparable');
+});
+
 // --- An in-process controller with stopped clocks ------------------------------------------------------
 
-async function controller(t, { kind = 'attached', ownerLease = false, owner, mark, verify, bootId = 'boot-a' } = {}) {
+async function controller(t, { kind = 'attached', ownerLease = false, owner, mark, verify, remove, bootId = 'boot-a', ready = phase => phase === 'usable' } = {}) {
   const scratchHome = await home(t), homePath = scratchHome.directory;
   const id = kind === 'attached' ? 'att_0123456789abcdef' : 'port-18790:lease-fixture';
   const directory = kind === 'attached' ? join(homePath, 'attached', id) : join(homePath, 'port-18790');
@@ -76,13 +91,14 @@ async function controller(t, { kind = 'attached', ownerLease = false, owner, mar
   const adapter = stubAdapter('fake-lease');
   const seen = { verifies: 0 };
   adapter.verify = async () => { seen.verifies++; return verify ? verify(clock) : { status: 'verified', checkedAt: new Date(clock.t).toISOString() }; };
+  if (remove) { const removeStub = adapter.remove.bind(adapter); adapter.remove = async (...args) => remove(removeStub, ...args); }
   const handle = { kind, id, generation: 1 }, target = '127.0.0.1:18790';
   await writeFile(join(directory, 'bootstrap.json'), JSON.stringify({ schemaVersion: 1, id, home: homePath, platform: process.platform, adapterId: adapter.id, request: { target },
     plan: { digest: 'plan', origin: null, resourceKey: 'res-fake-lease', effects: [], readback: null, cleanup: null, precondition: null }, operationId: null, leaseExpiryMs: EXPIRY_MS,
     // A published view needs a proof subject, which names the host instance that holds the route.
     identity: { instanceId: 'fixture-instance', bootId: 'fixture-host-boot' },
     ...(kind === 'session' ? { execution: 'generic-session-v1', handle, expiresAtMs: clock.t + 3_600_000, ...(ownerLease ? { ownerLease: true } : {}) } : {}),
-    ...(owner ? { owner } : {}), ...(mark ? { ingress: { mark } } : {}) }));
+    ...(owner ? { owner } : {}), ...(mark ? { ingressMark: mark } : {}) }));
   const runtime = { adapters: [adapter], effectContext: () => ({}), validation: 'none',
     readContext: { now: () => clock.t, configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) },
     now: () => clock.t, monotonicNow: () => clock.mono, bootId: () => bootId, ownerLossTeardownMs: 300, ownerLossLocalCloseMs: 30 };
@@ -97,7 +113,7 @@ async function controller(t, { kind = 'attached', ownerLease = false, owner, mar
     }
     await scratchHome.dispose();
   });
-  await until(async () => (await json(join(directory, 'state.json')).catch(() => null))?.phase, phase => phase === 'usable');
+  await until(async () => (await json(join(directory, 'state.json')).catch(() => null))?.phase, ready);
   // The controller's own view (not the host projection, which also needs a host identity this fixture does not have).
   const status = async () => (await controlAttached(directory, { type: 'status', handleId: id, generation: 1 })).view;
   return {
@@ -156,9 +172,11 @@ for (const [platform, jump] of [['linux', { wall: 3_600_000, mono: 10 }], ['darw
 }
 
 test('adoptRouteLease: a restarted owner keeps the route past the expiry; stop() hands it back to the expiry', async t => {
-  const c = await controller(t, { mark: 'ingress-mark-fixture' });
+  // The mark is read back from the field the route's start writes (`ingressMark`), so a reattached app gets it again.
+  const mark = randomBytes(32).toString('base64url');
+  const c = await controller(t, { mark });
   const lease = await adoptRouteLease({ home: c.home, handle: c.handle }, { heartbeatMs: 20, bootId: () => 'boot-a' });
-  assert.equal(lease.mark, 'ingress-mark-fixture');
+  assert.equal(lease.mark, mark);
   await c.awake(3 * EXPIRY_MS);
   assert.equal(c.settled(), false, 'adopted beats hold the lease');
   await lease.stop();
@@ -239,6 +257,39 @@ test('after a restart, close removes the route from its record: the controller r
   assert.equal((await attachedStatus({ home: c.home, handle: c.handle }, restarted)).state, 'released');
   // Close dropped the dead controller's record. Put it back so this test can stop the fixture controller it started.
   await writeFile(join(c.directory, 'control.json'), control, { mode: 0o600 });
+});
+
+test('after a restart, finishing cleanup decides the boot first and never asks the controller recorded on the earlier boot', async t => {
+  const c = await controller(t, { owner: 'fixture-owner' });
+  // Same boot: the controller is asked, and refuses, since it has recorded no removal.
+  await assert.rejects(finishCleanupController({ home: c.home, handle: c.handle }, { bootId: async () => 'boot-a' }), { code: 'cleanup_debt' });
+  // Another boot: the record alone decides; the live process holding the recorded PID is not asked.
+  await finishCleanupController({ home: c.home, handle: c.handle }, restarted);
+  assert.equal(c.settled(), false);
+  assert.equal((await c.status()).state, 'usable', 'the controller on its own boot was left alone');
+});
+
+test('a failed start that still owes cleanup stops serving and lets its controller exit, keeping the exact receipt for a later close', async t => {
+  // A session without the owner lease: before, only its lifetime (an hour here) would have ended its controller.
+  let removals = 0;
+  const c = await controller(t, { kind: 'session', verify: clock => ({ status: 'unverified', checkedAt: new Date(clock.t).toISOString() }),
+    remove: async () => { removals++; return { removed: false, debt: { message: 'The provider refused the removal' } }; },
+    ready: phase => phase === 'uncertain' });
+  const failed = await json(join(c.directory, 'state.json'));
+  assert.equal(failed.lastView.cleanup.state, 'unconfirmed');
+  assert.ok(failed.receipt, 'the exact receipt is recorded');
+  // The owner's start gives up and closes; the removal is refused again.
+  const closed = (await controlAttached(c.directory, { type: 'close', startFailed: true, handleId: c.handle.id, generation: 1 }, 2_000)).view;
+  assert.equal(closed.cleanup.state, 'unconfirmed');
+  assert.equal(closed.published, null);
+  await c.awake(EXPIRY_MS + 4 * STEP_MS);
+  const view = await bounded(c.run, 3_000, 'failed-start controller exit');
+  assert.equal(view.cleanup.state, 'unconfirmed', 'the controller exits without claiming the cleanup');
+  assert.equal(removals, 3, 'the failed start, the owner\'s close and one bounded retry on exit');
+  const record = await json(join(c.directory, 'state.json'));
+  assert.ok(record.receipt, 'a later close removes the route from this receipt');
+  assert.equal(record.lastView.cleanup.state, 'unconfirmed');
+  assert.equal(record.lastView.published, null);
 });
 
 test('after a restart, cleanup treats a helper recorded on the earlier boot as gone and never signals its PID', async t => {
