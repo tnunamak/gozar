@@ -4,7 +4,7 @@ import { defaultHome } from './default-home.mjs';
 import { gozarError } from './error-normalizer.mjs';
 
 import { createRouteApi } from './route-api.mjs';
-import { createForward, readExposure, mayTreatAsLocal } from './forward.mjs';
+import { createForward, readExposure, mayTreatAsLocal, classifyIngress } from './forward.mjs';
 
 // The route API: by requirement, never by provider. See route-contract.d.ts.
 const routes = createRouteApi();
@@ -43,6 +43,11 @@ export const plan = forward.plan;
 export const exposure = bindExposure(routes, undefined);
 /** True only for a request that came through no route while nothing of the app is exposed. */
 export { mayTreatAsLocal };
+/**
+ * `ingress(req)`: did this request reach the app through one of this process's routes? { through: 'route',
+ * routeKey } | { through: 'not-a-route' } | { through: 'unknown' }; 'unknown' when Gozar cannot tell.
+ */
+export const ingress = classifyIngress;
 export const { catalogRoutes, inspectLegacyRoute, ensureRoute, adoptRoute, routeStatus, closeRoute, suspendRoute, watchRoutes,
   getRoutePreferences, setRoutePreferences, runSetupAction, readSetupOperation, cancelSetupOperation, resolveClientAddress, listProviders, storeSecret, discardSecret,
   beginConfigurationDraft,commitConfigurationDraft,discardConfigurationDraft,discardEarlierConfigurationDraft,readConfigurationDraft,clearConfigurationInput,reviewRouteConsent,approveRouteConsent,listRoutes } = routes;

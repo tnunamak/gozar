@@ -12,6 +12,8 @@
 - **`exposure({ app, owner })` and `mayTreatAsLocal({ ingress, exposure })`.** An app can ask, from saved records alone, whether any of its routes may be reachable, and treat a request as local only when it did not come through a route and nothing is exposed.
 - **Ways: an app can list how it can be reached and let the person choose.** `plan({ app, port, needs, protection, owner })` lists the ways the app can be reached now, recommended first, with words, facts, the number of steps and what they ask, without changing anything; `plan.diagnostics` says why other ways are not offered. `forward.start({ way })` uses only the chosen way. An address the person runs themselves is offered as a way and used only when chosen; Gozar checks the HTTPS origin the person gives before anything acts.
 - **`needs` on `forward.start`.** An app can ask for a tailnet or local network address (`reach`), plain HTTP on a local network (`transport: 'http'`), or an address that does not change (`addressMayChange: false`). The snapshot's address says its reach and how it was checked.
+- **A route the app wants stays up.** A lost route is retried until it is back, keeping when the outage began. After the computer sleeps, or its clock or network changes, the route is proven again at once, and the snapshot's `down.cause` says `sleep`, `network` or `provider`. When an earlier route's removal cannot be confirmed after its provider dropped the address, it is shown as cleanup debt with Gozar's next step and removed in the background, without keeping the app's route down longer than the provider requires.
+- **`ingress(req)`** tells whether a request came through one of the app's routes; it answers `unknown` when Gozar cannot tell.
 
 ### Changed
 

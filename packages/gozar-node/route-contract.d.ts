@@ -737,7 +737,8 @@ export type RouteSnapshot = {
   step: RouteStep | null;
   progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
   down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'unknown'; retrying: boolean; words: string };
-  cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; next: null };
+  /** 'unconfirmed' with `next` while an earlier route's removal is unconfirmed after its provider withdrew it. */
+  cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; next: null | { words: string; retrying: boolean } };
   protection: RouteProtection;
   /** The operation id of the current start or rebuild, as a host's own origin acknowledgment receives it. */
   operationId: string | null;
@@ -847,6 +848,8 @@ export namespace plan {
 }
 /** From the persisted records alone, no live manager needed: may any route of this app (or `owner`) be reachable now. */
 export function exposure(request: { app: string; owner?: string }): Promise<RouteExposure>;
+/** Did this request reach the app through one of this process's routes? 'unknown' whenever Gozar cannot tell. */
+export function ingress(request: unknown): { through: 'route'; routeKey: string } | { through: 'not-a-route' } | { through: 'unknown' };
 /** True only for ingress 'not-a-route' (or `{ through: 'not-a-route' }`) with exposure 'none'. */
 export function mayTreatAsLocal(request: { ingress: 'route' | 'not-a-route' | 'unknown' | { through: string }; exposure: RouteExposure }): boolean;
 export function createGozar(options?: GozarOptions): import('./embedding-contract.js').HostEmbeddingMethods & {

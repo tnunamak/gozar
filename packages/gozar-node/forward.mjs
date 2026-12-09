@@ -49,8 +49,11 @@
 // before it is offered, and an answer must name the current step id, revision and run generation. A stepped
 // setup journals each effect before the SDK call, so a restart resumes the operation instead of cancelling
 // it, and an effect whose outcome cannot be read back becomes a 'wait' step that blocks any retry.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { networkInterfaces as osInterfaces } from 'node:os';
 import { isAbsolute } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import * as attachedRoute from './attached-route.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
@@ -58,6 +61,24 @@ import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } fr
 import { consentReview } from './consent-facts.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
+
+// Capabilities other modules add, each used only when present (feature checks, so this module stands alone):
+// a lease that keeps a session route tied to its owner across a restart, and the in-process ingress mark
+// registry that tells a request that came through a route from one that did not. An optional module is named by
+// URL: the package carries it only once the module that adds it ships.
+const optional = name => import(new URL(name, import.meta.url)).then(module => module, () => null);
+const adoptRouteLease = typeof attachedRoute.adoptRouteLease === 'function' ? attachedRoute.adoptRouteLease : null;
+const ingressRegistry = await optional('./ingress-registry.mjs').then(module =>
+  ['registerRouteMark', 'unregisterRouteMark', 'classifyRequest'].every(name => typeof module?.[name] === 'function') ? module : null);
+
+/**
+ * Did this request come through one of this process's routes? { through: 'route', routeKey } |
+ * { through: 'not-a-route' } | { through: 'unknown' }. 'unknown' whenever the registry is not available.
+ */
+export function classifyIngress(request) {
+  if (!ingressRegistry) return { through: 'unknown' };
+  try { return ingressRegistry.classifyRequest(request); } catch { return { through: 'unknown' }; }
+}
 
 const APP = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SESSION_LIFETIME_MS = 4 * 60 * 60 * 1000;
@@ -80,6 +101,10 @@ const CONSENT_REFUSALS = ['consent_mismatch', 'consent_unknown', 'consent_expire
 const GONE_STATES = new Set(['released', 'lost']);
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
+// The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
+// before Gozar treats it as a sleep or a clock change and proves the route again.
+const MONITOR_MS = 5000;
+const CLOCK_JUMP_MS = 3000;
 const EVENTS = ['change', 'down', 'back', 'action', 'halted'];
 const MANAGED_EVENTS = [...EVENTS, 'snapshot'];
 const PROTECTIONS = ['sign-in-required', 'open', 'unknown'];
@@ -91,7 +116,7 @@ const SECRET_STORE_DOWN = new Set(['secret_backend_locked', 'secret_backend_unav
 const digest24 = value => sha256(JSON.stringify(value)).slice(0, 24);
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup', 'step', 'owner', 'journal'];
+const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup', 'step', 'owner', 'journal', 'remnants'];
 const handleKey = handle => JSON.stringify([handle.kind, handle.id]);
 
 function deferred() {
@@ -230,7 +255,8 @@ function currentAddress(proof, { url, providerReach, canChange, needs = DEFAULT_
  */
 export function exposureOf(record, live) {
   if (!record) return 'none';
-  if (record.cleanup.certainty !== 'settled') return 'unknown';
+  // An earlier route whose removal is unconfirmed may still exist somewhere: nothing proves it is gone.
+  if (record.cleanup.certainty !== 'settled' || record.remnants?.length) return 'unknown';
   if (record.run.phase === 'stopped') return 'none';
   if (record.run.handle) return live ? 'published' : 'unknown';
   if (record.run.operationId) return live ? 'applying' : 'unknown';
@@ -310,12 +336,15 @@ function reconnectPolicy(reconnect) {
   return Object.freeze(policy);
 }
 
-export function createForward(api, { home, now = Date.now, reconnect } = {}) {
+export function createForward(api, { home, now = Date.now, reconnect, monotonicNow = () => performance.now(),
+    networkInterfaces = osInterfaces, pollMs = MONITOR_MS } = {}) {
   if (!api || typeof api !== 'object' || typeof api.catalogRoutes !== 'function')
     throw gozarError('invalid_input', 'createForward needs the configured Gozar route api');
   if (typeof home !== 'string' || !isAbsolute(home))
     throw gozarError('invalid_input', 'createForward needs an absolute managed home');
   const retry = reconnectPolicy(reconnect);
+  if (typeof monotonicNow !== 'function' || typeof networkInterfaces !== 'function' || !Number.isInteger(pollMs) || pollMs < 10)
+    throw gozarError('invalid_input', 'createForward needs monotonicNow and networkInterfaces functions and an integer pollMs >= 10');
 
   /**
    * forward({ app, port, policy, onAction }) resolves to ONE managed resource:
@@ -370,7 +399,7 @@ export function createForward(api, { home, now = Date.now, reconnect } = {}) {
   const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, owner: admitted.owner, needs: admitted.needs, way: admitted.way,
     ownerGiven: admitted.ownerGiven, adopt: admitted.adopt, protection: admitted.protection, routeId: admitted.routeId, target: `127.0.0.1:${admitted.port}`,
     policy: admitted.policy, onAction: admitted.onAction, state: openForwardState({ home, app: admitted.app }),
-    release: lease?.release ?? null, leasePath: lease?.leasePath ?? null, now, retry, managed });
+    release: lease?.release ?? null, leasePath: lease?.leasePath ?? null, now, retry, managed, monotonicNow, networkInterfaces, pollMs });
 
   async function forward(request) {
     if (arguments.length === 0) throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
@@ -450,7 +479,15 @@ function publicWay(way, saved, protection) {
 }
 
 class ManagedRun {
-  constructor({ api, home, app, owner, needs = DEFAULT_NEEDS, way = null, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false }) {
+  constructor({ api, home, app, owner, needs = DEFAULT_NEEDS, way = null, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false,
+    monotonicNow = () => performance.now(), networkInterfaces = osInterfaces, pollMs = MONITOR_MS }) {
+    this.monotonicNow = monotonicNow;
+    this.networkInterfaces = networkInterfaces;
+    this.pollMs = pollMs;
+    this.wake = null;            // ends the refresh loop's current pause: check now
+    this.causeHint = null;       // why the next outage happens, when the monitor saw it coming ('network')
+    this.routeLease = null;      // an adopted owner lease of a reattached session route, when available
+    this.mark = null;            // this route's ingress mark, in memory only (never persisted or shown)
     // needs: what the app needs from an address; way: a way the app or person chose (provider:kind), or null.
     Object.assign(this, { api, home, app, owner, needs, way, ownerGiven, adopt, protection, routeId, target, policy, onAction, state, now, retry, managed });
     this.leasePath = leasePath;
@@ -663,6 +700,8 @@ class ManagedRun {
       const view = await this.removeRoute(record.run.handle);
       if (view?.cleanup?.state !== 'confirmed') unconfirmed = true;
     }
+    // Earlier routes the provider already withdrew: tried once more; any left stay visible as debt.
+    if (record.remnants?.length) await this.settleRemnants();
     if (unconfirmed) throw await this.persistDebt(message);
     await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
       cleanup: { certainty: 'settled', debt: null } }));
@@ -923,7 +962,7 @@ class ManagedRun {
     if (!this.routeId && record?.run.handle?.kind === 'durable') this.routeId = record.run.handle.id;
     if (this.adopt && (!record || record.run.phase === 'stopped')) {
       const adopted = await this.adoptRoute(record);
-      if (adopted) return adopted;
+      if (adopted) return { ...adopted, reattached: true };
       record = await this.readRecord();
     }
     let seed;
@@ -933,7 +972,7 @@ class ManagedRun {
       seed = { id: record.run.id, generation: record.run.generation };
       if (record.run.handle) {
         const recovered = await this.qualifiedRecovery(record);
-        if (recovered) return recovered;
+        if (recovered) return { ...recovered, reattached: true };
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
         const removed = await this.removeRoute(record.run.handle);
         if (removed?.cleanup?.state !== 'confirmed') throw await this.persistDebt('The retained route of the previous run could not be removed');
@@ -953,6 +992,7 @@ class ManagedRun {
         return { ...content, run: { ...content.run, phase: 'starting' }, downSince: null, cleanup: { certainty: 'settled', debt: null } };
       return seedContent;
     });
+    if (this.managed) { try { await this.settleRemnants(); } catch { /* retried while the route is held */ } }
     // A setup the same run journalled continues where the person left it.
     const seeded = await this.readRecord();
     if (seeded?.run.setup && seeded.journal) await this.resumeSetup(seeded);
@@ -1371,6 +1411,11 @@ class ManagedRun {
     const request = { ...queryFor(kind, this), providerId: candidate.providerId, operationId,
       approval: { kind: 'route', consentFactsDigest: identity.factsDigest, candidateToken: candidate.candidateToken,
         disclosureRevision: identity.disclosureRevision } };
+    // A managed route gets a fresh ingress mark per allocation, and its session is tied to this app's lease.
+    const mark = this.managed && ingressRegistry ? randomBytes(32).toString('base64url') : null;
+    if (mark) request.ingress = { mark };
+    if (this.managed && adoptRouteLease && kind !== 'durable') request.ownerLease = true;
+    this.pendingMark = mark;
     let view;
     try { view = await (kind === 'durable' ? this.api.ensureRoute(request) : this.api.expose({ ...request, wait: 'verified' })); }
     catch (error) {
@@ -1430,14 +1475,41 @@ class ManagedRun {
     throw debt;
   }
 
-  async adoptPublication({ view, kind, candidate }) {
+  async adoptPublication({ view, kind, candidate, reattached = false, mark = reattached ? null : this.pendingMark ?? null }) {
+    this.pendingMark = null;
     this.handle = view.handle;
+    this.unregisterMark();
+    if (reattached && kind !== 'durable' && adoptRouteLease && this.managed) {
+      // The session route stays tied to this app across the restart; the lease returns the route's mark, if any.
+      try { this.routeLease = await adoptRouteLease({ home: this.home, handle: view.handle }); }
+      catch { this.routeLease = null; }
+      mark = this.routeLease?.mark ?? null;
+    }
+    this.registerMark(view.handle, mark);
     this.pub = { kind, provider: this.providerFacts(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
     this.setProof(proofOf(view));
     this.unproven = 0;
     await this.observeVerified(view.published, { force: true });
     this.startWatch();
+  }
+
+  registerMark(handle, mark) {
+    if (!ingressRegistry || typeof mark !== 'string' || !mark) return;
+    try { ingressRegistry.registerRouteMark({ routeKey: handleKey(handle), generation: handle.generation, mark }); this.mark = { handle, mark }; }
+    catch { this.mark = null; }
+  }
+
+  unregisterMark() {
+    if (!this.mark) return;
+    try { ingressRegistry?.unregisterRouteMark(handleKey(this.mark.handle)); } catch { /* the registry forgets it with the process */ }
+    this.mark = null;
+  }
+
+  async endRouteLease() {
+    const lease = this.routeLease;
+    this.routeLease = null;
+    try { await lease?.stop(); } catch { /* the controller's own lease expiry ends it */ }
   }
 
   /** The current proof; the snapshot is re-derived when it lapses, so 'on' ends at validUntil exactly. */
@@ -1562,7 +1634,11 @@ class ManagedRun {
       progress: stage ? { stage, words: STAGE_WORDS[stage] } : null,
       down: status === 'down' ? { since: this.downSince ?? this.halted?.downSince ?? this.proof?.validUntil ?? null, cause: this.downCause ?? 'unknown',
         retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : 'Not reachable right now. Gozar keeps trying.' } : null,
-      cleanup: { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none', next: null },
+      cleanup: record?.remnants?.length && !debt
+        ? { state: 'unconfirmed', next: { retrying: !this.stopped && !this.released,
+          words: this.stopped || this.released ? 'Removal of an earlier address that no longer answers is not confirmed. Gozar tries again the next time the route starts.'
+            : 'Removal of an earlier address that no longer answers is not confirmed. Gozar keeps trying.' } }
+        : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none', next: null },
       protection: this.protection,
       operationId: record?.run.operationId ?? null,
       error: this.failure,
@@ -1608,6 +1684,8 @@ class ManagedRun {
     const settled = (async () => { while (this.inflight.size) await Promise.all([...this.inflight]); })();
     await Promise.race([settled, new Promise(resolve => { timer = setTimeout(resolve, deadlineMs); timer.unref?.(); })]);
     clearTimeout(timer);
+    this.unregisterMark();
+    await this.endRouteLease();
     await this.releaseLease();
     this.touch();
     return this.snapshot();
@@ -1626,6 +1704,53 @@ class ManagedRun {
     this.watcher = { controller, done: this.watchLoop(this.handle, controller) };
     // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew.
     if (Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
+    if (this.managed) this.monitor = this.monitorLoop(this.handle, controller);
+  }
+
+  /** Non-internal interface addresses, as one comparable key; null when they cannot be read. */
+  interfacesKey() {
+    try {
+      return Object.entries(this.networkInterfaces() ?? {}).flatMap(([name, list]) => (list ?? []).filter(item => !item.internal)
+        .map(item => `${name}/${item.family}/${item.address}`)).sort().join(',');
+    } catch { return null; }
+  }
+
+  /**
+   * While the route is held: a wall clock that moved differently from the monotonic clock (the computer slept,
+   * or its clock was set) ends the proof taken before it, and the route is proven again at once; a change of
+   * this computer's network interfaces proves it again at once too.
+   */
+  async monitorLoop(handle, controller) {
+    const { signal } = controller;
+    let wall = this.at(), mono = this.monotonicNow(), interfaces = this.interfacesKey();
+    while (!signal.aborted && !this.closing && !this.stopped && this.handle === handle) {
+      await new Promise(resolve => {
+        const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+        const timer = setTimeout(done, this.pollMs);
+        timer.unref?.();
+        signal.addEventListener('abort', done, { once: true });
+      });
+      if (signal.aborted || this.closing || this.stopped || this.handle !== handle) return;
+      const nowWall = this.at(), nowMono = this.monotonicNow(), nowInterfaces = this.interfacesKey();
+      const jumped = Math.abs((nowWall - wall) - (nowMono - mono)) > CLOCK_JUMP_MS;
+      const moved = interfaces !== null && nowInterfaces !== null && nowInterfaces !== interfaces;
+      wall = nowWall; mono = nowMono; if (nowInterfaces !== null) interfaces = nowInterfaces;
+      if (jumped) {
+        // A proof taken before the jump says nothing about now.
+        try { await this.markDown('sleep'); } catch { /* the outage is recorded by the next observation */ }
+      } else if (moved) this.causeHint = 'network';
+      if (jumped || moved) await this.checkNow(handle, controller);
+    }
+  }
+
+  /** Prove the route now: wake the refresh loop, or ask for one fresh status when no loop runs. */
+  async checkNow(handle, controller) {
+    if (this.wake) return this.wake();
+    try {
+      const view = await this.api.routeStatus({ home: this.home, handle });
+      if (controller.signal.aborted || this.handle !== handle) return;
+      if (await this.observeView(view, 'snapshot') === 'lost') { controller.abort(); await this.reestablish(); }
+    } catch { /* the watch and the next tick observe again */ }
   }
 
   /**
@@ -1637,8 +1762,9 @@ class ManagedRun {
   async refreshLoop(handle, controller) {
     const { signal } = controller;
     const pause = ms => new Promise(resolve => {
-      const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+      const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); if (this.wake === done) this.wake = null; resolve(); };
       const timer = setTimeout(done, ms);
+      this.wake = done;
       signal.addEventListener('abort', done, { once: true });
     });
     const live = () => !signal.aborted && !this.closing && !this.stopped && this.handle === handle;
@@ -1647,6 +1773,7 @@ class ManagedRun {
       await pause(Number.isFinite(until) ? Math.max(REFRESH_FLOOR_MS, Math.floor((until - this.at()) / 2))
         : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1))));
       if (!live()) return;
+      if (this.record?.remnants?.length) { try { await this.settleRemnants(); } catch { /* retried next tick */ } }
       let view = null, lost = false;
       try { view = await this.api.routeStatus({ home: this.home, handle }); }
       catch (error) { lost = normalizeError(error).code === 'route_not_found'; }
@@ -1720,6 +1847,7 @@ class ManagedRun {
     this.lastOrigin = url;
     this.downSince = null;
     this.downCause = null;
+    this.causeHint = null;
     this.touch();
     if (changed) {
       const event = { oldOrigin, newOrigin: url, at };
@@ -1738,7 +1866,8 @@ class ManagedRun {
     this.currentUrl = null;
     const fresh = !(this.closing || this.stopped || this.downSince);
     const at = fresh ? this.iso() : null;
-    if (fresh) { this.downSince = at; this.downCause = cause; }
+    if (fresh) { this.downSince = at; this.downCause = this.causeHint && cause !== 'sleep' ? this.causeHint : cause; }
+    this.causeHint = null;
     if (this.proof) this.setProof(null); else this.touch();
     if (!fresh) return;
     await this.save(content => ({ ...content, downSince: at }));
@@ -1755,10 +1884,13 @@ class ManagedRun {
     this.coroutine = (async () => {
       try {
         await this.markDown();
+        this.unregisterMark();
+        await this.endRouteLease();
         await this.settleLost();
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           try {
+            if (this.managed) await this.settleRemnants();
             const found = await this.establish();
             this.checkFenced();
             await this.adoptPublication(found);
@@ -1767,9 +1899,11 @@ class ManagedRun {
             return;
           } catch (error) {
             const normalized = normalizeError(error);
-            if (this.closing || NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts) throw normalized;
+            // A managed route the app still wants is retried until it is back; only the person's own stop ends it.
+            const exhausted = this.managed ? normalized.code === 'stopped_by_user' : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
+            if (this.closing || exhausted) throw normalized;
             await this.releaseSetup();  // a failed attempt settles its own setup operation before the next one
-            await this.nap(this.backoff(attempt));
+            await this.nap(this.backoff(Math.min(attempt, 30)));
           }
         }
       } catch (error) {
@@ -1792,13 +1926,46 @@ class ManagedRun {
         this.checkFenced();
         const removed = await this.removeRoute(handle);
         if (removed?.cleanup?.state === 'confirmed') break;
-        if (attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
-        await this.nap(this.backoff(attempt));
+        if (this.managed && await this.withdrawn(handle)) {
+          // The provider already withdrew this address (its check through the address failed): its removal is
+          // kept as visible debt, retried in the background, and a new route of this app may proceed.
+          await this.save(content => ({ ...content, remnants: [...(content.remnants ?? []).filter(item => handleKey(item.handle) !== handleKey(handle)),
+            { handle, provider: content.run.provider ?? null, since: this.iso() }].slice(-16) }));
+          break;
+        }
+        // A managed route keeps trying to remove the lost route; nothing new opens beside one that may still exist.
+        if (!this.managed && attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
+        await this.nap(this.backoff(Math.min(attempt, 30)));
       }
     }
     await this.save(content => ({ ...content, run: { ...content.run, handle: null, operationId: null, phase: 'starting' },
       cleanup: { certainty: 'settled', debt: null } }));
     this.handle = null;
+  }
+
+  /**
+   * Has the provider itself withdrawn this route's address? The evidence is a failed check through the address:
+   * the outage this run observed was the address failing its check, or a fresh status shows it unproven.
+   */
+  async withdrawn(handle) {
+    if (this.downCause === 'provider') return true;
+    try {
+      const view = await this.api.routeStatus({ home: this.home, handle });
+      return view?.verification?.status !== 'verified' && ['unverified', 'lost', 'uncertain', 'released'].includes(view?.state);
+    } catch { return false; }
+  }
+
+  /** Try once more to remove each earlier route kept as debt; a confirmed removal leaves the record. */
+  async settleRemnants() {
+    const remnants = (await this.readRecord())?.remnants ?? [];
+    for (const remnant of remnants) {
+      if (this.stopped) return;
+      let removed = null;
+      try { removed = await this.removeRoute(remnant.handle); } catch { removed = null; }
+      if (removed?.cleanup?.state !== 'confirmed') continue;
+      await this.save(content => ({ ...content, remnants: (content.remnants ?? []).filter(item => handleKey(item.handle) !== handleKey(remnant.handle)) }));
+      this.touch();
+    }
   }
 
   // --- UI descriptors: answer shape and disclosure facts, no bearer/digest plumbing ----------------
@@ -1871,6 +2038,8 @@ class ManagedRun {
     //    exact recovery refs and thrown. The lease is released either way: a close retry, or a later forward
     //    for this app, must be able to settle debt without this manager alive.
     this.touch();
+    this.unregisterMark();
+    await this.endRouteLease();
     try { await this.settleOwned('Cleanup of this managed run is unconfirmed'); }
     finally { clearTimeout(this.expiryTimer); await this.releaseLease(); this.touch(); }
   }

@@ -204,6 +204,21 @@ removal, opens a new one under the same approval, and turns `on` again only once
 address is proven (with a `change` event). Nothing can bridge that gap: the outage lasts from
 the drop until the new address is proven.
 
+While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
+until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. When
+the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
+proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
+is proven again at once too (`down.cause: 'network'` if that check fails). A lasting route is renewed in
+place by its provider. A session route cannot overlap its replacement on the same port, so a session
+that ends is replaced after it ends, not before.
+
+Only one route of an app is live at a time. When an earlier route's removal cannot be confirmed but its
+provider already withdrew its address (the check through it failed), that earlier route is kept as
+cleanup debt: `cleanup.state` is `'unconfirmed'` with `cleanup.next` saying what Gozar does next, the
+exposure is `'unknown'`, and Gozar keeps trying to remove it. Where the provider can open a new route
+beside it, the new route comes up at once; where it cannot (a session on the same port), the route
+comes back as soon as the earlier one is removed.
+
 A step has `kind` (`approve`, `value`, `secret`, `choice`, `open` or `wait`), `words`,
 `facts` and, for an approval, `reason`: `'first-time'`, `'changed'`, `'library-updated'`,
 `'approval-ended'` or `'unknown'`. Its `id` stays the same across restarts of the app, and
@@ -257,8 +272,11 @@ Two calls need no running route:
 
 ```js
 const exposure = await gozar.exposure({ app: 'faravan' });        // from the saved records alone
-const local = gozar.mayTreatAsLocal({ ingress, exposure });        // true only for 'not-a-route' with 'none'
+const local = gozar.mayTreatAsLocal({ ingress: gozar.ingress(req), exposure });   // true only for 'not-a-route' with 'none'
 ```
+
+`gozar.ingress(req)` says whether a request reached the app through one of its routes. It answers
+`{ through: 'unknown' }` whenever Gozar cannot tell, so an app never treats such a request as local.
 
 ## The same task without `forward`
 
