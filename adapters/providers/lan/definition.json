@@ -7,29 +7,29 @@
     "label": "Local network",
     "needs": "Needs a network address on this computer that other devices on the same network can reach. Traffic is not encrypted.",
     "person": {
-      "title": "Same Wi-Fi only",
-      "line": "Free. Your phone and computer need the same Wi-Fi.",
-      "sentenceName": "your Wi-Fi",
-      "reader": "Anyone on your Wi-Fi"
+      "title": "Your local network only",
+      "line": "Free. Your phone and computer need the same local network.",
+      "sentenceName": "your local network",
+      "reader": "Anyone on your local network"
     },
     "setupCopy": {
       "lan-setup": {
         "person": {
-          "title": "Set up your Wi-Fi address",
+          "title": "Set up your local network address",
           "obtainHelp": null,
           "fieldLabel": null
         }
       },
       "interface": {
         "person": {
-          "title": "Choose your Wi-Fi connection",
+          "title": "Choose your network connection",
           "obtainHelp": null,
-          "fieldLabel": "Wi-Fi connection"
+          "fieldLabel": "Network connection"
         }
       },
       "firewall": {
         "person": {
-          "title": "Allow devices on your Wi-Fi to connect",
+          "title": "Allow devices on your local network to connect",
           "obtainHelp": null,
           "fieldLabel": "Connection to allow"
         }
@@ -43,49 +43,49 @@
       },
       "observe-interface": {
         "person": {
-          "title": "Connect this computer to your Wi-Fi",
+          "title": "Connect this computer to your local network",
           "obtainHelp": null,
           "fieldLabel": null
         }
       },
       "read-lan-settings": {
         "person": {
-          "title": "Check the saved Wi-Fi settings",
+          "title": "Check the saved network settings",
           "obtainHelp": null,
           "fieldLabel": null
         }
       },
       "review-lan": {
         "person": {
-          "title": "Your Wi-Fi address changed",
+          "title": "Your local network address changed",
           "obtainHelp": null,
           "fieldLabel": null
         }
       },
       "verify-lan": {
         "person": {
-          "title": "Check from another device on your Wi-Fi",
-          "obtainHelp": "Open the address from a phone on the same Wi-Fi.",
+          "title": "Check from another device on your local network",
+          "obtainHelp": "Open the address from a phone on the same local network.",
           "fieldLabel": null
         }
       },
       "reconcile-lan": {
         "person": {
-          "title": "Finish stopping the Wi-Fi address",
+          "title": "Finish stopping the local network address",
           "obtainHelp": null,
           "fieldLabel": null
         }
       },
       "stop-lan": {
         "person": {
-          "title": "Stop the Wi-Fi address",
+          "title": "Stop the local network address",
           "obtainHelp": null,
           "fieldLabel": null
         }
       },
       "local-name": {
         "person": {
-          "title": "Choose an address for your Wi-Fi",
+          "title": "Choose an address for your local network",
           "obtainHelp": null,
           "fieldLabel": null
         }

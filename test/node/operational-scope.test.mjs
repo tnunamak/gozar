@@ -1,4 +1,5 @@
-// A retained route keeps its approval across registry revisions that change only words, and asks again for an operational change.
+// Regression cover for later changes: a retained route keeps its approval when a registry revision changes only words, and asks again for an operational change.
+// This copies the current checkout and edits it. It does not install an older release or reopen a route saved by one.
 // Each registry here is a real copy of the built-in adapters with its real registry identity.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

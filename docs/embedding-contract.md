@@ -46,8 +46,8 @@ can omit its person-facing copy.
 
 Words are not part of an approval. `person`, `portInAddress`, `portNote`, a fact's `label` and a setup
 action's `label`, `help`, `instructions`, placeholders and `obtainUrl` are for display;
-rewording them never asks for approval again, and a route approved before they existed
-stays verified. What an action acts on is a declared field and stays covered: `href`,
+rewording them does not ask for approval again. A route kept from an earlier version is
+asked once when it first meets this version. What an action acts on is a declared field and stays covered: `href`,
 `command`, `requires`, `connect`, `listen`, `uses`, `subject`, `record` and `valueRange`
 (see the CHANGELOG for the whole list). Show the words; do not parse them for the
 command, address or port. Read the fields.

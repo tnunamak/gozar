@@ -7,7 +7,7 @@
     "needs": "Needs the optional ngrok SDK, saved auth token.",
     "person": {
       "title": "ngrok network address",
-      "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. The connection stays encrypted until it reaches this computer.",
+      "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. Whether the connection stays encrypted on the way is not known.",
       "sentenceName": "ngrok",
       "reader": "ngrok"
     },

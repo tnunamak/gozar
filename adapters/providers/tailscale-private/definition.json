@@ -17,10 +17,10 @@
       }
     },
     "person": {
-      "title": "Tailscale · my devices only",
-      "line": "Only devices signed in to your Tailscale network can reach it.",
+      "title": "Tailscale · your Tailscale network",
+      "line": "Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
       "sentenceName": "Tailscale",
-      "reader": "Tailscale"
+      "reader": "Only this computer"
     },
     "setupCopy": {
       "tailscale-setup": {

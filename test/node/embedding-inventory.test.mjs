@@ -258,16 +258,16 @@ const approvedWayCopy = {
   "reader": "tunnl.gg"
  },
  "tailscale-private": {
-  "title": "Tailscale · my devices only",
-  "line": "Only devices signed in to your Tailscale network can reach it.",
+  "title": "Tailscale · your Tailscale network",
+  "line": "Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
   "sentenceName": "Tailscale",
-  "reader": "Tailscale"
+  "reader": "Only this computer"
  },
  "lan": {
-  "title": "Same Wi-Fi only",
-  "line": "Free. Your phone and computer need the same Wi-Fi.",
-  "sentenceName": "your Wi-Fi",
-  "reader": "Anyone on your Wi-Fi"
+  "title": "Your local network only",
+  "line": "Free. Your phone and computer need the same local network.",
+  "sentenceName": "your local network",
+  "reader": "Anyone on your local network"
  },
  "ngrok-tls-passthrough": {
   "title": "ngrok encrypted web address",
@@ -277,7 +277,7 @@ const approvedWayCopy = {
  },
  "ngrok-tcp-passthrough": {
   "title": "ngrok network address",
-  "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. The connection stays encrypted until it reaches this computer.",
+  "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. Whether the connection stays encrypted on the way is not known.",
   "sentenceName": "ngrok",
   "reader": "ngrok"
  }

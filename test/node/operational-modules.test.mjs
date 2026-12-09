@@ -24,6 +24,7 @@ async function modules(directory = 'providers') {
   return found;
 }
 
+// Raising `operationalRevision` when a module edit changes what a provider does is a manual rule for the author and reviewer. This test only catches an unpinned edit.
 test('every provider module matches the hash recorded when its operational revision was last decided', async () => {
   const current = await modules();
   if (process.env.PIN_OPERATIONAL_MODULES === '1') {
