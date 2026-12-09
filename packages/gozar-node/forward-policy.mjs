@@ -67,6 +67,10 @@
 import { gozarError } from './error-normalizer.mjs';
 
 const ACCOUNT_POLICIES = ['existing-only', 'allow-setup'];
+const REACHES = ['internet', 'tailnet', 'lan'];
+const TRANSPORTS = ['https', 'http'];
+/** What the app needs from an address when it says nothing: public internet reach over HTTPS. */
+export const DEFAULT_NEEDS = Object.freeze({ reach: 'internet', transport: 'https', addressMayChange: true });
 const LIFETIME_POLICIES = ['prefer-lasting', 'lasting', 'session'];
 const FORWARD_KINDS = ['durable', 'session', 'attached'];
 const bad = why => { throw gozarError('invalid_input', `Invalid forward policy request: ${why}`); };
@@ -83,9 +87,38 @@ function entryOf(item, index) {
   return { kind: typeof scoped === 'string' ? scoped : null, candidate: item };
 }
 
-/** Account standing from observed data only: the durable grant receipt, or the declared account-free mode. */
-function standingOf({ kind, candidate }) {
+/**
+ * The app's `needs`, validated: reach 'internet' | 'tailnet' | 'lan', transport 'https' | 'http' (plain HTTP
+ * only for 'lan'), and addressMayChange (false keeps only ways whose address is stable).
+ */
+export function forwardNeeds(needs) {
+  if (needs === undefined) return DEFAULT_NEEDS;
+  if (needs === null || typeof needs !== 'object' || Array.isArray(needs)) bad('needs must be an object');
+  for (const key of Object.keys(needs)) if (!['reach', 'transport', 'addressMayChange'].includes(key)) bad(`unknown needs field ${key}`);
+  const { reach = 'internet', transport = 'https', addressMayChange = true } = needs;
+  if (!REACHES.includes(reach)) bad('needs.reach must be internet, tailnet or lan');
+  if (!TRANSPORTS.includes(transport)) bad('needs.transport must be https or http');
+  if (transport === 'http' && reach !== 'lan') bad('needs.transport http is only for reach lan');
+  if (typeof addressMayChange !== 'boolean') bad('needs.addressMayChange must be a boolean');
+  return Object.freeze({ reach, transport, addressMayChange });
+}
+const defaultNeeds = needs => needs.reach === 'internet' && needs.transport === 'https' && needs.addressMayChange === true;
+
+/** A way: one provider in one route kind. Its id is what plan() lists and forward.start({ way }) takes. */
+export const wayId = (providerId, kind) => `${providerId}:${kind}`;
+export function parseWay(way) {
+  const match = typeof way === 'string' ? /^([a-z0-9][a-z0-9-]{0,63}):(durable|session|attached)$/.exec(way) : null;
+  if (!match) bad('way must be a way id from plan(), as provider:kind');
+  return { providerId: match[1], kind: match[2] };
+}
+
+/**
+ * Account standing from observed data only: the durable grant receipt, or the declared account-free mode.
+ * An address the owner runs (external-owned) has no third-party account; it is a way only when chosen.
+ */
+function standingOf({ kind, candidate }, chosen = false) {
   if (candidate.properties?.needsAccount === false) return 'account-free';
+  if (chosen && candidate.ownership === 'external-owned') return 'account-free';
   if (candidate.properties?.needsAccount === true && kind === 'durable' && candidate.ownership === 'gozar-owned' && candidate.eligible === true &&
       candidate.setup?.state === 'ready' && typeof candidate.candidateToken === 'string' && candidate.candidateToken) return 'existing';
   return 'unknown';
@@ -93,18 +126,40 @@ function standingOf({ kind, candidate }) {
 
 const usableNow = candidate => candidate.eligible === true && candidate.setup?.state === 'ready' &&
   typeof candidate.candidateToken === 'string' && candidate.candidateToken;
-const trafficKnown = candidate => { const t = candidate.properties?.traffic ?? {};
-  return typeof t.providerCanReadPayload === 'boolean' && ['endpoint', 'provider'].includes(t.tlsTermination); };
+const trafficKnown = (candidate, chosen = false) => { const t = candidate.properties?.traffic ?? {};
+  // The owner's own proxy is the only reader of an address the owner runs: known to the person who chose it.
+  if (chosen && candidate.ownership === 'external-owned') return true;
+  if (typeof t.providerCanReadPayload !== 'boolean') return false;
+  if (['endpoint', 'provider'].includes(t.tlsTermination)) return true;
+  // Plain LAN HTTP has no TLS termination; its named network reader is the disclosure.
+  return candidate.properties?.reach === 'lan' && candidate.properties?.transport === 'http' && t.tlsTermination === 'unknown' &&
+    Array.isArray(t.readers) && t.readers.length > 0 && t.readers.every(reader => typeof reader === 'string' && reader.trim()) &&
+    typeof t.evidenceRef === 'string' && t.evidenceRef.trim().length > 0;
+};
+const reachOk = (candidate, needs) => candidate.properties?.reach === needs.reach &&
+  (candidate.properties?.transport === 'https' || (needs.transport === 'http' && candidate.properties?.transport === 'http'));
+
+// An explicitly chosen owner-run address can ask for its origin before its reach is known.
+// This is only a setup offer; a ready route still has to match reach and transport.
+const pendingOwnerOrigin = (candidate, chosen, needs) => chosen &&
+  candidate.ownership === 'external-owned' && needs.reach === 'internet' &&
+  candidate.properties?.reach === 'unknown' && candidate.properties?.transport === 'https' &&
+  candidate.setup?.state === 'action-required' && Array.isArray(candidate.setup.actions) &&
+  candidate.setup.actions.length === 1 && !candidate.setup.actions[0]?.step &&
+  candidate.setup.actions[0]?.id === 'origin' && candidate.setup.actions[0].kind === 'provide-value' &&
+  candidate.setup.actions[0].valueFormat === 'https-origin';
 
 /** The observed facts that keep one entry from serving this policy. Closed vocabulary, fixed order. */
-function missingFacts({ kind, candidate, standing }, { accounts, lifetime }) {
+function missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetime, needs = DEFAULT_NEEDS }) {
   if (!FORWARD_KINDS.includes(kind)) return ['usage'];
   const available = candidate.availability?.[kind]?.state;
   if (available === 'detect-only') return ['detect-only'];
   if (available !== 'available') return ['usage'];
   const missing = [];
-  if (candidate.properties?.reach !== 'internet' || candidate.properties?.transport !== 'https') missing.push('public-internet-https');
-  if (!trafficKnown(candidate)) missing.push('traffic-readability');
+  if (!reachOk(candidate, needs) && !pendingOwnerOrigin(candidate, chosen, needs))
+    missing.push(defaultNeeds(needs) ? 'public-internet-https' : 'reach-transport');
+  if (!needs.addressMayChange && candidate.properties?.address?.stability !== 'stable') missing.push('stable address');
+  if (!trafficKnown(candidate, chosen)) missing.push('traffic-readability');
   if (standing === 'unknown' && accounts === 'existing-only') missing.push('account');
   if (!usableNow(candidate)) missing.push('ready route');
   if (kind !== 'durable' && lifetime === 'lasting') missing.push('lasting route');
@@ -113,9 +168,9 @@ function missingFacts({ kind, candidate, standing }, { accounts, lifetime }) {
 }
 
 /** Does this entry currently offer a real setup step this policy may return? */
-function actionable({ kind, candidate, standing }, { accounts, lifetime }) {
-  if (!FORWARD_KINDS.includes(kind) || missingFacts({ kind, candidate, standing }, { accounts, lifetime }).some(
-    fact => ['usage', 'detect-only', 'public-internet-https', 'traffic-readability', 'lasting route', 'session route'].includes(fact))) return false;
+function actionable({ kind, candidate, standing, chosen }, { accounts, lifetime, needs = DEFAULT_NEEDS }) {
+  if (!FORWARD_KINDS.includes(kind) || missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetime, needs }).some(
+    fact => ['usage', 'detect-only', 'public-internet-https', 'reach-transport', 'stable address', 'traffic-readability', 'lasting route', 'session route'].includes(fact))) return false;
   if (accounts === 'existing-only' && standing !== 'account-free') return false;
   return candidate.setup?.state === 'action-required' && Array.isArray(candidate.setup.actions) && candidate.setup.actions.length > 0;
 }
@@ -135,23 +190,61 @@ function policyChangesFor(entry, policy) {
 const byRank = (a, b) => (rankKey(a) - rankKey(b)) || a.index - b.index;
 const rankKey = ({ entry }) => Number.isSafeInteger(entry.candidate?.rank) && entry.candidate.rank > 0 ? entry.candidate.rank : Infinity;
 
-export function selectForwardCandidate({ candidates, policy = {} } = {}) {
-  if (arguments.length === 0 || arguments[0] === undefined) bad('a request object is required');
+/** The validated policy, interpreted once: the closed vocabulary of accounts and lifetime. */
+function policyOf(policy) {
   if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) bad('policy must be an object');
   for (const key of Object.keys(policy)) if (!['accounts', 'lifetime'].includes(key)) bad(`unknown policy field ${key}`);
   const accounts = policy.accounts ?? 'existing-only';
   const lifetime = policy.lifetime ?? 'prefer-lasting';
   if (!ACCOUNT_POLICIES.includes(accounts)) bad('accounts must be existing-only or allow-setup');
   if (!LIFETIME_POLICIES.includes(lifetime)) bad('lifetime must be prefer-lasting, lasting or session');
+  return { accounts, lifetime };
+}
+const tiersFor = lifetime => lifetime === 'session' ? [['session', 'attached']] : lifetime === 'lasting' ? [['durable']] : [['durable'], ['session', 'attached']];
+
+/**
+ * Every way these candidates offer under the policy and needs, recommended first: usable now (lasting before
+ * session under 'prefer-lasting', then catalog rank), then ways that offer real setup steps (fewest first).
+ * An address the owner runs is listed as a way (it is admitted only when chosen); every other entry is
+ * absent, with the observed facts that keep it out.
+ */
+export function forwardWays({ candidates, policy = {}, needs } = {}) {
+  const activePolicy = { ...policyOf(policy), needs: forwardNeeds(needs) };
+  if (!Array.isArray(candidates)) bad('candidates must be an array of catalog candidates or typed envelopes');
+  const tierOf = kind => tiersFor(activePolicy.lifetime).findIndex(kinds => kinds.includes(kind));
+  const ways = [], absent = [];
+  candidates.forEach((item, index) => {
+    const entry = entryOf(item, index);
+    entry.chosen = entry.candidate.ownership === 'external-owned';
+    entry.standing = standingOf(entry, entry.chosen);
+    const missing = missingFacts(entry, activePolicy);
+    if (missing.length === 0) ways.push({ ready: true, kind: entry.kind, candidate: entry.candidate, index });
+    else if (actionable(entry, activePolicy)) ways.push({ ready: false, kind: entry.kind, candidate: entry.candidate, index });
+    else absent.push({ provider: typeof entry.candidate.providerId === 'string' ? entry.candidate.providerId : null, kind: entry.kind, missing,
+      policyChanges: policyChangesFor(entry, activePolicy) });
+  });
+  const steps = way => way.ready ? 0 : way.candidate.setup.actions.length;
+  ways.sort((a, b) => (b.ready - a.ready) || (tierOf(a.kind) - tierOf(b.kind)) || (steps(a) - steps(b)) ||
+    (rankKey({ entry: a }) - rankKey({ entry: b })) || a.index - b.index);
+  return { ways, absent };
+}
+
+export function selectForwardCandidate({ candidates, policy = {}, needs, way } = {}) {
+  if (arguments.length === 0 || arguments[0] === undefined) bad('a request object is required');
+  const { accounts, lifetime } = policyOf(policy);
+  const activeNeeds = forwardNeeds(needs);
+  const chosenWay = way === undefined || way === null ? null : parseWay(way);
   if (!Array.isArray(candidates)) bad('candidates must be an array of catalog candidates or typed envelopes');
 
   const entries = candidates.map((item, index) => {
     const entry = entryOf(item, index);
-    entry.standing = standingOf(entry);
+    // A chosen way is the only entry considered; the person chose it, so an address they run is admitted.
+    entry.chosen = !!chosenWay && entry.kind === chosenWay.kind && entry.candidate.providerId === chosenWay.providerId;
+    entry.standing = standingOf(entry, entry.chosen);
     return { entry, index };
-  });
-  const activePolicy = { accounts, lifetime };
-  const tiers = lifetime === 'session' ? [['session', 'attached']] : lifetime === 'lasting' ? [['durable']] : [['durable'], ['session', 'attached']];
+  }).filter(({ entry }) => !chosenWay || entry.chosen);
+  const activePolicy = { accounts, lifetime, needs: activeNeeds };
+  const tiers = chosenWay ? [[chosenWay.kind]] : tiersFor(lifetime);
   const qualified = kinds => entries.filter(({ entry }) => kinds.includes(entry.kind) &&
     missingFacts(entry, activePolicy).length === 0).sort(byRank);
 
@@ -166,7 +259,9 @@ export function selectForwardCandidate({ candidates, policy = {} } = {}) {
       candidate: best.entry.candidate, action: best.entry.candidate.setup.actions[0] };
   }
   return { outcome: 'requirements_unsatisfied', code: 'requirements_unsatisfied',
-    message: 'No public HTTPS provider meets the requested account and address policy.', nextAction: null,
+    message: chosenWay ? `The chosen way ${wayId(chosenWay.providerId, chosenWay.kind)} cannot be used now.`
+      : defaultNeeds(activeNeeds) ? 'No public HTTPS provider meets the requested account and address policy.'
+      : 'No provider meets the requested reach, account and address policy.', nextAction: null,
     unmet: entries.map(({ entry }) => ({ provider: typeof entry.candidate.providerId === 'string' ? entry.candidate.providerId : null,
       kind: entry.kind, missing: missingFacts(entry, activePolicy), policyChanges: policyChangesFor(entry, activePolicy) })) };
 }

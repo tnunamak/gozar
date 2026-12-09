@@ -7,7 +7,8 @@ import {join} from 'node:path';
 import {createServiceVerifier} from '@tnunamak/gozar';
 import {createTestingGozar} from '@tnunamak/gozar/testing';
 import {scratch,query} from './route-schema-check.mjs';
-export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJournal=false,terminalInventory=false,transitionEvidence=false,removeWhileSuspended=false,terminalReplay=false,pendingReplay=false}={}){
+const expectedReach = {'tailscale-funnel':'internet','tailscale-private':'tailnet'};
+export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJournal=false,terminalInventory=false,transitionEvidence=false,removeWhileSuspended=false,terminalReplay=false,pendingReplay=false,onlyProvider}={}){
  let harness,app;t.after(async()=>{try{await harness?.close();}finally{if(app)await new Promise(resolve=>app.close(resolve));}});
  const home=await scratch(t),owner='durable-effects';
  const verifier=createServiceVerifier();app=http.createServer((req,res)=>{if(!verifier(req,res))res.end('app');});await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
@@ -42,16 +43,53 @@ export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJ
   }},
  ];
  harness=await createTestingGozar({effects});const api=harness.gozar;
- const choices=(await api.listProviders({home,owner,refresh:true})).providers.filter(p=>p.availability.durable.state==='available');assert.equal(choices.length,2);
+ const available=(await api.listProviders({home,owner,refresh:true})).providers.filter(p=>p.availability.durable.state==='available');
+ assert.equal(available.length,Object.keys(expectedReach).length);
+ assert.deepEqual(Object.fromEntries(available.map(p=>[p.providerId,p.reach])),expectedReach);
+ const choices=onlyProvider?available.filter(p=>p.providerId===onlyProvider):available;
  const terminalInventoryProviders=new Set(), lifecycleProviders=new Set();
  const lifecycleEvidence=transitionEvidence||removeWhileSuspended||terminalReplay;
  for(const [index,provider]of choices.entries()){
   const q=query({home,owner,providerId:provider.providerId,operationId:`durable-${index}`,target:`127.0.0.1:${app.address().port}`,usage:{kind:'durable',routeId:`fixture-${index}`},requirements:{reach:provider.reach,transport:'https',payloadAccess:'allow-provider',address:'stable',setup:'allow',protocols:[]}});
-  if(adoptExisting){config={...config,TCP:{...config.TCP,'443':{HTTPS:true}},Web:{'fixture.node.invalid:443':{Handlers:{'/':{Proxy:`http://${q.target}`}}}},AllowFunnel:{'fixture.node.invalid:443':true}};q.origin='https://fixture.node.invalid';q.intent='adopt';}
+  if(adoptExisting){config={...config,TCP:{...config.TCP,'443':{HTTPS:true}},Web:{'fixture.node.invalid:443':{Handlers:{'/':{Proxy:`http://${q.target}`}}}},
+    ...(provider.reach==='internet'?{AllowFunnel:{'fixture.node.invalid:443':true}}:{})};q.origin='https://fixture.node.invalid';q.intent='adopt';}
   const candidate=(await api.catalogRoutes(q)).candidates[0];assert.equal(candidate.eligible,true);assert.ok(candidate.candidateToken);
   const request={...q,approval:{kind:'route',candidateToken:candidate.candidateToken,disclosureRevision:candidate.disclosure.revision,consentFactsDigest:candidate.consentFactsDigest}};
-  if(adoptExisting){const route=await api.adoptRoute({...request,handover:{from:'fixture-owner',generation:1}});assert.equal(route.verification.status,'verified');assert.equal(route.verification.subject.target,q.target);assert.equal(route.operationId,q.operationId);assert.equal(writes,0,'adoption proves and claims without rewriting the provider rule');assert.equal((await api.closeRoute({home,handle:route.handle,mode:'remove'})).cleanup.state,'confirmed');assert.deepEqual(config,foreign);return;}
-  if(partialWrite){await assert.rejects(api.ensureRoute(request));const listed=await api.listRoutes({home,owner});assert.equal(listed.routes.length,1);assert.equal((await api.closeRoute({home,handle:listed.routes[0].handle,mode:'remove'})).cleanup.state,'confirmed');assert.deepEqual(config,foreign);return;}
+  if(adoptExisting||partialWrite){
+   let handle;
+   if(adoptExisting){
+    const route=await api.adoptRoute({...request,handover:{from:'fixture-owner',generation:1}});
+    assert.equal(route.verification.status,'verified');assert.equal(route.verification.subject.target,q.target);
+    assert.equal(route.operationId,q.operationId);
+    assert.equal(writes,0,'adoption proves and claims without rewriting the provider rule');
+    handle=route.handle;
+   }else{
+    await assert.rejects(api.ensureRoute(request));
+    const listed=await api.listRoutes({home,owner});assert.equal(listed.routes.length,1);
+    assert.equal(listed.routes[0].operationId,q.operationId);
+    assert.equal(writes,1,'the provider applied the write before returning an error');
+    handle=listed.routes[0].handle;
+   }
+   assert.deepEqual(handle,{kind:'durable',id:q.usage.routeId,generation:1});
+   const closed=await api.closeRoute({home,handle,mode:'remove'});
+   assert.deepEqual(closed.handle,handle);
+   assert.equal(closed.cleanup.state,'confirmed');assert.deepEqual(config,foreign);
+   const fresh=await createTestingGozar({effects});
+   try{
+    const afterClose=writes, {routes}=await fresh.gozar.listRoutes({home,owner});
+    if(adoptExisting)assert.ok(routes.every(row=>row.handle.id!==handle.id),'closed adoption leaves no owned inventory row');
+    else{
+     assert.equal(routes.length,1);
+     assert.deepEqual(routes[0].handle,handle);
+     assert.equal(routes[0].operationId,q.operationId);
+     assert.equal(routes[0].cleanup.state,'confirmed');
+     assert.equal(routes[0].published,null);
+    }
+    assert.equal(writes,afterClose,'fresh inventory performs no write');
+    assert.deepEqual(config,foreign);
+   }finally{await fresh.close();}
+   continue;
+  }
   if(pendingReplay){
    const replayRequest={...request,wait:'verified'};
    const requests=[];
@@ -233,17 +271,21 @@ export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJ
  }
  if(lifecycleEvidence){
   assert.equal(lifecycleProviders.size,2,'the added lifecycle witness must complete for two distinct providers');
-  assert.deepEqual(lifecycleProviders,new Set(choices.map(provider=>provider.providerId)));
+  assert.deepEqual(lifecycleProviders,new Set(Object.keys(expectedReach)));
  }
  if(terminalInventory){
   assert.equal(terminalInventoryProviders.size,2,'terminal inventory must complete for two distinct providers');
-  assert.deepEqual(terminalInventoryProviders,new Set(choices.map(provider=>provider.providerId)));
+  assert.deepEqual(terminalInventoryProviders,new Set(Object.keys(expectedReach)));
  }
  assert.ok(harness.events.some(e=>e.kind==='local-api'&&e.operation==='request'));
 }
 test('shipped durable modules parse source observations, conditionally write, prove and remove only their rule',t=>exercise(t));
-test('known partial durable write stays owned and can be recovered after a failed provider response',t=>exercise(t,{partialWrite:true}));
-test('public adoption binds current configuration and proof before claiming an existing rule',t=>exercise(t,{adoptExisting:true}));
+test('known partial durable writes leave exact terminal recovery evidence for both providers',async t=>{
+ for(const onlyProvider of Object.keys(expectedReach))await t.test(onlyProvider,sub=>exercise(sub,{partialWrite:true,onlyProvider}));
+});
+test('public adoption binds configuration, claims without rewriting and closes for both providers',async t=>{
+ for(const onlyProvider of Object.keys(expectedReach))await t.test(onlyProvider,sub=>exercise(sub,{adoptExisting:true,onlyProvider}));
+});
 test('fresh owned inventory keeps confirmed restored terminal evidence for both durable providers',t=>exercise(t,{terminalInventory:true}));
 test('suspend hides publication and resume proves the new generation for both durable providers',t=>exercise(t,{transitionEvidence:true}));
 test('explicit removal while suspended is terminal without further writes for both durable providers',t=>exercise(t,{removeWhileSuspended:true}));

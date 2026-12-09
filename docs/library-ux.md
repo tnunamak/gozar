@@ -2,14 +2,19 @@
 
 ## The experience to ship
 
-The app already owns its loopback listener and UI. Its request handler calls
-`createServiceVerifier()` first, as for [service routes](service-routes.md), so Gozar can prove
-that the published address reaches this app. The installed-package tests import and run
-these consumer lines unchanged:
+The app already owns its loopback listener and UI. Mount `createServiceVerifier()` before
+application routes if you use a durable Tailscale Funnel or Serve route, or your own HTTPS
+address (session or durable): those ways compare the app's challenge over loopback and over
+the published address. A Gozar-owned session or attached route proves through Gozar's own
+gate, so it doesn't need the app verifier. Mount it when leaving the choice to the default
+`forward.start` policy, which can choose a durable route. Neither proof adds authentication
+to your app. See [service routes](service-routes.md) for the verifier contract.
+
+The installed-package tests import and run these consumer lines unchanged:
 
 ```js
 import * as gozar from '@tnunamak/gozar';
-let route = await gozar.forward({ app: 'faravan', port, policy: { accounts: 'existing-only', lifetime: 'prefer-lasting' } });
+let route = await gozar.forward({ app: 'my-app', port, policy: { accounts: 'existing-only', lifetime: 'prefer-lasting' } });
 try {
   while (route.needsAction) route = await route.resume(await ui.show(route.needsAction));
   route.on('change', ({ oldOrigin, newOrigin, at }) => publishSignedAddress(newOrigin, { oldOrigin, at }));
@@ -106,8 +111,8 @@ through their configured factory, and a different scope for `forward`'s managed 
 
 ```js
 import { createGozar } from '@tnunamak/gozar';
-const gozar = createGozar({ forwardHome: '/var/lib/faravan/gozar', secretBackend, identity });
-const route = await gozar.forward({ app: 'faravan', port, onAction: ui.show });
+const gozar = createGozar({ forwardHome: '/var/lib/my-app/gozar', secretBackend, identity });
+const route = await gozar.forward({ app: 'my-app', port, onAction: ui.show });
 ```
 
 `forwardHome` is an absolute path. It moves only `forward`'s managed state; every
@@ -156,6 +161,207 @@ Gozar does neither. A verified recovery emits `back` and clears the current
 Assessment: 2026-11-26. The first consumer is an application exposing an existing
 loopback HTTP listener to public HTTPS clients. The application owns its listener;
 Gozar owns reachability, provider selection and the route lifecycle.
+
+## The managed route: `forward.start`
+
+`forward.start` takes the same request as `forward` (without `onAction`) and returns
+the managed route at once, before anything is selected or published. The app renders
+one plain-JSON status object and answers the exact step it displayed:
+
+```js
+import * as gozar from '@tnunamak/gozar';
+const route = gozar.forward.start({ app: 'my-app', port, owner: 'my-app', protection: 'sign-in-required' });
+route.on('snapshot', snapshot => ui.render(snapshot));
+ui.onAnswer((step, answer) => route.answer(step, answer));   // e.g. { approve: true } after the person confirms
+ui.onTurnOff(() => route.stop());
+process.on('SIGTERM', () => route.release({ deadlineMs: 5000 }));
+```
+
+`await gozar.forward(request)` keeps its 0.5 behaviour; both share the same managed record.
+
+The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`) has:
+
+| Field | Meaning |
+|---|---|
+| `version`, `app`, `revision` | The format (1), the app and a number that increases on every change |
+| `intent` | `'on'` while the app wants the route; `'off'` after `stop()` |
+| `status` | `'off'`, `'starting'`, `'needs-you'`, `'on'`, `'down'`, `'stopping'` or `'cleanup-unconfirmed'` |
+| `exposure` | Whether any route of this app may be reachable now: `'none'`, `'applying'`, `'published'` or `'unknown'` |
+| `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; the address is not offered past it. It is `null` for a lasting route or one that does not say |
+| `way` | The provider and route kind in use, or `null` |
+| `step` | The one step waiting for the person, or `null` |
+| `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |
+| `down` | Since when the route is down, whether Gozar is still retrying, and words to show |
+| `cleanup` | `'none'`, `'unconfirmed'` or `'confirmed'` |
+| `protection` | What guards the target, as the app stated it |
+| `operationId` | The operation id of the current start or rebuild, as the host's own origin acknowledgment receives it |
+| `error` | Why a start ended, with its typed code, or `null` |
+
+`status` is `'on'` exactly when `address` is set, and `address` is set only from a proof
+whose validity has not run out, for the reach the app asked for in `needs`:
+
+| `needs` | The proof that turns the route on |
+|---|---|
+| `reach: 'internet'` (the default) | A verified check of an HTTPS address on a public host, taken from a public vantage or through the public address from this device |
+| `reach: 'tailnet'` | A verified check of an HTTPS address from a tailnet provider; a route whose check did not run is not on |
+| `reach: 'lan'` | A verified check of an address on a local network host from a local network provider, over HTTPS, or over plain HTTP only when the app asked for `transport: 'http'`; a route whose check did not run is not on |
+
+An address that only this computer can open never turns the route on, whatever the reach, and
+neither does an address of another reach than the one asked for (a local network address when the
+app asked for `'internet'`, say). While the app holds the route, Gozar keeps that proof current:
+before the proof runs out it checks the route again through its address. A provider can drop an address without warning while its own process
+keeps running; the address then fails that check. The route is `down` from the first failed
+check. Gozar records `down.cause: 'provider'` when the first outage observation is a typed
+`unverified` route status, unless it already has a specific cause such as a network outage.
+A failed check or ended watch without that status can leave the cause `'unknown'`; a later
+observation doesn't rewrite the first cause. After two failed proof checks Gozar normally
+removes the route, confirms removal and opens a replacement under the same approval. It
+turns `on` only once the replacement is proven.
+
+While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
+until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. When
+the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
+proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
+is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
+or while every check fails on the network, the route is `down` with `down.cause: 'network'`; Gozar
+removes and opens nothing then, and proves the route again when the network is back. After the computer
+restarts, a session route from before the restart ended with it: the next start does not wait for it or
+take it back. It asks the library to remove it, which finishes the removal from the saved record, and opens
+a new route as soon as that removal is confirmed. When the library still reports cleanup it could not
+confirm (the provider's own settings for the route, or the release of the configuration the route held), a
+restart does not settle it: the cleanup stays owed and nothing new opens beside it. A lasting route is renewed in
+place by its provider. A session route cannot overlap its replacement on the same port, so a session
+that ends is replaced after it ends, not before.
+
+Only one route of an app is live at a time. A route whose removal is not confirmed may still be live,
+so nothing new opens beside it: `cleanup.state` is `'unconfirmed'` with `cleanup.next` saying what Gozar
+does next, and Gozar keeps trying to remove it. The route comes back as soon as the earlier one is
+removed.
+
+`stop()` is final. Gozar saves the stop before it waits on or removes anything: a route request or a
+setup step still on its way to the provider when the person stops is never taken as the route coming
+on; a route that lands then is removed, and `exposure` is `'none'` only once nothing is left. Just before
+each call to a provider, Gozar reads the saved record again and makes the call only if the route is not
+stopping and its approval is still the one the call is made under. If the app exits while stopping,
+`gozar.settle({ app })` finishes the stop, even with the route turned off, and resolves with the
+snapshot; it also retries any removal that is not yet confirmed. `forward.start` settles first by itself.
+
+An app that exited with `release()` left its route on. If its deadline passed during allocation, a new manager
+gets `busy` until the first manager finishes recording the result; it does not open another address.
+To turn it off without starting it again (the person
+switched it off while the app was closed, say), call `gozar.settle({ app, owner, intent: 'off' })`: Gozar saves
+the stop, removes the route and resolves once the removal is confirmed, with `intent: 'off'`, `status: 'off'` and
+`cleanup.state: 'confirmed'`, or with `cleanup.state: 'unconfirmed'` and the `cleanup_debt` error. The route stays
+off: nothing turns it on again until the app calls `forward.start`, which then begins a new run under the saved
+approval. While a live process manages the route, `settle` rejects with `busy`; that process stops it with `stop()`.
+
+`settle` answers within `deadlineMs` (default 60000, at most 600000), plus at most one second. The deadline
+covers everything settle does: taking the app's lock (which never waits; a live process is refused at once with
+`busy`), reading the saved record and its owner, and the provider calls. When any of them has not answered by
+then, Gozar takes at most one more second to save the stop as unconfirmed cleanup, and resolves with
+`status: 'cleanup-unconfirmed'`, the `cleanup_debt` error and `cleanup.next` saying how the removal is retried:
+the next `settle` or `forward.start` tries it again **when that stop was saved**. When the stop could not be saved,
+the snapshot reports `status: 'cleanup-unconfirmed'`, `exposure: 'unknown'` and `cleanup_debt`. Call `settle` again,
+not `forward.start`: without a saved stop, there is no persistent off intent. After the deadline and margin,
+the expired settlement cannot save a new result. Returning the app's lock is also bounded by that margin;
+if the lock write is stalled it may finish after the answer. With `intent: 'off'`, a failure to read the initial
+saved record before the deadline still rejects with its own error and says the stop was not saved.
+
+`settle` acts for the owner the route was started with. Without `owner`, it reads the owner from the saved
+record; an `owner` that differs from the saved one is refused with `route_conflict`.
+
+A route left on by one release of Gozar can be removed by a later release, in the same boot, even when its
+approval changed and it cannot be taken over: removal rests on the configuration that release saved for exactly
+that route in this home, under the same registry lineage. A registry of another lineage, or of none, cannot
+remove it; the route then stays as unconfirmed cleanup until its own lineage removes it.
+
+A step has `kind` (`approve`, `value`, `secret`, `choice`, `open` or `wait`), `words`,
+`facts` and, for an approval, `reason`: `'first-time'`, `'changed'`, `'library-updated'`,
+`'approval-ended'` or `'unknown'`. Its `id` stays the same across restarts of the app, and
+its `revision` changes whenever its content changes. `answer` acts only on the step shown
+now; any other id, revision or generation rejects with `step_changed`, and `error.step` is
+the current step to render. A `wait` step means Gozar cannot yet read back whether an
+approved setup step took effect; it retries nothing meanwhile and clears by itself. When
+the secret store is locked, a secret step comes back with `blocked: 'secret-store-unavailable'`
+and nothing is saved. Gozar saves a step before it shows it, and saves what a setup step will
+do before it runs, so a restarted app continues the same setup step instead of starting over,
+and never repeats a setup step it cannot prove did not run.
+
+A setup step shows, before it is approved, every value it will act on: after the provider's facts come rows with
+`source: 'action'` and ids `action.<field>` for its command (one row, quoted as a shell takes it), the programs it
+needs, the host and port it connects to, the address it listens on, the permissions and requests it uses, the thing
+it acts on and what it changes on this computer. Its `link` is the page it opens and its `options` the values on
+offer. These are exactly the values its approval covers, so the person approves what runs and nothing else.
+
+A route approval also carries `disclosures`, typed for an app to show: `reach`, `transport`, `tlsEndsAt` (where TLS
+ends: `'endpoint'`, `'provider'` or `'unknown'`), `readers` (`provider`: whether the provider can read the traffic,
+`null` when unknown; `others`; `metadata`), `cost` and `address` (`canChange` is false only for a stable address). They
+are read from the same consent data the approval digest covers, so a change to any of them asks again. Each way from
+`plan()` carries the same `disclosures`.
+
+An approval stays valid until something it covered changes: the provider, its disclosed facts,
+the account or grant, the library version or the stated `protection`. Time alone never ends it.
+
+`stop()` is the person turning the route off: it removes the route and resolves once removal
+is confirmed (or rejects with `cleanup_debt`). `release()` is the app shutting down: it keeps
+the intent (on) and any waiting step for the next start, and the app stops holding the route.
+Who holds the route after `release()` depends on its kind:
+
+- A session route that reaches the app through Gozar's gate is tied to the app by a lease. Its
+  controller keeps the route for a grace period of about 20 seconds of awake time after the app's
+  last beat, then removes it by itself, unless the next `forward.start` takes the lease back first.
+- A lasting route, and an address the person runs themselves, stay until `stop()` or
+  `settle({ app, intent: 'off' })`.
+
+Until a process manages the app again, `exposure` is `'unknown'`, because the saved record still
+names the route. The next `forward.start` takes the route back when it still qualifies, or confirms
+that it was removed; a removal it cannot confirm is shown as cleanup owed (`cleanup-unconfirmed`), and
+nothing new opens beside it. `settle({ app, intent: 'off' })` removes the route without starting it.
+
+`owner` makes the route use the provider settings and credentials the app saved under that
+owner (through the configuration calls), so the host does not admit a second owner for `forward`.
+`adopt: handle` takes an existing route of that owner into the managed record when it still
+qualifies; otherwise Gozar removes it, confirms the removal and asks for approval once with
+reason `'library-updated'`.
+
+### Ways, and what the app needs
+
+`needs` says what the app needs from an address: `reach` (`'internet'`, the default; `'tailnet'`; or
+`'lan'`), `transport` (`'https'`, the default, or `'http'`, only for `'lan'`) and `addressMayChange`
+(`false` keeps only ways whose address stays the same). The snapshot's `address.reach` and
+`address.check.vantage` say who can open the address and from where Gozar checked it; an address only
+this computer can open never counts.
+
+`plan` lists the ways the app can be reached now, recommended first, without starting, writing or
+asking anything. The app can show them and start the one the person picks:
+
+```js
+const ways = await gozar.plan({ app: 'my-app', port, needs: { addressMayChange: false } });
+// [{ id: 'tailscale-funnel:durable', words: { name, description, needs }, facts, steps: 1, asks: ['approve'],
+//    reach: 'internet', addressMayChange: false }, ...]
+const route = gozar.forward.start({ app: 'my-app', port, way: ways[0].id });
+const absent = await gozar.plan.diagnostics({ app: 'my-app', port });   // each way not offered, with its reasons
+```
+
+`steps` counts what the person does before the way is on; `asks` names the kinds of answer they give.
+A chosen `way` is the only one used. An address the person runs themselves is listed as a way and used
+only when chosen: it asks for the HTTPS origin (Gozar checks the format before anything acts), then shows
+its reach and how Gozar checks it before the approval.
+
+These calls need no running route:
+
+```js
+const settled = await gozar.settle({ app: 'my-app' });           // finish a stop cut short; starts nothing
+const exposure = await gozar.exposure({ app: 'my-app' });        // from the saved records alone
+const local = gozar.mayTreatAsLocal({ ingress: gozar.ingress(req), exposure });   // true only for 'not-a-route' with 'none'
+```
+
+`gozar.ingress(req)` says whether a request reached the app through one of its routes. It answers
+`{ through: 'unknown' }` whenever Gozar cannot tell, so an app never treats such a request as local:
+until Gozar has read the saved routes of every home this process uses (on the first route call, and
+again on each `exposure()`), while a start is in progress, and while any route without a mark may reach
+the app. The mark is provenance, not authentication; keep it and the `gozar-route` header out of logs,
+traces and responses. See [Telling routed requests apart](../README.md#telling-routed-requests-apart).
 
 ## The same task without `forward`
 
@@ -252,3 +458,12 @@ First build: correct the stale tunnl.gg account metadata and disclosures.
 Parallel prepaid surveys cover SDK entrypoints and the current orchestration
 gap. Their evidence determines the bounded API/lifecycle build rows; no provider
 promise, release or live deployment follows merely from this note.
+
+## Testing managed forward
+
+`createTestingGozar({ effects, forwardHome? })` from `@tnunamak/gozar/testing` returns a
+fixture API with `gozar.forward`, `gozar.plan`, `gozar.settle` and `gozar.exposure`. They
+use the harness's fixture route methods, not the ambient production API. Omit `forwardHome`
+for a temporary fixture home, or pass an absolute scratch path to simulate a restart.
+Stop any started routes before closing the harness. On successful close, the harness removes
+its own temporary home; it never removes one you supplied.

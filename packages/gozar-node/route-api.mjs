@@ -33,11 +33,22 @@ import {attachedCleanupReference,attachedRemovalEvidence,finishCleanupController
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
 import {validateSocketDirectory} from './runtime-sockets.mjs';
 import {catalogFactsFor} from './catalog-facts.mjs';
+import {checkIngressRequest,attachInventory,beginRouteStart,observeRouteView,inventoryChanged} from './ingress-registry.mjs';
+import {canonicalHome} from './service-state.mjs';
 
 const lazy = loader => { let loaded; return () => (loaded ??= loader()); };
 const engine = lazy(() => import('./durable-route.mjs'));
 const legacy = lazy(() => import('./legacy-import.mjs'));
 const runtime = lazy(() => import('./adapter-runtime.mjs'));
+
+// A route that reaches the app without Gozar's gate (durable, owner-run) cannot carry a mark: refused before anything is spent.
+function rejectIngress(request, message) {
+  if (request?.ingress !== undefined) throw gozarError('invalid_input', message);
+}
+// The request fields an owner-run route keeps in its saved record: what its consent review and binding read, and nothing else.
+// Order is kept, so a record saved earlier compares equal on replay.
+const SAVED_OWNER_FIELDS = new Set(['schemaVersion', 'home', 'owner', 'target', 'usage', 'requirements', 'intent', 'route', 'origin', 'providerId', 'operationId']);
+const savedOwnerRequest = request => Object.fromEntries(Object.entries(request).filter(([key]) => SAVED_OWNER_FIELDS.has(key)));
 
 export function createRouteApi(deps = {}) {
   const socketDirectory = validateSocketDirectory(deps.socketDirectory);
@@ -117,21 +128,70 @@ export function createRouteApi(deps = {}) {
    */
   function validateOwnerKeptEnsure(request) {
     if (!['durable', 'session'].includes(request.usage?.kind) || (request.intent !== undefined && request.intent !== 'create')) throw gozarError('invalid_input', 'An owner-run route is created with usage durable or session and intent create');
+    // Gozar does not run an owner-run address, so it cannot end it with the app: refuse the lease before the approval is spent.
+    if (request.ownerLease !== undefined && request.ownerLease !== false) throw gozarError('invalid_input', 'An owner-run route cannot hold an owner lease: its owner keeps it running, so it cannot end with the app');
+  }
+  /** Does this request's approval name a route its owner keeps? Looks at the grant, never at an id; nothing is spent. */
+  async function namesOwnerKept(request) {
+    if (typeof request?.approval?.candidateToken !== 'string' || typeof request.home !== 'string') return false;
+    let grant;
+    try { grant = await peekConsentGrant({ home: request.home, token: request.approval.candidateToken }); } catch { return false; }
+    const adapter = grant && (await adapters()).find(item => item.id === grant.adapterId);
+    return ownershipFor(adapter?.definition) === 'external-owned';
   }
   async function ownerKept(request) {
-    if (typeof request?.approval?.candidateToken !== 'string' || typeof request.home !== 'string') return undefined;
-    let grant;
-    try { grant = await peekConsentGrant({ home: request.home, token: request.approval.candidateToken }); } catch { return undefined; }
-    const adapter = grant && (await adapters()).find(item => item.id === grant.adapterId);
-    if (ownershipFor(adapter?.definition) !== 'external-owned') return undefined;
+    if (!await namesOwnerKept(request)) return undefined;
     validateOwnerKeptEnsure(request);
+    rejectIngress(request, 'An owner-run route reaches the app without the gate, so it cannot carry ingress');
     const redeemed = await redeemApproval(request, await shared(request));
     const service = deps.service?.addService ?? (await import('./service.mjs')).addService;
-    const {approval,wait,...query}=request;
     const { route } = await service({ origin: redeemed.plan.origin, target: request.target, home: redeemed.home,
       configurationRevision: redeemed.grant.configurationRevision,
-      embedding:{request:query,consentReview:redeemed.consentReview,operationId:request.operationId??null} });
+      embedding:{request:savedOwnerRequest(request),consentReview:redeemed.consentReview,operationId:request.operationId??null} });
     return projectExternal(route, { handle: { kind: 'external', id: route.origin, generation: route.generation } });
+  }
+
+  /** Every route the home's records hold for this owner (every owner when none is named), with retained cleanup evidence. */
+  async function listAll(request){
+    const context=await shared(request);
+    const base=await listRecordedRoutes(request,context),retained=await listCleanupReferences(request);
+    const key=handle=>JSON.stringify([handle.kind,handle.id,handle.generation]);
+    const views=new Map(base.routes.map(view=>[key(view.handle),view]));
+    for(const view of retained){
+      if([...views.values()].some(other=>other.handle.kind===view.handle.kind&&other.handle.id===view.handle.id&&other.handle.generation>view.handle.generation))continue;
+      const current=await cleanupReferenceRecord({...request,handle:view.handle},context);
+      if(!current)continue;
+      if(key(current.scope.handle)!==key(view.handle)||key(current.view.handle)!==key(view.handle))
+        throw gozarError('route_conflict','Cleanup observation belongs to another handle');
+      // Preparation is only fallback metadata; it cannot erase a live observation.
+      if(current.phase!=='prepared'||!views.has(key(view.handle)))views.set(key(view.handle),current.view);
+    }
+    return {routes:[...views.values()]};
+  }
+
+  // --- Ingress: every route this API starts, observes or closes is recorded for `ingress(req)` (ingress-registry.mjs) ---
+  const canonicalOf = async home => { try { return typeof home === 'string' ? await canonicalHome(home, false) : null; } catch { return null; } };
+  // Every route a home's saved records hold, whatever its owner: the inventory `ingress` is answered from.
+  const listEverything = async home => (await listAll({ home })).routes;
+  async function inventoryHome(request) {
+    const home = await canonicalOf(request?.home);
+    if (home) attachInventory(home, () => listEverything(home));
+    return home;
+  }
+  const observed = async (request, view, mark) => {
+    const home = await inventoryHome(request);
+    if (home && view) await observeRouteView(home, view, mark === undefined ? {} : { mark });
+    return view;
+  };
+  /** A route start: in flight until its outcome is recorded. A failure with no route view leaves the home to be read again. */
+  async function tracked(request, start, mark) {
+    const end = beginRouteStart();
+    try { return await observed(request, await start(), mark); }
+    catch (error) {
+      if (error?.route?.handle) await observed(request, error.route, mark).catch(() => {});
+      else { const home = await inventoryHome(request); if (home) inventoryChanged(home); }
+      throw error;
+    } finally { end(); }
   }
 
   async function withRouteGuidance(request, view, beforeClose) {
@@ -180,26 +240,35 @@ export function createRouteApi(deps = {}) {
     }
     return viewStatus(request,{adapters:await adapters(),...deps.view,...(observe&&observing()?{observe}:{})});
   },request);
-  const routeStatus = request => statusOf(request, false);
+  const routeStatus = async request => observed(request, await statusOf(request, false));
   // The watch's read (internal, not part of the public API): the same view, observed rather than proven when a host acknowledgment is declared.
-  const observeRoute = request => guard(async () => withRouteGuidance(request, await statusOf(request, true)));
+  const observeRoute = request => guard(async () => withRouteGuidance(request, await observed(request, await statusOf(request, true))));
 
   const api = {
-    catalogRoutes: query => guard(()=>verified(async () => buildCatalog(query, { ...await shared(query), profileHome: deps.profileHome,
-      pinnedAdapterId: async q => q.usage.kind === 'durable' ? (await engine()).durablePin({ home: q.home, routeId: q.usage.routeId }) : null }),query)),
+    catalogRoutes: query => guard(()=>verified(async () => (await inventoryHome(query), buildCatalog(query, { ...await shared(query), profileHome: deps.profileHome,
+      pinnedAdapterId: async q => q.usage.kind === 'durable' ? (await engine()).durablePin({ home: q.home, routeId: q.usage.routeId }) : null })),query)),
 
     inspectLegacyRoute: request => guard(async () => (await legacy()).inspectLegacyRoute(request)),
 
     // The loaded adapters go to every durable engine call as an optional second argument; an engine that does not use it ignores it.
-    ensureRoute: request => guard(async()=>withRouteGuidance(request,await withRouteOperation(request,{
-      ...await shared(request),status:routeStatus,progress:attachedReplayProgress,
-      prevalidate:async ({external})=>external?validateOwnerKeptEnsure(request):(await engine()).prevalidateDurableEnsure(request),
-      run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters() })).route),request)
-    }))),
-    adoptRoute: request => guard(() => verified(async () => durableView((await (await engine()).adoptRoute(request, { adapters: await adapters() })).route),request)),
+    ensureRoute: request => guard(async()=>{
+      rejectIngress(request, 'A durable or owner-run route reaches the app without the gate, so it cannot carry ingress');
+      return withRouteGuidance(request,await tracked(request,async()=>withRouteOperation(request,{
+        ...await shared(request),status:routeStatus,progress:attachedReplayProgress,
+        prevalidate:async ({external})=>external?validateOwnerKeptEnsure(request):(await engine()).prevalidateDurableEnsure(request),
+        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters() })).route),request)
+      })));
+    }),
+    adoptRoute: request => guard(async () => {
+      rejectIngress(request, 'A durable route reaches the app without the gate, so it cannot carry ingress');
+      return tracked(request, () => verified(async () => durableView((await (await engine()).adoptRoute(request, { adapters: await adapters() })).route),request));
+    }),
 
     /** A request with schemaVersion 1 is the route API; anything else is the legacy session call (handled by the caller). */
     expose: request => guard(async () => {
+      const mark = checkIngressRequest(request);
+      if (mark !== undefined && request?.usage?.kind === 'session' && await namesOwnerKept(request))
+        throw gozarError('invalid_input', 'An owner-run route reaches the app without the gate, so it cannot carry ingress');
       const options = { ...await shared(request), ...deps.expose };
       await preflightExpose(request, options);
       // Recheck the same executable registry snapshot that minted this factory's approval.
@@ -208,8 +277,9 @@ export function createRouteApi(deps = {}) {
         const current = await registryIdentity({ manifest: deps.manifest, root: deps.root }).catch(() => null);
         if (current !== options.registryId) throw gozarError('artifact_integrity_failed', 'The route registry content changed');
       }
-      if (request?.usage?.kind === 'attached') return withRouteGuidance(request,await withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,run:reservedHandle=>openAttachedRoute(request,{...options,reservedHandle})}));
-      if (request?.usage?.kind === 'session') return withRouteGuidance(request,await withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,run:async reservedHandle=>(await verified(()=>ownerKept(request),request))??openSessionRoute(request,{...options,reservedHandle})}));
+      if (request?.usage?.kind === 'attached') return withRouteGuidance(request,await tracked(request,()=>withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,run:reservedHandle=>openAttachedRoute(request,{...options,reservedHandle})}),mark));
+      if (request?.usage?.kind === 'session') return withRouteGuidance(request,await tracked(request,()=>withRouteOperation(request,{...options,status:routeStatus,progress:attachedReplayProgress,
+        prevalidate:async ({external})=>{if(external)validateOwnerKeptEnsure(request);},run:async reservedHandle=>(await verified(()=>ownerKept(request),request))??openSessionRoute(request,{...options,reservedHandle})}),mark));
       throw gozarError('invalid_input', "expose needs usage 'session' or 'attached'");
     }),
 
@@ -294,7 +364,8 @@ export function createRouteApi(deps = {}) {
           }
         }
         return recordOperationView({home:request.home,view,reference});
-      },request);
+      },request).catch(async error=>{if(error?.route?.handle)await observed(request,error.route).catch(()=>{});throw error;});
+      await observed(request,view);
       return withRouteGuidance(request,view,reference);
     }),
     suspendRoute: request => guard(() => verified(async () => viewSuspend(request, { adapters: await adapters(), ...deps.view }),request)),
@@ -313,20 +384,9 @@ export function createRouteApi(deps = {}) {
     cancelSetupOperation: request => guard(async () => cancelSetupOperation(request,await setupDeps(request))),
     listProviders: request => guard(()=>admitted(request,async admission=>inventory(request,await shared(request),admission))),
     listRoutes:request=>guard(async()=>{
-      const context=await shared(request);
-      const base=await listRecordedRoutes(request,context),retained=await listCleanupReferences(request);
-      const key=handle=>JSON.stringify([handle.kind,handle.id,handle.generation]);
-      const views=new Map(base.routes.map(view=>[key(view.handle),view]));
-      for(const view of retained){
-        if([...views.values()].some(other=>other.handle.kind===view.handle.kind&&other.handle.id===view.handle.id&&other.handle.generation>view.handle.generation))continue;
-        const current=await cleanupReferenceRecord({...request,handle:view.handle},context);
-        if(!current)continue;
-        if(key(current.scope.handle)!==key(view.handle)||key(current.view.handle)!==key(view.handle))
-          throw gozarError('route_conflict','Cleanup observation belongs to another handle');
-        // Preparation is only fallback metadata; it cannot erase a live observation.
-        if(current.phase!=='prepared'||!views.has(key(view.handle)))views.set(key(view.handle),current.view);
-      }
-      return {routes:[...views.values()]};
+      const listed=await listAll(request);
+      for(const view of listed.routes)await observed(request,view);
+      return listed;
     }),
     ...Object.fromEntries(['storeSecret','discardSecret','discardConfigurationDraft','adoptConfiguration','discardEarlierConfigurationDraft'].map(method=>[method,request=>guard(async()=>{const resolved=await services();const result=await resolved.embeddingServices[method](request);
       // A stored or discarded secret or draft changes what a scope offers: its retained detection is dropped.

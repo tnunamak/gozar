@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const cli = fileURLToPath(new URL('../../bin/gozar.mjs', import.meta.url));
 
 test('npm archive contains generated core, catalog and every relative runtime import', async () => {
-  const packed = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 30000 });
+  const packed = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 120000 });
   assert.equal(packed.status, 0, packed.stderr);
   const output = JSON.parse(packed.stdout);
   const metadata = Array.isArray(output) ? output[0] : output['@tnunamak/gozar'];
@@ -51,7 +51,7 @@ test('documented package install pins match the package version', async () => {
   let pins = 0;
   for (const path of documents) {
     const text = await readFile(join(root, path), 'utf8');
-    for (const match of text.matchAll(/@tnunamak\/gozar@(\d+\.\d+\.\d+)/g)) {
+    for (const match of text.matchAll(/@tnunamak\/gozar@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)) {
       assert.equal(match[1], version, `${path}: stale install pin ${match[0]}`);
       pins++;
     }

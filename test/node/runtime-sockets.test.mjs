@@ -55,7 +55,14 @@ test('short runtime socket foundation', unixOnly, async t => {
     const parent = await disposable(t);
     const deep = join(parent, 'é'.repeat(50));
     await mkdir(deep, { mode: 0o700 });
-    await assert.rejects(allocateRuntimeSocket(deep), /too long/);
+    await assert.rejects(allocateRuntimeSocket(deep), error => {
+      // The refusal says what to do: the numbers, a shorter socketDirectory or none, and that the home and TMPDIR do not matter.
+      assert.equal(error.code, 'invalid_input');
+      assert.match(error.message, /too long: its runtime socket path would be \d+ bytes, and the most a portable Unix socket path can be is 103\./);
+      assert.match(error.message, /Pass a socketDirectory of at most \d+ bytes to createGozar, or leave it unset to use \/tmp\./);
+      assert.match(error.message, /The Gozar home and TMPDIR do not affect this path\./);
+      return true;
+    });
     assert.deepEqual(await readdir(deep), []);
   });
 

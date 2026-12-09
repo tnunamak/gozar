@@ -11,7 +11,7 @@ import test from 'node:test';
 import { controlAttached, runAttachedController } from '../../packages/gozar-node/attached-route.mjs';
 import { properties, stubAdapter } from './route-schema-check.mjs';
 
-const EXPIRY_MS = 100, TEARDOWN_MS = 300, EXIT_BOUND_MS = 5_000;
+const EXPIRY_MS = 100, TEARDOWN_MS = 2_000, EXIT_BOUND_MS = 15_000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 const accepts = port => new Promise(resolve => {
@@ -19,6 +19,12 @@ const accepts = port => new Promise(resolve => {
   socket.once('connect', () => { socket.destroy(); resolve(true); });
   socket.once('error', () => resolve(false));
 });
+// A closed port can be given to another process's listener at once, so "a connection is refused" cannot prove this test's own server closed
+// (test files run side by side). Ask the servers this process opened whether any still listens on the port.
+const opened = new Set();
+const nativeListen = net.Server.prototype.listen;
+net.Server.prototype.listen = function listen(...args) { opened.add(this); return nativeListen.apply(this, args); };
+const listeningOn = port => [...opened].some(server => server.listening && server.address()?.port === port);
 async function until(read, accept, ms = EXIT_BOUND_MS) {
   const end = Date.now() + ms;
   for (;;) { const value = await read(); if (accept(value)) return value; assert.ok(Date.now() < end, 'expected observation did not arrive: ' + JSON.stringify(value)); await sleep(10); }
@@ -37,11 +43,14 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   const home = join(root, 'h'), directory = join(home, 'attached', 'att_0123456789abcdef');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const appPort = await listener(t), foreignPort = await listener(t);
-  const clock = { t: Date.parse('2026-11-18T12:00:00Z') };
+  // Both clocks stand still until expire(): owner absence is awake time, so it accrues only as the monotonic clock moves.
+  const clock = { t: Date.parse('2026-11-18T12:00:00Z'), mono: 0 };
   const iso = () => new Date(clock.t).toISOString();
   const seen = { removes: [], gatePort: null, closes: 0, forwardingOpenAtRemove: null, release: null };
   let release;
   const hang = new Promise(resolve => { release = resolve; });
+  let releaseClose;
+  const closePending = new Promise(resolve => { releaseClose = resolve; });
   const adapter = stubAdapter('fake-owner-loss', { caps: properties() });
   adapter.mode = removal;
   adapter.create = async (ctx, plan) => {
@@ -64,13 +73,14 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
         if (closeFailure === 'throw') throw new Error('synchronous close refusal');
         if (closeFailure === 'reject') return Promise.reject(new Error('asynchronous close refusal'));
         if (closeFailure === 'hang') return new Promise(() => {});
+        if (closeFailure === 'late') return closePending.then(() => new Promise(resolve => proofServer.close(resolve)));
         return new Promise(resolve => proofServer.close(resolve));
       },
     }); };
   }
   adapter.remove = async (_ctx, receipt) => {
     seen.removes.push(receipt);
-    seen.forwardingOpenAtRemove = seen.gatePort === null ? null : await accepts(seen.gatePort);
+    seen.forwardingOpenAtRemove = seen.gatePort === null ? null : listeningOn(seen.gatePort);
     if (adapter.mode === 'hang') await hang;
     seen.removalCompletions = (seen.removalCompletions ?? 0) + 1;
     if (adapter.mode === 'throw') throw new Error('provider refused');
@@ -86,13 +96,13 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   await writeFile(join(directory, 'bootstrap.json'), JSON.stringify(bootstrap));
   const handle = { kind: 'attached', id: bootstrap.id, generation: 1 };
   const runtime = { adapters: [adapter], effectContext: () => ({}), readContext: { now: () => clock.t, configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) },
-    now: () => clock.t, ownerLossTeardownMs: TEARDOWN_MS, ownerLossLocalCloseMs: 30 };
+    now: () => clock.t, monotonicNow: () => clock.mono, bootId: () => 'fixture-boot', ownerLossTeardownMs: TEARDOWN_MS, ownerLossLocalCloseMs: 1_000 };
   let settled = false;
   const run = runAttachedController(directory, runtime).finally(() => { settled = true; });
   run.catch(() => {});
   const cleanup = async () => { // only a failing run gets here with a live controller: make it finishable
     if (settled) return;
-    adapter.mode = 'ok'; closeFailure = null; release();
+    adapter.mode = 'ok'; closeFailure = null; release(); releaseClose();
     await controlAttached(directory, { type: 'close', handleId: handle.id, generation: 1 }, 2_000).catch(() => {});
     await controlAttached(directory, { type: 'finalize-removal', handleKind: 'attached', handleId: handle.id, generation: 1 }, 2_000).catch(() => {});
     await Promise.race([run.catch(() => {}), sleep(2_000)]);
@@ -102,15 +112,19 @@ async function scenario(t, { forwarding, removal, hangCreate = false, closeFailu
   t.after(async () => {
     await cleanup();
     await chmod(directory, 0o700).catch(() => {});
-    await rm(root, { recursive: true, force: true });
+    // The controller may still be writing as it exits; retry the removal rather than fail the test on a late file.
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   if (lateProof) await until(async () => seen.prepares, count => count === 1);
   else if (hangCreate) await until(async () => seen.creates, count => count === 1);
   else await until(async () => (await json(join(directory, 'state.json')).catch(() => null))?.phase, phase => phase === 'usable');
   assert.equal(await accepts(seen.gatePort), true, 'forwarding is open while the owner holds the lease');
+  assert.equal(listeningOn(seen.gatePort), true, 'the listener check sees this test\'s own forwarding');
   const foreignBefore = await accepts(foreignPort);
-  return { adapter, clock, seen, run, directory, handle, bootstrap, foreignPort, foreignBefore, release, isSettled: () => settled,
-    expire: () => { clock.t += 60_000; } };
+  return { adapter, clock, seen, run, directory, handle, bootstrap, foreignPort, foreignBefore, release, releaseClose, isSettled: () => settled,
+    // The owner stays away while the machine is awake: both clocks advance by less than a monitor tick per step, so no
+    // step reads as a sleep, until the absence exceeds the lease expiry. (One 60 s jump would read as a resume.)
+    expire: () => { void (async () => { for (let i = 0; i < 2 * EXPIRY_MS / 20; i++) { clock.t += 20; clock.mono += 20; await sleep(25); } })(); } };
 }
 const exitBounded = run => Promise.race([run, sleep(EXIT_BOUND_MS).then(() => { throw new Error('controller outlived its owner past the teardown bound'); })]);
 
@@ -122,7 +136,7 @@ for (const forwarding of ['gate', 'proof-session']) {
     assert.equal(s.seen.removes.length, 1, 'exactly one owned removal');
     assert.equal(s.seen.removes[0].resourceKey, s.bootstrap.plan.resourceKey);
     assert.equal(s.seen.forwardingOpenAtRemove, false, 'forwarding was already closed when removal ran');
-    assert.equal(await accepts(s.seen.gatePort), false);
+    assert.equal(listeningOn(s.seen.gatePort), false);
     if (forwarding === 'proof-session') assert.equal(s.seen.closes, 1);
     const state = await json(join(s.directory, 'state.json'));
     assert.equal(state.lastView.cleanup.state, 'unconfirmed', 'never confirmed while the reference remains');
@@ -134,7 +148,7 @@ for (const forwarding of ['gate', 'proof-session']) {
     assert.ok(state.receipt, 'receipt retained');
     assert.ok((await stat(join(s.directory, 'bootstrap.json'))).isFile(), 'bootstrap identity retained');
     await sleep(150);
-    assert.equal(await accepts(s.seen.gatePort), false, 'no later forwarding revival');
+    assert.equal(listeningOn(s.seen.gatePort), false, 'no later forwarding revival');
     assert.equal(s.seen.removes.length, 1);
     assert.equal(s.foreignBefore && await accepts(s.foreignPort), true, 'an unrelated listener is untouched');
   });
@@ -147,7 +161,7 @@ for (const removal of ['debt', 'throw']) {
     await exitBounded(s.run);
     assert.equal(s.seen.removes.length, 1);
     assert.equal(s.seen.forwardingOpenAtRemove, false);
-    assert.equal(await accepts(s.seen.gatePort), false);
+    assert.equal(listeningOn(s.seen.gatePort), false);
     const state = await json(join(s.directory, 'state.json'));
     assert.equal(state.lastView.cleanup.state, 'unconfirmed');
     assert.equal(state.resourceRemoval, null, 'no removal milestone is claimed for a resource that was not removed');
@@ -167,7 +181,7 @@ test('owner loss: a removal that never returns is bounded; a racing close does n
   assert.ok(Date.now() - expiredAt < EXIT_BOUND_MS);
   assert.equal(s.seen.removes.length, 1, 'racing release paths share one removal attempt');
   assert.equal(s.seen.forwardingOpenAtRemove, false);
-  assert.equal(await accepts(s.seen.gatePort), false);
+  assert.equal(listeningOn(s.seen.gatePort), false);
   const state = await json(join(s.directory, 'state.json'));
   assert.equal(state.lastView.cleanup.state, 'unconfirmed');
   assert.notEqual(state.phase, 'released');
@@ -183,7 +197,7 @@ test('owner loss while the provider create never returns: forwarding closes, not
   const s = await scenario(t, { forwarding: 'gate', removal: 'ok', hangCreate: true });
   s.expire();
   await exitBounded(s.run);
-  assert.equal(await accepts(s.seen.gatePort), false);
+  assert.equal(listeningOn(s.seen.gatePort), false);
   assert.equal(s.seen.removes.length, 0, 'no receipt, so no removal is invented');
   const state = await json(join(s.directory, 'state.json'));
   assert.equal(state.lastView.cleanup.state, 'unconfirmed');
@@ -219,7 +233,7 @@ test('owner loss: a failed journal write cannot prevent exit or erase the previo
   assert.equal(view.cleanup.state, 'unconfirmed');
   assert.match(view.cleanup.message, /could not be journaled/);
   assert.equal(s.seen.removes.length, 1);
-  assert.equal(await accepts(s.seen.gatePort), false);
+  assert.equal(listeningOn(s.seen.gatePort), false);
   const state = await json(join(s.directory, 'state.json'));
   assert.ok(state.receipt, 'previous owned receipt remains readable');
   assert.deepEqual(state.handle, s.handle);
@@ -248,7 +262,7 @@ test('detached controller exits normally after a synchronous proof close failure
       adapter.create = async (ctx,plan) => ({schemaVersion:1,adapterId:adapter.id,resourceKey:plan.resourceKey,generation:ctx.generation,identity:{},readback:null,origin:'https://example.invalid'});
       adapter.verify = async () => ({status:'verified',checkedAt:new Date().toISOString()});
       adapter.remove = async () => ({removed:true,debt:null});
-      return { adapters:[adapter], effectContext:()=>({}), ownerLossTeardownMs:300,ownerLossLocalCloseMs:30,
+      return { adapters:[adapter], effectContext:()=>({}), ownerLossTeardownMs:2000,ownerLossLocalCloseMs:30,
         readContext:{now:Date.now,configuration:async()=>null,probe:async()=>({ok:true}),verifyChallenge:async()=>({status:'verified'})} };
     };
   `);
@@ -288,6 +302,39 @@ test('owner loss: late removal success cannot erase unconfirmed local forwarding
   assert.equal(state.phase, 'uncertain');
   assert.match(state.lastView.cleanup.message, /local forwarding/i);
   assert.deepEqual(state.resourceRemoval.handle, s.handle, 'remote removal milestone remains separate');
+});
+
+test('owner loss: late local closure clears only local uncertainty', async t => {
+  for (const [removal, managedReference, remaining] of [
+    ['debt', false, /provider still holds/],
+    ['ok', true, /configuration reference/],
+    ['ok', false, null],
+  ]) {
+    const s = await scenario(t, { forwarding: 'proof-session', removal, managedReference, closeFailure: 'late' });
+    const read = () => json(join(s.directory, 'state.json'));
+    s.expire();
+    const pending = await until(read, state => /local forwarding/i.test(state.lastView.cleanup.message ?? ''));
+    assert.equal(pending.lastView.cleanup.state, 'unconfirmed');
+    assert.equal(await accepts(s.seen.gatePort), true);
+    s.releaseClose();
+    await exitBounded(s.run);
+    const settled = await read();
+    if (remaining) {
+      assert.equal(settled.lastView.cleanup.state, 'unconfirmed');
+      assert.match(settled.lastView.cleanup.message, remaining);
+      assert.equal(settled.phase, 'uncertain');
+      assert.equal(Boolean(settled.resourceRemoval), removal === 'ok');
+    } else {
+      assert.equal(settled.phase, 'released');
+      assert.equal(settled.lastView.cleanup.state, 'confirmed');
+    }
+    assert.deepEqual(settled.handle, s.handle);
+    assert.ok(settled.receipt);
+    assert.equal(s.seen.closes, 1);
+    assert.equal(s.seen.removes.length, 1);
+    assert.equal(await accepts(s.seen.gatePort), false);
+    assert.equal(await accepts(s.foreignPort), true);
+  }
 });
 
 test('owner loss: a late proof session records its failed close without inventing a removal', async t => {

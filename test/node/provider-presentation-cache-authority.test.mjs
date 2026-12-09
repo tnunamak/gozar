@@ -30,7 +30,7 @@ async function within(wait, label, ms = 2_000) {
 
 const publicCommitWithin = (work, label) => within(work, label, 5_000);
 
-async function fixture(t, { plainInput = false } = {}) {
+async function fixture(t, { plainInput = false, deferPassiveProbe = false } = {}) {
   const home = await scratch(t);
   let at = Date.parse('2026-11-20T00:00:00Z'), rev, setupCalls = 0, detections = 0, hold, readLatch;
   const subject = stubAdapter(ID);
@@ -75,6 +75,15 @@ async function fixture(t, { plainInput = false } = {}) {
   };
   const readContext = fakeReadContext({ home, now: () => at });
   const detection = createDetectionCache({ now: () => at, ttlMs: 1_000 });
+  let deferred;
+  if (deferPassiveProbe) {
+    const provider = detection.provider;
+    detection.provider = async request => {
+      const row = await provider(request);
+      if (!request.explicit) setImmediate(() => { deferred = request.detect(); });
+      return row;
+    };
+  }
   const deps = { adapters: [adapter], registryId, embeddingServices, readContext, platform: 'linux', detection };
   const request = { home, owner: OWNER };
   const api = createRouteApi({ ...deps, detectionCache: detection });
@@ -88,6 +97,7 @@ async function fixture(t, { plainInput = false } = {}) {
     } : {}),
     setClock: ms => { at += ms; },
     counts: () => ({ detections, setupCalls }),
+    deferred: () => deferred,
     fact: row => row.facts.find(fact => fact.id === 'fixture-observation'),
     holdNext() {
       hold = { entered: latch(), release: latch() };
@@ -103,31 +113,40 @@ async function fixture(t, { plainInput = false } = {}) {
 
 test('passive presentation is not a probe, even when cold or expired', async t => {
   const f = await fixture(t);
-  async function noProbe(read) {
-    const before = f.counts();
+  async function noProbe(fixture, read) {
+    const before = fixture.counts();
     const row = await read();
-    assert.deepEqual(f.counts(), before, 'passive presentation must run no probe or setup');
+    // A deferred probe queued by the read can enter after the response settles.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(fixture.counts(), before, 'passive presentation must run no probe or setup');
     return row;
   }
-  const cold = await noProbe(() => f.api());
+  const cold = await noProbe(f, () => f.api());
   assert.deepEqual(cold.detection, COLD);
   assert.equal(f.fact(cold)?.known, false, 'cold facts stay unknown');
   const live = await f.api(true);
   assert.equal(live.detection.fresh, true);
   assert.equal(f.fact(live)?.value, 'observation-1');
-  const warm = await noProbe(() => f.api());
+  const warm = await noProbe(f, () => f.api());
   assert.deepEqual(warm.detection, live.detection);
   assert.equal(warm.configuration.revision, live.configuration.revision);
   f.setClock(1_001);
-  const expired = await noProbe(() => f.api());
+  const expired = await noProbe(f, () => f.api());
   assert.deepEqual(expired.detection, { ...warm.detection, fresh: false });
   assert.equal(f.fact(expired)?.value, f.fact(warm)?.value);
   assert.deepEqual(f.counts(), { detections: 1, setupCalls: 0 });
 
-  // Causal negative: the same read invariant must reject a polling wrapper that
-  // changes only the authority to probe. No production source is modified.
-  await assert.rejects(noProbe(() => f.api(true)), /passive presentation must run no probe or setup/);
-  assert.deepEqual(f.counts(), { detections: 2, setupCalls: 0 });
+  // Mutation control: arm a deferred probe that starts after the poll returns.
+  const mutant = await fixture(t, { deferPassiveProbe: true });
+  const held = mutant.holdNext();
+  try {
+    await assert.rejects(noProbe(mutant, () => mutant.api()), /passive presentation must run no probe or setup/);
+    await within(held.entered.reached, 'deferred probe entered');
+  } finally {
+    held.release.open();
+    await mutant.deferred();
+  }
+  assert.deepEqual(mutant.counts(), { detections: 1, setupCalls: 0 });
 });
 
 test('simultaneous explicit public refreshes share one observation without setup', async t => {
@@ -249,6 +268,8 @@ test('a public text draft commit displaces an admitted refresh without serving o
   const displaced = await held;
   assert.deepEqual(displaced.detection, COLD);
   assert.equal(f.fact(displaced)?.known, false);
+  assert.equal(displaced.configuration.revision, committed.revision);
+  assert.equal(displaced.configuration.values[requirement.id], value);
   const next = await publicCommitWithin(poll(), 'poll after public commit');
   assert.equal(next.configuration.revision, committed.revision);
   assert.equal(next.configuration.values[requirement.id], value);

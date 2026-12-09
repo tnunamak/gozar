@@ -83,3 +83,26 @@ before `spawn/run` starts, and the parser accepts only the relay's own hostname
 pattern. The tunnl.gg parser takes the JSON event
 `{"event":"tunnel","url":"https://<label>.tunnl.gg"}`; any other hostname, such as a
 generic `https://fixture.lhr.life`, is refused and nothing stays owned.
+
+## A deterministic world for unit tests
+
+Create a fresh `createTestingWorld()` per test. `clock.now()` is the wall
+clock and `clock.monotonicNow()` is the elapsed clock; `advance(ms)` advances
+both, while `await sleep(ms)` advances wall time only. Neither waits on a host
+timer. `network.change(inventory)` replaces the Node-shaped interface inventory;
+`network.networkInterfaces()` reads an independent snapshot. The world's
+`effects` array supplies only `recipe/probe` with an interfaces recipe.
+
+Seed `providers` with a script per fixture ID. `provider.next(id)` consumes one
+synthetic `issue`, `rotate`, `exit` or `restart` event and returns a snapshot;
+`provider.read(id)` observes it without consuming an event. Restarts get a new
+simulated PID. `processTable.spawn()`, `exit(pid)` and `kill9(pid)` work only on
+the fixture's in-memory process table. Live children become visible orphans when
+their parent exits. These PIDs are **not** OS PIDs and must not be returned by a
+`spawn` effect, used with the runtime's owned-PID ledger, or passed to an OS
+API. Provider script origins are strings for assertions, not actual listeners.
+
+The scoped in-memory `secretBackend` implements the public `SecretBackend`
+shape and can be passed explicitly to `createTestingGozar` with synthetic bytes.
+Secrets stay in that world, and reads hand a temporary copy to the callback.
+There is no provider, disk or ambient process fallback from these helpers.

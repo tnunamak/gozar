@@ -6,10 +6,120 @@ Give a local service an HTTPS address a remote client can reach, or a private ro
 
 **Will it fit your app?** You need Linux or macOS with Node.js 22.13 or newer, a local service on a port you choose, and a client that reaches it over the internet, your tailnet or your LAN. Windows is not supported: every route answers `unsupported`. Gozar adds no authentication to your app.
 
-**Start with the built-in echo demo, or your own service.** Start the demo in one terminal:
+**When not to use Gozar:** If you only need the one provider you already use,
+its own library may be simpler. Use a different tool on Windows or when you need
+raw TCP or TLS rather than an HTTP service.
+
+## Use it from an app
 
 ```sh
-npx --package=@tnunamak/gozar@0.5.12 gozar demo-server --port 18765
+npm install @tnunamak/gozar@^0.6.0
+```
+
+`forward.start` returns the route at once. A person must approve the route; a
+restart can reuse an existing approval only while what they approved still
+matches. In a script or dev tool, you are that person. The example uses a fresh
+app name and won't open a route unless you say yes.
+
+Mount `createServiceVerifier()` before your application routes when you use a
+durable Tailscale Funnel or Serve route, or your own HTTPS address (session or
+durable). Gozar-owned session and attached routes prove through Gozar's own gate
+and don't need it. The default selection can choose a durable route, so this
+example mounts it. Gozar adds no authentication.
+
+Save this as `quick-start.mjs` and run it in an interactive terminal. It serves
+only a greeting and answers approval steps; the longer example below also
+handles choices and ordinary values. Neither example collects secrets.
+
+```js
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createInterface } from 'node:readline/promises';
+import { stdin, stdout } from 'node:process';
+import { createServiceVerifier, forward } from '@tnunamak/gozar';
+
+if (!stdin.isTTY || !stdout.isTTY) throw new Error('Run this example in an interactive terminal.');
+const verify = createServiceVerifier();
+const server = createServer((req, res) => {
+  if (!verify(req, res)) res.end('Hello from the local app.\n');
+});
+await new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(0, '127.0.0.1', resolve);
+});
+const terminal = createInterface({ input: stdin, output: stdout });
+const app = `gozar-example-${randomUUID()}`;
+const route = forward.start({ app, port: server.address().port });
+const interrupted = new AbortController();
+let shown = '', reported = '', closing = false, answering = false;
+
+function showStep(step) {
+  for (const word of [step.words.title, step.words.body, step.words.help]) if (word) console.log(word);
+  for (const fact of step.facts) console.log(`${fact.label}: ${fact.known === false ? 'unknown' : fact.value}`);
+}
+
+async function stop() {
+  if (closing) return;
+  closing = true;
+  interrupted.abort();
+  try { await route.stop(); }
+  catch { process.exitCode = 1; }
+  finally {
+    console.log('Cleanup:', route.snapshot().cleanup.state);
+    terminal.close();
+    server.close();
+  }
+}
+terminal.on('SIGINT', stop);
+terminal.on('close', stop);
+process.once('SIGINT', stop);
+async function showSnapshot(snapshot) {
+  const address = snapshot.status === 'on' ? snapshot.address?.url : '';
+  if (address && address !== reported) console.log('Verified address:', address);
+  reported = address;
+  if (closing) return;
+  if (snapshot.error) { console.error(snapshot.error.message); return stop(); }
+  if (answering) return;
+  const step = snapshot.step;
+  const key = step && `${step.id}:${step.revision}:${step.generation}`;
+  if (!step || key === shown) return;
+  shown = key;
+  showStep(step);
+  if (step.kind !== 'approve') {
+    console.log('This short example stops for setup. See examples/forward-start.mjs.');
+    return stop();
+  }
+  answering = true;
+  try {
+    const yes = await terminal.question('Approve this step? [y/N] ', { signal: interrupted.signal });
+    if (!closing) {
+      const approve = /^y(?:es)?$/i.test(yes.trim());
+      await route.answer(step, { approve });
+      if (!approve) await stop();
+    }
+  } catch (error) {
+    if (!closing) { console.error(error.message); await stop(); }
+  } finally {
+    answering = false;
+    if (!closing) void showSnapshot(route.snapshot());
+  }
+}
+route.on('snapshot', showSnapshot);
+```
+
+[Run `examples/forward-start.mjs`](examples/forward-start.mjs) for the terminal
+version with values and choices. Use Ctrl-C to stop it and check the cleanup
+state. To turn off a route while your app isn't running, import `settle` from
+`@tnunamak/gozar` and call `settle({ app, intent: 'off' })` with the app name
+the route was started with.
+[The library guide](docs/library-ux.md) covers snapshots, steps, `plan()` and `needs`.
+
+The rest of this page also covers the **lower-level route API** (`catalogRoutes`, `expose`, `ensureRoute`, `routeStatus`, `closeRoute`): use it when your app must run each step of the route contract itself. `await gozar.forward(request)` with an `onAction` callback is the **compatibility API** from 0.5; it shares the managed record with `forward.start`.
+
+**Try the lower-level route API with the built-in echo demo, or your own service.** Start the demo in one terminal:
+
+```sh
+npx --package=@tnunamak/gozar@0.6.0 gozar demo-server --port 18765
 ```
 
 Then, in a second terminal, run the [route example](#route-by-requirement) (replace `18765` with your own service's port). It asks the catalog for a route that meets the app's requirements (`reach: 'internet'`, `'tailnet'` or `'lan'`), shows the chosen provider's disclosure and the exact local target, and creates the route only after you approve it. Every provider, including the temporary localhost.run, tunnl.gg, LAN and Tailscale sessions, runs on the same session runtime. A provider that needs setup reports it in the catalog; it is never reported as unable to start. Only share an address once Gozar verifies it; the address can change or expire. **Gozar does not add authentication to your app.** The route checks do not test your app's sign-in or requests. For your own HTTPS address, you keep responsibility for the proxy, DNS, TLS and their cleanup.
@@ -23,13 +133,13 @@ Use Linux or macOS with Node.js 22.13 or newer. On any other platform, such as W
 For a one-off command, use the scoped package explicitly:
 
 ```sh
-npx --package=@tnunamak/gozar@0.5.12 gozar --help
+npx --package=@tnunamak/gozar@0.6.0 gozar --help
 ```
 
 For a project or an embedded integration:
 
 ```sh
-npm install @tnunamak/gozar@0.5.12
+npm install @tnunamak/gozar@^0.6.0
 ```
 
 The ngrok SDK is optional. To use the ngrok HTTPS edge, install it in your app with `npm install @ngrok/ngrok@1.7.0`; without it, Gozar reports the ngrok candidate as needing setup.
@@ -42,11 +152,11 @@ localhost.run needs OpenSSH. tunnl.gg needs `ssh`, `ssh-keygen`, and a registere
 
 ## Share a local service
 
-Start your service on port 3000 and request a session with the [route example](#route-by-requirement) or with `npx --package=@tnunamak/gozar@0.5.12 gozar expose --query-file FILE --approval-file FILE`. Review the displayed provider and exact local target before approving. localhost.run, tunnl.gg and the ngrok HTTPS edge terminate TLS and can read your traffic. Tailscale Funnel terminates TLS on this computer. Gozar allocates the route when its provider is ready, announces the exact address to the host, waits for acknowledgment if the host requires it, and checks that address before publishing it. Outside-client verification can require additional setup.
+Start your service on port 3000 and request a session with the [route example](#route-by-requirement) or with `npx --package=@tnunamak/gozar@0.6.0 gozar expose --query-file FILE --approval-file FILE`. Review the displayed provider and exact local target before approving. localhost.run, tunnl.gg and the ngrok HTTPS edge terminate TLS and can read your traffic. Tailscale Funnel terminates TLS on this computer. Gozar allocates the route when its provider is ready, announces the exact address to the host, waits for acknowledgment if the host requires it, and checks that address before publishing it. Outside-client verification can require additional setup.
 
 ```sh
-npx --package=@tnunamak/gozar@0.5.12 gozar status --port 3000
-npx --package=@tnunamak/gozar@0.5.12 gozar stop --port 3000
+npx --package=@tnunamak/gozar@0.6.0 gozar status --port 3000
+npx --package=@tnunamak/gozar@0.6.0 gozar stop --port 3000
 ```
 
 `status` lists every session, service route and durable route in the home, from fresh observation. `stop` closes the session recorded for that port, or reports cleanup it could not confirm. Sessions run in a background controller and default to 15 minutes; returning to the shell does not stop them. A provider can remove or rename an address earlier, especially the anonymous localhost.run relay, which can change its URL within minutes. Do not keep sharing a previous URL when status stops publishing it. A session recorded by an earlier Gozar version is shown as history; Gozar does not run an earlier controller. Closing it stops only what its journal proves, and anything else is reported as cleanup debt with a stop command.
@@ -76,18 +186,20 @@ First install the [service verification helper](docs/service-routes.md#service-c
 ```sh
 ORIGIN=https://service.example   # replace with your service's public HTTPS address
 TARGET=127.0.0.1:3000            # replace with the host and port your backend listens on
-npx --package=@tnunamak/gozar@0.5.12 gozar service add --origin "$ORIGIN" --target "$TARGET" --json
-npx --package=@tnunamak/gozar@0.5.12 gozar service status --origin "$ORIGIN" --json
-npx --package=@tnunamak/gozar@0.5.12 gozar service remove --origin "$ORIGIN" --json
+npx --package=@tnunamak/gozar@0.6.0 gozar service add --origin "$ORIGIN" --target "$TARGET" --json
+npx --package=@tnunamak/gozar@0.6.0 gozar service status --origin "$ORIGIN" --json
+npx --package=@tnunamak/gozar@0.6.0 gozar service remove --origin "$ORIGIN" --json
 ```
 
 Set `ORIGIN` and `TARGET` to your own values first; the sample origin is not a real service and fails verification. The target port must be the port your backend actually receives; the reverse proxy must preserve the public Host header. A saved record is not a passing verification result: read the returned status. Each status invocation probes afresh. Removing the record removes only Gozar metadata; your service, DNS and proxy continue running.
 
 ## Route by requirement
 
+This section uses the lower-level route API. An app that only needs its own service reachable can use [`forward.start`](#use-it-from-an-app) instead.
+
 An app that needs a route states what it needs and never names a provider. Gozar's catalog lists the providers that meet the requirements. The app shows the user the chosen candidate's disclosure and passes the approval back.
 
-The example below opens a 15-minute session route to the demo server from the top of this page, so start that first. Save it as `route-example.mjs` in a project with `@tnunamak/gozar@0.5.12` installed, and run `node route-example.mjs`. On its first run it prints the disclosure and creates the route only if you answer `y`; later runs recover that same logical request for inspection and exact cleanup, rather than making another route. For an address that survives restarts, use `ensureRoute` with `usage: { kind: 'durable', routeId }` instead of `expose`. The route-contract types are in `node_modules/@tnunamak/gozar/packages/gozar-node/route-contract.d.ts`, and the package exposes them to TypeScript through its `types` field.
+The example below opens a 15-minute session route to the demo server from the top of this page, so start that first. Save it as `route-example.mjs` in a project with `@tnunamak/gozar@0.6.0` installed, and run `node route-example.mjs`. On its first run it prints the disclosure and creates the route only if you answer `y`; later runs recover that same logical request for inspection and exact cleanup, rather than making another route. For an address that survives restarts, use `ensureRoute` with `usage: { kind: 'durable', routeId }` instead of `expose`. The route-contract types are in `node_modules/@tnunamak/gozar/packages/gozar-node/route-contract.d.ts`, and the package exposes them to TypeScript through its `types` field.
 
 ```js
 import { homedir } from 'node:os';
@@ -212,7 +324,7 @@ For a durable route, suspend before closing the local listener. This removes for
 | `routeStatus({ home, handle })` | Reads current state; a suspended route stays suspended. |
 | `closeRoute({ home, handle, mode: 'remove' })` | Releases the route and its reservation. A later creation needs approval. |
 
-The same requests run from the command line. Each command reads its request from files, prints one JSON envelope on stdout (`watch` prints one event per line) and writes progress to stderr. Files that hold an approval or a secret must be private (mode 0600). In the table, `gozar` stands for `npx --package=@tnunamak/gozar@0.5.12 gozar` (or a global install), and FILE, NAME, ACTION_ID, DIR, N and REF are your values.
+The same requests run from the command line. Each command reads its request from files, prints one JSON envelope on stdout (`watch` prints one event per line) and writes progress to stderr. Files that hold an approval or a secret must be private (mode 0600). In the table, `gozar` stands for `npx --package=@tnunamak/gozar@0.6.0 gozar` (or a global install), and FILE, NAME, ACTION_ID, DIR, N and REF are your values.
 
 | Command | What it does |
 | --- | --- |
@@ -238,7 +350,7 @@ Exit codes: `0` success; `2` requirements, setup or `unsupported`; `3` missing, 
 
 ## Embed Gozar in your app
 
-Use the JavaScript API below, or execute the route-contract commands with `--json`. A session is one `expose` call with a route request (`schemaVersion: 1`); there is no separate port-and-flags session form.
+Start with [`forward.start`](#use-it-from-an-app). The rest of this section is the lower-level route API: use the JavaScript API below, or execute the route-contract commands with `--json`. A session is one `expose` call with a route request (`schemaVersion: 1`); there is no separate port-and-flags session form.
 
 Detection never authorizes an exposure. If a user must choose a provider, confirm a firewall change or accept the exact service target, show that choice in your interface and pass the approval the catalog issued only after the user approves the selected route and exact target.
 
@@ -248,14 +360,14 @@ Use `routeStatus` to recheck a route and `closeRoute` (or `gozar stop --port N`)
 
 ### Which versions to accept
 
-Depend on `^0.5.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate or route already has. New providers and new optional fields ship as 0.5.x releases, so an app with `^0.5.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. The 0.5 line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
+For the 0.6.0 release, depend on `^0.6.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate, route or snapshot already has. New providers and new optional fields ship as 0.N.x releases, so an app with `^0.6.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. Apps that stay on the 0.5 line keep `^0.5.0`. Each 0.N line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
 
 ## JavaScript API
 
 Install into your Node.js 22.13+ project:
 
 ```sh
-npm install @tnunamak/gozar@0.5.12
+npm install @tnunamak/gozar@^0.6.0
 ```
 
 For a new embedding, use `createGozar({secretBackend?,hostCapabilities?,identity?})`.
@@ -376,7 +488,7 @@ retains the original proof time/expiry when safe reproof is unavailable.
 Start the echo server (`gozar demo-server --port 18765`) and expose it with the [route example](#route-by-requirement). Once Gozar verifies the route, connect an MCP client to its `/mcp` URL. The demo has no application authentication: call its `echo` tool with `{"echo":"hello"}`, and it returns your text and an instance nonce. To end the route:
 
 ```sh
-npx --package=@tnunamak/gozar@0.5.12 gozar stop --port 18765
+npx --package=@tnunamak/gozar@0.6.0 gozar stop --port 18765
 ```
 
 Press Ctrl+C to stop the demo server. The demo is not a safe template for a real service, because it has no authentication.
@@ -399,9 +511,41 @@ The localhost.run relay terminates TLS and can read requests and responses. Publ
 
 Route verification and application testing are different. A route check does not prove that every external client can connect, that a caller is authorized, or that an MCP client completed a tool call. Test your application's authentication and client flow separately.
 
-Temporary sessions forward requests to the selected loopback port and replace the request's Host header with `127.0.0.1:PORT`. If your app checks hostnames or generates public links and redirects, test that behavior before sharing it. This differs from a service route through your own proxy, where the backend must receive the expected public Host; see [service routes](docs/service-routes.md).
+Temporary sessions and attached routes forward requests to the selected loopback port through a local gate. The gate keeps the Host header the provider sent, so your app sees the public name, not `127.0.0.1:PORT`; if your app checks hostnames or generates public links and redirects, test that behavior before sharing it. Before it forwards a request, the gate removes `x-forwarded-for`, `forwarded`, `x-real-ip` and `x-forwarded-host`, and writes `x-forwarded-for` itself with the address of its own peer (the provider's local forwarder, not the end client). The package exports this description as data: `proxiedRequest`. For a service route through your own proxy, the backend must receive the expected public Host; see [service routes](docs/service-routes.md).
 
 Gozar cleans up resources it owns. Your own proxy and DNS remain your responsibility. If cleanup is pending, retry stopping the session and inspect the result before assuming the route is gone.
+
+### Telling routed requests apart
+
+The reachable surface is the whole port: a route publishes every path your app serves on that port, and the gate narrows nothing. Gozar adds no authentication, so your app still decides who may do what.
+
+To tell a request that came through one of your app's live routes from one that did not, give the route a mark: 32 random bytes, base64url, minted and kept by your app. Pass it to `expose` as `ingress: { mark }`, then ask about each request:
+
+```js
+import { expose, ingress } from '@tnunamak/gozar';
+const mark = crypto.randomBytes(32).toString('base64url'); // node:crypto
+await expose({ ...request, ingress: { mark } });
+// per request, in your server:
+ingress(req); // { through: 'route', routeKey } | { through: 'unknown' } | { through: 'not-a-route' }
+```
+
+The gate removes any `gozar-route` header the caller sent (in any case, however many times) and writes `gozar-route: <mark>` on every request it forwards for that route. Gozar keeps the mark in the controller's private bootstrap file (mode 0600) and in your app's memory. It does not put the mark in a route view, status, error, log, receipt or any other file under the Gozar home. Without `ingress`, routes behave as before. Only a route through Gozar's gate can carry a mark: `expose` and `ensureRoute` refuse `ingress` for a durable route or an address you run yourself, before the approval is used.
+
+`ingress(req)` gives one of three answers:
+
+- `{ through: 'route', routeKey }`: the request carries the mark of a route of this app that Gozar has not confirmed removed.
+- `{ through: 'not-a-route' }`: the request carries no such mark, and Gozar knows every route in the Gozar homes this process uses, and each one writes a mark.
+- `{ through: 'unknown' }`: anything else. Gozar answers `'unknown'` until it has read the saved routes of each home this process uses. It reads them on the first route call for that home and again on each `exposure()` call. It also answers `'unknown'` while a route start is in progress, while any route without a mark may still reach the app (a route started without `ingress`, a durable route, an address you run yourself, or a removal that is not confirmed), and when two records of one route disagree.
+
+The mark is provenance, not authentication:
+
+- It does not say who the caller is. It carries no user identity, and your app still decides who may do what.
+- A request without the mark is not proof that it came from this computer. `'not-a-route'` means only that no Gozar route your app knows of carried the request. A forwarding proxy, a port forward, a tunnel made with another tool or a route in another Gozar home can still deliver requests from elsewhere. If your app runs behind a forwarding proxy, every request arrives from that proxy. An app may treat a request as local only when `ingress(req)` is `'not-a-route'`, `exposure` is `'none'` (`mayTreatAsLocal` checks both), and the app's own listener is bound to loopback only.
+- The mark does not prove that the request came from outside this computer. The gate listens on a loopback port, so a process on this computer that connects to that port gets the mark like a request that arrived from the provider.
+
+Keep the mark secret. Do not write it, or the `gozar-route` header, to logs, traces, error reports or responses, and remove the header before your app forwards a request to another service. Anyone who learns the mark can send it straight to your app's port.
+
+Trust boundary: any process that runs as the same operating-system user can read the Gozar home, including the bootstrap file, and so can forge the header on a direct connection to your port. Other users and remote callers cannot read the mark, so they cannot send it to your port themselves.
 
 ## Session output
 
@@ -417,7 +561,7 @@ Registered service routes do not have Gozar session expiry, but their uptime dep
 
 ## Troubleshooting
 
-**Command not found:** For a local or one-shot npm install, use the full `npx --package=@tnunamak/gozar@0.5.12 gozar …` form shown throughout this README; a project-local install does not put `gozar` on your shell's PATH.
+**Command not found:** For a local or one-shot npm install, use the full `npx --package=@tnunamak/gozar@0.6.0 gozar …` form shown throughout this README; a project-local install does not put `gozar` on your shell's PATH.
 
 **Nothing eligible:** Ask the catalog (`gozar catalog --query-file FILE --json`). Fix missing tools, login, permission, interface or outside-network verification; a candidate in the catalog is not readiness.
 

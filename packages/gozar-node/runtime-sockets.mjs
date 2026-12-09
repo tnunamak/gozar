@@ -90,8 +90,12 @@ export async function allocateRuntimeSocket(directory){
  try{
   parent=configured??await realpath('/tmp');
   await checkParent(parent,uid);
-  if(!validSocketPath(join(parent,PREFIX+'XXXXXX',SOCKET_NAME)))
-   throw invalidRoot('socketDirectory is too long for a portable Unix socket path');
+  const longest=join(parent,PREFIX+'XXXXXX',SOCKET_NAME);
+  if(!validSocketPath(longest))
+   throw invalidRoot(`socketDirectory ${parent} is too long: its runtime socket path would be ${Buffer.byteLength(longest,'utf8')} bytes, `+
+    `and the most a portable Unix socket path can be is ${MAX_SOCKET_BYTES}. Pass a socketDirectory of at most `+
+    `${MAX_SOCKET_BYTES-Buffer.byteLength(longest,'utf8')+Buffer.byteLength(parent,'utf8')} bytes to createGozar, or leave it unset to use /tmp. `+
+    'The Gozar home and TMPDIR do not affect this path.');
  }catch(error){
   if(error.code==='invalid_input')throw error;
   throw invalidRoot('socketDirectory is not usable for a private runtime socket',error);

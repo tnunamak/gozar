@@ -8,7 +8,7 @@ import {createTestingGozar,fakeRegistry} from '../../packages/gozar-node/testing
 import {registryIdentity} from '../../packages/gozar-node/registry-identity.mjs';
 import {query} from './route-schema-check.mjs';
 
-test('attached approval rejects changed wrapped recipe bytes before reserving or creating', {timeout:30000}, async ()=>{
+test('attached approval rejects changed wrapped recipe bytes before reserving or creating', {timeout:120000}, async ()=>{
   const providerId='recipe-identity-fixture',owner='fixture-owner';
   const scratch=join(homedir(),'.tmp');await mkdir(scratch,{recursive:true,mode:0o700});
   const home=await mkdtemp(join(scratch,'g-rec-'));

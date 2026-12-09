@@ -44,7 +44,10 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
   const configuration=await embeddingServices.readConfiguration({home,owner:request.owner,providerId});
   const intent={registryId,providerId,configurationRevision:configuration.revision,scopeId:configuration.scopeId,usage:request.usage,
     owner:request.owner,target:request.target,origin:request.origin??null,requirements:request.requirements,route:request.route??null,intent:request.intent??'create',
-    consentFactsDigest:request.approval?.consentFactsDigest??grant?.consentFactsDigest??prior?.intent.consentFactsDigest??null};
+    consentFactsDigest:request.approval?.consentFactsDigest??grant?.consentFactsDigest??prior?.intent.consentFactsDigest??null,
+    // A marked start is a different intent from an unmarked one or one with another mark, so a replay cannot swap the mark a
+    // route's gate writes. Only a digest of the mark is kept here; the mark itself stays in the controller's bootstrap.
+    ...(request.ingress!==undefined?{ingress:hash('gozar-route-mark:'+String(request.ingress?.mark))}:{})};
   const intentDigest=canonicalDigest(intent);
   if(prior){if(prior.intentDigest!==intentDigest)throw gozarError('operation_conflict','This operationId already names a different route intent');return prior;}
   const origin=request.origin??grant?.origin??(prior?.view.handle.kind==='external'?prior.view.handle.id:null);
@@ -580,8 +583,12 @@ export async function cleanupReferenceRecord({home,owner,handle}={},runtime={}){
  if(!rows.length)return null;
  const row=rows.find(row=>sameHandle(row.scope.handle,handle));
  if(!row||owner!==undefined&&row.scope.owner!==owner)throw gozarError('route_conflict','Cleanup reference belongs to another handle or owner');
- const {cleanupRegistryMatches}=await import('./registry-lineage.mjs');
- if(runtime.registryId!==undefined&&!cleanupRegistryMatches(row.scope.registryId,runtime))throw gozarError('cleanup_debt','Cleanup registry no longer matches');
+ const {cleanupAdmitted}=await import('./registry-lineage.mjs');
+ // Once this library released the recorded use, that release is the record of its admission: the held use it proved is gone.
+ // The release follows a recorded address removal, so a record still prepared is admitted like any other.
+ const released=row.metadataReleased===true&&row.phase!=='prepared';
+ if(runtime.registryId!==undefined&&!released&&!await cleanupAdmitted(row.scope.registryId,row.scope,runtime))
+  throw gozarError('cleanup_debt','Cleanup registry no longer matches');
  return row;
 }
 export async function prepareCleanupReference(scope){

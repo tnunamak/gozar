@@ -495,9 +495,10 @@ test('live readiness delay is bounded by the same remaining deadline',{timeout:1
   const live={...ready,state:'creating',published:null,verification:{...ready.verification,status:'unverified'}};
   f.ledger.set(handle.id,live);return live;
  }});
- await assert.rejects(f.invoke({wait:'verified'},{startTimeoutMs:100,
+ const startTimeoutMs=3000; // long enough that a loaded machine still reaches the first status read before the deadline
+ await assert.rejects(f.invoke({wait:'verified'},{startTimeoutMs,
   status:async q=>{calls++;return f.status(q);},
-  replayWait:ms=>{assert.ok(ms>0&&ms<=100);delays++;return new Promise(()=>{});},
+  replayWait:ms=>{assert.ok(ms>0&&ms<=startTimeoutMs);delays++;return new Promise(()=>{});},
  }),error=>{
   assert.equal(error.code,'provider_unavailable');assert.deepEqual(error.route,first);return true;
  });

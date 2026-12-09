@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, chmod, readdir, lstat, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, chmod, readdir, lstat, readFile, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createGozar } from '@tnunamak/gozar';
 import { fakeRegistry, createTestingGozar } from '@tnunamak/gozar/testing';
 import { startEmbeddingBroker, connectEmbeddingBroker } from '../../packages/gozar-node/embedding-broker.mjs';
+import { resolveRuntimeSocket } from '../../packages/gozar-node/runtime-sockets.mjs';
 
 async function fixture() {
   const parent = join(homedir(), '.tmp');
@@ -109,6 +110,65 @@ test('createGozar refuses a noncanonical socket directory', () => {
   assert.throws(() => createGozar({ socketDirectory: 'relative/sockets' }), { code: 'invalid_input' });
 });
 
+test('confirmed route removal remains separate from broker endpoint retirement', async () => {
+  const f=await fixture();
+  let registry,api,route,brokerPath,moved,foreign,displaced=false;
+  const restore=async()=>{
+    if(foreign?.listening)await new Promise((resolve,reject)=>foreign.close(error=>error?reject(error):resolve()));
+    if(displaced){await rename(moved,brokerPath);displaced=false;}
+  };
+  try{
+    const providerId='broker-debt-'+randomUUID();
+    registry=await fakeRegistry({id:providerId,dir:join(f.home,'registry'),kinds:['attached'],
+      reach:'this-device',transport:'tcp',proofProtocol:'echo',setupActions:[]});
+    const socketDirectory=join(f.home,'sockets');
+    await mkdir(socketDirectory,{mode:0o700});
+    api=createGozar({manifest:registry.manifest,root:registry.root,socketDirectory});
+    const q=query(f);
+    const candidate=(await api.catalogRoutes(q)).candidates[0];
+    route=await api.expose({...q,operationId:randomUUID(),wait:'verified',approval:approval(candidate)});
+    const effects=async()=>(await readFile(join(registry.root,'providers',providerId,'events.jsonl'),'utf8'))
+      .trim().split('\n').map(line=>JSON.parse(line).event);
+    assert.equal(await socketPresent(route.origin),true);
+    const control=JSON.parse(await readFile(join(f.home,'attached',route.handle.id,'control.json'),'utf8'));
+    const controller=await resolveRuntimeSocket(control);
+    const alternate=(await readdir(socketDirectory)).map(name=>join(socketDirectory,name,'broker.sock'))
+      .filter(path=>path!==controller.path);
+    assert.equal(alternate.length,1);
+    [brokerPath]=alternate;
+    moved=brokerPath+'.owned';
+    await rename(brokerPath,moved);displaced=true;
+    foreign=net.createServer(socket=>socket.end('fixture replacement'));
+    await new Promise((resolve,reject)=>{foreign.once('error',reject);foreign.listen(brokerPath,resolve);});
+    const remove={home:f.home,handle:route.handle,mode:'remove'};
+    await assert.rejects(api.closeRoute(remove),{code:'cleanup_debt'});
+    assert.equal(await socketPresent(route.origin),false,'the owned route stopped forwarding');
+    const removalEffects=await effects();
+    assert.equal(removalEffects.filter(event=>event==='stop').length,1);
+    assert.equal(removalEffects.filter(event=>event==='cleanup').length,1);
+    const terminal=await api.routeStatus({home:f.home,handle:route.handle});
+    assert.equal(terminal.cleanup.state,'confirmed','the recorded route removal is already confirmed');
+    const response=await new Promise((resolve,reject)=>{
+      const socket=net.connect(brokerPath);
+      socket.setTimeout(2000,()=>socket.destroy(new Error('fixture replacement did not answer')));
+      socket.once('error',reject);socket.once('data',chunk=>{socket.destroy();resolve(chunk.toString());});
+    });
+    assert.equal(response,'fixture replacement');
+    await restore();
+    assert.equal((await api.closeRoute(remove)).cleanup.state,'confirmed');
+    await assert.rejects(lstat(brokerPath),{code:'ENOENT'});
+    assert.deepEqual(await effects(),removalEffects);
+    await appPresent(f.target);
+    route=null;
+  }finally{
+    try{await restore();}
+    finally{
+      try{if(route)await api.closeRoute({home:f.home,handle:route.handle,mode:'remove'});}
+      finally{try{await registry?.cleanup();}finally{await f.close();}}
+    }
+  }
+});
+
 // A stateful fake process boundary: its advertised HTTPS origin is relayed to
 // the real local gate. Proof bytes always originate at that gate, never here.
 function processEffects() {
@@ -172,7 +232,7 @@ async function freeConnectorPort(target) {
   }
 }
 
-async function configure(api, q, candidate) {
+async function configure(api, q, candidate, allocatePort = freeConnectorPort) {
   const providerId = candidate.providerId;
   // Draft CAS and every later read/mutation use the catalog's explicit owner.
   let draft = await api.beginConfigurationDraft({ home: q.home, owner: q.owner, providerId,
@@ -197,7 +257,7 @@ async function configure(api, q, candidate) {
     } else if (input.kind === 'text') {
       assert.equal(providerId, 'cloudflare-named', 'port answer belongs only to this conformance fixture');
       assert.equal(input.actionId, 'gate-port', 'only the declared connector-port input receives a port');
-      answer = { value: await freeConnectorPort(q.target) };
+      answer = { value: await allocatePort(q.target) };
     } else {
       assert.ok(['https-origin', 'domain'].includes(input.kind));
       answer = { value: input.kind === 'https-origin' ? 'https://fixture.example.invalid' : 'fixture.example.invalid' };
@@ -214,8 +274,14 @@ async function configure(api, q, candidate) {
     expectedConfigurationRevision: draft.configuration.revision });
 }
 
-test('shipped process adapter public proof uses exact supervisor and actual gate', async () => {
+test('shipped process adapter retries a clean port conflict and proves the new gate with the exact supervisor', async () => {
   const f = await fixture(), fx = processEffects();
+  const competitor = http.createServer((_req, res) => res.end('foreign-app-still-owned'));
+  await new Promise((resolve, reject) => {
+    competitor.once('error', reject); competitor.listen(0, '127.0.0.1', resolve);
+  });
+  const occupiedPort = String(competitor.address().port);
+  const occupiedTarget = '127.0.0.1:' + occupiedPort;
   let harness, route;
   try {
     const identity = { instanceId: randomUUID(), bootId: randomUUID() };
@@ -226,22 +292,43 @@ test('shipped process adapter public proof uses exact supervisor and actual gate
       requirements: { ...query(f).requirements, reach: 'internet', transport: 'https' } };
     let candidate = (await api.catalogRoutes(q)).candidates.find(row => row.providerId === q.providerId);
     assert.ok(candidate);
-    await configure(api, q, candidate);
-    candidate = (await api.catalogRoutes(q)).candidates.find(row => row.providerId === q.providerId);
-    // Public prerequisite metadata only: never include approval, config values or handles.
-    const premise = JSON.stringify({
-      setup: candidate?.setup?.state ?? 'candidate-missing',
-      unmet: candidate?.unmet?.map(row => ({ requirement: row.requirement, reasonCode: row.reasonCode })),
-      prerequisites: candidate?.prerequisites?.map(row => ({ id: row.id, state: row.state })),
-      inputs: candidate?.configuration?.inputRequirements?.map(row => ({ id: row.id, kind: row.kind, secret: !!row.secret })),
-    });
-    assert.equal(candidate?.setup?.state, 'ready', 'process fixture setup incomplete: ' + premise);
-    assert.equal(candidate?.unmet?.length, 0, 'process fixture requirements unmet: ' + premise);
-    assert.equal(typeof candidate?.candidateToken, 'string', 'ready fixture needs actual runtime approval: ' + premise);
-    assert.ok(candidate?.eligible);
-    route = await api.expose({ ...q, operationId: randomUUID(), wait: 'verified', approval: approval(candidate) });
+    const priorTokens = new Set(), ports = new Set();
+    let conflicts = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const port = attempt === 0 ? occupiedPort : await freeConnectorPort(q.target);
+      assert.ok(!ports.has(port), 'a retry selects a different port');
+      ports.add(port);
+      await configure(api, q, candidate, async () => port);
+      const appliedRevision = candidate.configuration.revision;
+      candidate = (await api.catalogRoutes(q)).candidates.find(row => row.providerId === q.providerId);
+      // Public prerequisite metadata only: never include approval, config values or handles.
+      const premise = JSON.stringify({
+        setup: candidate?.setup?.state ?? 'candidate-missing',
+        unmet: candidate?.unmet?.map(row => ({ requirement: row.requirement, reasonCode: row.reasonCode })),
+        prerequisites: candidate?.prerequisites?.map(row => ({ id: row.id, state: row.state })),
+        inputs: candidate?.configuration?.inputRequirements?.map(row => ({ id: row.id, kind: row.kind, secret: !!row.secret })),
+      });
+      assert.equal(candidate?.setup?.state, 'ready', 'process fixture setup incomplete: ' + premise);
+      assert.equal(candidate?.unmet?.length, 0, 'process fixture requirements unmet: ' + premise);
+      assert.equal(typeof candidate?.candidateToken, 'string', 'ready fixture needs actual runtime approval: ' + premise);
+      assert.ok(candidate?.eligible);
+      assert.notEqual(candidate.configuration.revision, appliedRevision);
+      assert.ok(!priorTokens.has(candidate.candidateToken), 'each attempt uses fresh approval');
+      priorTokens.add(candidate.candidateToken);
+      try {
+        route = await api.expose({ ...q, operationId: randomUUID(), wait: 'verified', approval: approval(candidate) });
+        break;
+      } catch (error) {
+        if (error.code !== 'provider_unavailable' || error.message !== 'Local connector port is already in use' ||
+            error.route?.cleanup.state !== 'confirmed' || attempt === 2) throw error;
+        assert.equal(fx.opened.length, 0, 'a confirmed bind refusal never began connector creation');
+        conflicts++;
+      }
+    }
+    assert.ok(conflicts >= 1, 'the occupied port caused a confirmed refusal');
     assertIdentity(route, identity, q.target);
     assert.ok(fx.opened.length > 0, 'actual process adapter requested an owned process');
+    for (const connector of fx.owned.values()) assert.notEqual(connector.target, occupiedTarget);
     for (const handle of fx.opened) assert.equal((await fx.read({ handle })).present, true);
     assert.equal((await api.closeRoute({ home: f.home, handle: route.handle, mode: 'remove' })).cleanup.state, 'confirmed');
     for (const handle of fx.opened) {
@@ -250,10 +337,18 @@ test('shipped process adapter public proof uses exact supervisor and actual gate
     }
     assert.equal(fx.owned.size, 0);
     await appPresent(f.target);
+    await appPresent(occupiedTarget);
     route = null;
   } finally {
     try { if (route) await harness.gozar.closeRoute({ home: f.home, handle: route.handle, mode: 'remove' }); }
-    finally { try { await harness?.close(); } finally { await f.close(); } }
+    finally {
+      try { await harness?.close(); }
+      finally {
+        competitor.closeAllConnections();
+        await new Promise(resolve => competitor.close(resolve));
+        await f.close();
+      }
+    }
   }
 });
 

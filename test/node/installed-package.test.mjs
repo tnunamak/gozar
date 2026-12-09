@@ -168,7 +168,7 @@ console.log(JSON.stringify({ inventory, fixtureInventory, authorityInventory, in
   // 0.4 adds the external-route consent review/approval and the service context the host API uses; they ship from the same module.
   assert.deepEqual(seen.serviceExports, ['addService', 'approveExternalConsent', 'cancelHandBack', 'confirmHandBack', 'createServiceVerifier', 'releaseRoute', 'removeService',
     'reviewExternalConsent', 'statusServices', 'withServiceContext']);
-  assert.deepEqual(seen.testingExports, ['createReadContext', 'createRouteApi', 'createTestingGozar', 'fakeReadContext', 'fakeRegistry', 'fakeRouteScenarios'], 'the testing export is in the archive and names its public helpers');
+  assert.deepEqual(seen.testingExports, ['createReadContext', 'createRouteApi', 'createTestingGozar', 'createTestingWorld', 'fakeReadContext', 'fakeRegistry', 'fakeRouteScenarios'], 'the testing export is in the archive and names its public helpers');
   assert.deepEqual(seen.fakeIds, ['fake-0a1b2c3d']);
   assert.deepEqual(seen.fakeEligible, [true], 'the fake provider is listed from the installed bytes');
   assert.equal(seen.types, './packages/gozar-node/route-contract.d.ts');
@@ -685,6 +685,13 @@ void gozar.forward({ app: 'faravan', port, onAction: () => true });
 export const notPublished: string = (await gozar.forward({ app: 'faravan', port, onAction: ui.show })).url;
 // @ts-expect-error forwardHome is a path.
 createGozar({ forwardHome: 5 });
+// Turning off a route the app left on, without starting it.
+export const turnedOff: Promise<gozar.RouteSnapshot> = gozar.settle({ app: 'faravan', owner: 'faravan', intent: 'off', deadlineMs: 5000 });
+// @ts-expect-error settle never turns a route on.
+void gozar.settle({ app: 'faravan', intent: 'on' });
+declare const shownStep: gozar.RouteStep;
+export const tlsEnds: 'endpoint' | 'provider' | 'unknown' | undefined = shownStep.disclosures?.tlsEndsAt;
+export const wayMayChange: boolean | undefined = (await gozar.plan({ app: 'faravan', port }))[0]?.disclosures?.address.canChange;
 
 // Wrong answers.
 declare const pending: gozar.ForwardRoute;

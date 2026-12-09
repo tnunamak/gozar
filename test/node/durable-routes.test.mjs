@@ -18,6 +18,7 @@ import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
 import { portHolders, reserveSession } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
+import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { assertShape } from './route-schema-check.mjs';
 import { startFakeLocalApi, forwardTarget } from './fake-localapi.mjs';
 
@@ -503,6 +504,30 @@ test('13. crash after the receipt, before verification: the next ensure verifies
   assert.equal(w.writes().length, 1);
 });
 
+test('a status publication write failure stays unverified and distinguishes retained rule debt', async t => {
+  const w = await world(t);
+  const port = w.app.address().port;
+  await close(w.app);
+  assert.equal((await w.ensure()).result.route.origin, null);
+  assert.ok((await w.record()).receipt);
+  const verifier = createServiceVerifier();
+  const app = http.createServer((req, res) => { if (!verifier(req, res)) res.end('app'); });
+  await listen(app, port);
+  t.after(() => close(app));
+
+  const writes = w.writes().length;
+  const { result } = await w.run('status', {}, { GOZAR_TEST_FAIL_PUBLICATION: '1' });
+  const [route] = result.routes;
+  assert.equal(route.state, 'unverified');
+  assert.equal(route.verification.status, 'unverified');
+  assert.equal(route.cleanupDebt?.reason, 'publication-write-unconfirmed');
+  assert.equal((await w.record()).origin, null);
+  assert.equal(w.writes().length, writes);
+  assert.equal((await w.run('status')).result.routes[0].state, 'usable');
+  assert.equal((await w.record()).origin, w.origin);
+  assert.equal(w.writes().length, writes);
+});
+
 test('14. release with a changed rule keeps cleanup debt and the record, and leaves the foreign rule untouched', async t => {
   const w = await world(t);
   await w.ensure();
@@ -531,7 +556,9 @@ test('15. release racing a late create or verification waits for it, then remove
   w.state.createDelayMs = 700;
   const minted = await w.mint();
   const ensuring = w.run('ensure', { ...minted.query, approval: minted.approval });
-  await new Promise(resolve => setTimeout(resolve, 300));
+  // Release only once the create request is in flight; a fixed pause is too short on a loaded runner.
+  for (const deadline = Date.now() + 10_000; !w.state.requests.some(request => request.method === 'POST') && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(w.state.requests.some(request => request.method === 'POST'), 'the create request reached the provider');
   const [created, released] = await Promise.all([ensuring, w.run('release', { routeId: 'coordinator' })]);
   // The release blocked on the reservation lock instead of failing busy, then saw the committed record.
   assert.equal(created.result.route.state, 'usable');
@@ -541,12 +568,15 @@ test('15. release racing a late create or verification waits for it, then remove
   // Late verification: the app answers slowly; a release that arrives during verification waits too.
   const slow = await world(t);
   const verifier = createServiceVerifier();
-  const app = http.createServer((req, res) => setTimeout(() => { if (!verifier(req, res)) res.end('app'); }, 400));
+  let arrived = 0;
+  const app = http.createServer((req, res) => { arrived += 1; setTimeout(() => { if (!verifier(req, res)) res.end('app'); }, 400); });
   await listen(app); t.after(() => close(app));
   const target = `127.0.0.1:${app.address().port}`;
   const lateMint = await slow.mint({ target });
   const late = slow.run('ensure', { ...lateMint.query, approval: lateMint.approval });
-  await new Promise(resolve => setTimeout(resolve, 300));
+  // Release only once verification is under way; a fixed pause is too short on a loaded runner.
+  for (const deadline = Date.now() + 10_000; arrived === 0 && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(arrived > 0, 'verification reached the app');
   const [lateCreated, lateReleased] = await Promise.all([late, slow.run('release', { routeId: 'coordinator' })]);
   assert.ok(lateCreated.result);
   assert.equal(lateReleased.result.removed, true);
@@ -585,7 +615,7 @@ test('16. concurrent ensure, adopt and session for one listener or port with dis
   w.edit(state => { state.config = {}; });
   const port = w.app.address().port;
   await mkdir(join(w.home, `port-${port}`), { mode: 0o700 });
-  const identity = (await readFile(`/proc/${process.pid}/stat`, 'utf8')).split(') ')[1].split(' ')[19];
+  const identity = await processIdentity(process.pid);
   await writeFile(join(w.home, `port-${port}`, 'reservation.json'), JSON.stringify({ pid: process.pid, startIdentity: identity, providerResource: 'tailscale-https-port', providerPorts: [8443] }));
   assert.equal((await w.run('ensure', w.request)).error.code, 'reserved');
   assert.deepEqual(w.state.config, {});
@@ -884,7 +914,7 @@ test('24. a foreign edit between GET and POST gives 412 on create and on remove;
 test('25. a missing socket, a denied request, a 404, a reply without Etag, or an unexpected body each give the named typed error, and no CLI runs', async t => {
   const w = await world(t);
   const cases = [
-    [{ GOZAR_TAILSCALED_SOCKET: join(w.home, 'missing.sock') }, null, 'provider_unavailable', 'start tailscaled'],
+    [{ GOZAR_TAILSCALED_SOCKET: join(w.home, 'missing.sock') }, null, 'provider_unavailable', process.platform === 'darwin' ? 'open the Tailscale app, or start tailscaled' : 'start tailscaled'],
     [{}, 'denied', 'provider_denied', 'sudo tailscale set --operator=$USER'],
     [{}, 'missing-endpoint', 'provider_unsupported', 'upgrade tailscaled'],
     [{}, 'no-etag', 'provider_unsupported', 'upgrade tailscaled'],
@@ -1334,6 +1364,43 @@ test('34. S1 suspend deletes only its exact receipt with CAS; foreign edits and 
     }
     assert.deepEqual(await w.cliCalls(), []);
   }
+});
+
+test('a refused pause withdraws publication without allowing resume to remove the rule', async t => {
+  const w = await world(t);
+  await w.ensure();
+  const original = structuredClone(w.state.config);
+  w.state.beforePost = foreignRule(8443, 'http://127.0.0.1:9');
+  const writes = w.writes().length;
+  const refused = await suspend(w);
+  assert.equal(refused.error?.code, 'uncertain');
+  assert.match(refused.error?.message ?? '', /no longer shown as available/i);
+  assert.equal((await w.record()).state, 'suspending');
+  assert.equal((await w.record()).cleanupDebt?.reason, 'rule-changed');
+  assert.equal(w.writes().length, writes, 'the raced pause never wrote');
+
+  // The original rule can become observable again before a later resume.
+  w.edit(state => { state.config = structuredClone(original); });
+  const resume = await w.run('ensure', w.request);
+  assert.equal(resume.error?.code, 'uncertain');
+  assert.deepEqual(w.state.config, original);
+  assert.equal(w.writes().length, writes, 'resume may not perform the refused pause');
+});
+
+test('a failed readback after pause keeps uncertainty and blocks an implicit retry on resume', async t => {
+  const w = await world(t);
+  await w.ensure();
+  w.state.failReadback = true;
+  const writes = w.writes().length;
+  const failed = await suspend(w);
+  assert.equal(failed.error?.code, 'uncertain');
+  assert.match(failed.error?.message ?? '', /couldn't verify the provider outcome/i);
+  assert.equal((await w.record()).state, 'suspending');
+  assert.equal((await w.record()).cleanupDebt?.reason, 'pause-outcome-unconfirmed');
+  assert.equal(w.writes().length, writes + 1, 'the provider applied the removal');
+  const resume = await w.run('ensure', w.request);
+  assert.equal(resume.error?.code, 'uncertain');
+  assert.equal(w.writes().length, writes + 1);
 });
 
 test('35. S2 a suspended route keeps its pin, intent, consent and slot reservation', async t => {

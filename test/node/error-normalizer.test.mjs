@@ -87,5 +87,7 @@ test('the public error codes are the ones the 0.4 line promises', () => {
     'consent_expired', 'consent_mismatch', 'candidate_stale', 'preference_conflict', 'route_not_found', 'route_conflict', 'address_changed',
     'stopped_by_user', 'handing_back', 'verification_failed', 'provider_unavailable', 'cleanup_debt', 'unsupported', 'ambiguous_route', 'busy',
     'internal_error', 'configuration_stale', 'configuration_in_use', 'secret_in_use', 'secret_backend_locked', 'secret_backend_unavailable',
-    'host_policy_denied', 'artifact_integrity_failed', 'configuration_migration_required', 'proof_refresh_unsupported', 'operation_conflict']);
+    'host_policy_denied', 'artifact_integrity_failed', 'configuration_migration_required', 'proof_refresh_unsupported', 'operation_conflict',
+    // 0.6 line: a managed route's answer that names a step no longer offered.
+    'step_changed']);
 });

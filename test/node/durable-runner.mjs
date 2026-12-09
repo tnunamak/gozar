@@ -3,8 +3,22 @@
 import * as durable from '../../packages/gozar-node/durable-route.mjs';
 import * as api from '../../packages/gozar-node/api.mjs';
 import * as service from '../../packages/gozar-node/service.mjs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 
 const [operation, input] = process.argv.slice(2);
+if (process.env.GOZAR_TEST_FAIL_PUBLICATION === '1' && operation === 'status') {
+  const rename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (/\/routes\/[a-f0-9]{64}\.json$/.test(to)) {
+      const record = JSON.parse(await fs.readFile(from, 'utf8'));
+      if (record.state === 'usable' && record.origin)
+        throw Object.assign(new Error('synthetic publication write failure'), { code: 'EIO' });
+    }
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+}
 const operations = { apiClose: api.closeRoute, apiStatus: api.routeStatus, apiSuspend: api.suspendRoute, ensure: durable.ensureRoute, suspend: durable.suspendRoute, release: durable.releaseRoute, stop: durable.stopRoute, status: durable.statusRoutes,
   adopt: durable.adoptRoute, confirmHandBack: durable.confirmHandBack, cancelHandBack: durable.cancelHandBack,
   removeService: service.removeService, statusServices: service.statusServices };

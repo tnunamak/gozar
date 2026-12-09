@@ -9,7 +9,8 @@
 //   - Every call is appended to the state's `calls`, so a test can prove which ports were ever asked for.
 //
 // Nothing here talks to a network, a real tailscaled or a credential file.
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const dnsName = 'device.example-tailnet.ts.net';
@@ -19,10 +20,11 @@ export const statusDocument = {
   CurrentTailnet: { MagicDNSSuffix: 'example-tailnet.ts.net', MagicDNSEnabled: true }, CertDomains: [dnsName] };
 
 const script = statePath => `#!${process.execPath}
-const { readFileSync, writeFileSync } = require('node:fs');
+const { readFileSync, renameSync, writeFileSync } = require('node:fs');
 const statePath = ${JSON.stringify(statePath)};
 const load = () => JSON.parse(readFileSync(statePath, 'utf8'));
-const save = state => writeFileSync(statePath, JSON.stringify(state));
+// Replace the file whole, so a concurrent reader never sees half a document.
+const save = state => { const temp = statePath + '.' + process.pid; writeFileSync(temp, JSON.stringify(state)); renameSync(temp, statePath); };
 const args = process.argv.slice(2);
 const record = state => { (state.calls ??= []).push(args); save(state); };
 const visible = (state, entry) => entry.exitedAt === undefined || Date.now() < entry.exitedAt + (state.lingerMs ?? 0);
@@ -64,7 +66,8 @@ export async function installFakeTailscale(directory, { config = {}, lingerMs = 
   await writeFile(join(bin, 'tailscale'), script(statePath));
   await chmod(join(bin, 'tailscale'), 0o755);
   const read = async () => JSON.parse(await readFile(statePath, 'utf8'));
-  return { bin, read, update: async edit => { const current = await read(); edit(current); await writeFile(statePath, JSON.stringify(current)); },
+  // Each edit writes its own temporary file, like the fake's own save, so two overlapping edits never share one.
+  return { bin, read, update: async edit => { const current = await read(); edit(current); const temp = `${statePath}.edit.${process.pid}.${randomUUID()}`; await writeFile(temp, JSON.stringify(current)); await rename(temp, statePath); },
     /** The ports `funnel` was ever asked to serve. */
     funnelPorts: async () => (await read()).calls.filter(call => call[0] === 'funnel').map(call => Number(call.find(arg => arg.startsWith('--https=')).slice(8))) };
 }

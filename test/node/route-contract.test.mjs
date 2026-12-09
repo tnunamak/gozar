@@ -165,7 +165,7 @@ test('the required invalid cases are present', () => {
 
 test('every errorNormalization target is in the frozen union, which equals the schema enum', () => {
   assert.deepEqual([...fixtures.frozenErrorCodes].sort(), [...catalogSchema.$defs.ErrorCode.enum].sort());
-  assert.equal(fixtures.frozenErrorCodes.length, 31);
+  assert.equal(fixtures.frozenErrorCodes.length, 32);
   for (const [code, entry] of Object.entries(fixtures.errorNormalization)) assert.ok(fixtures.frozenErrorCodes.includes(entry.target), `${code} -> ${entry.target}`);
 });
 

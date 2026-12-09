@@ -7,7 +7,9 @@
 // therefore costs at most the expiry. Owner loss is final: forwarding closes, one bounded removal is attempted,
 // and the controller exits with whatever it still owes (resource or configuration reference) in its journal.
 // A foreground CLI owner can run the controller in its own process and hold the lease on stdin instead (runAttachedController with lease 'stdin'): EOF removes the route at once.
-// openSessionRoute is the same redemption over the existing session machinery.
+// openSessionRoute is the same redemption over the existing session machinery. A session holds the same heartbeat lease only when
+// its request says `ownerLease: true`. The expiry counts awake time on one boot (lease-clock.mjs), and a restarted owner takes a
+// held lease back with adoptRouteLease. Helpers the detached controller starts end with it (startHelperLifeline).
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -20,7 +22,8 @@ import { canonicalHome, trustedDirectory, privateDirectory, withExclusiveLock } 
 import { gozarError, instructionAction, normalizeError } from './error-normalizer.mjs';
 import { cleanupRecovery } from './embedding-projections.mjs';
 import { cliCommand } from './cli-command.mjs';
-import { createGate } from './gate.mjs';
+import { createGate, isGatePortConflict } from './gate.mjs';
+import { checkIngressRequest } from './ingress-registry.mjs';
 import { projectAttached, projectSession, releasedView, recoveryHistory, checkRef, projectControllerObservation, unknownProperties } from './route-view.mjs';
 import { validateQuery, adapterRequest, readContextFor, loadRuntime, consentDisclosureRevision,inspectAdapter } from './route-catalog.mjs';
 import { supportedPlatform } from './platform.mjs';
@@ -37,6 +40,7 @@ import {ownershipFor,planMatchesOwnership,validateShape} from './adapter-runtime
 import {currentRouteReview} from './route-consent.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
+import { awakeClock, bootEnded, currentBoot } from './lease-clock.mjs';
 
 export const HEARTBEAT_MS = 5_000;
 // Shared by initial verification and custom proof refresh; a previous or future
@@ -65,6 +69,9 @@ function checkExpose(request, kind) {
   if (typeof request.approval?.candidateToken !== 'string' || !request.approval.candidateToken || typeof request.approval.disclosureRevision !== 'string' ||
       !request.approval.disclosureRevision) throw gozarError('consent_required', 'Approval is required: pass the candidate token and the disclosure revision the user saw');
   if (!['allocated', 'verified'].includes(request.wait)) throw gozarError('invalid_input', "wait must be 'allocated' or 'verified'");
+  // A session runs on its lifetime alone unless the caller asks for the owner lease attached routes always hold.
+  if (request.ownerLease !== undefined && typeof request.ownerLease !== 'boolean') throw gozarError('invalid_input', 'ownerLease must be true or false');
+  if (kind === 'attached' && request.ownerLease === false) throw gozarError('invalid_input', 'An attached route always holds an owner lease');
 }
 
 // Static availability is an execution boundary, not an approval. Never redeem or
@@ -191,11 +198,20 @@ export function controlAttached(directory, command, timeoutMs = 15_000, {
 const leases = new Map();
 const brokers = new Map();
 const localKey = (home, {kind,id,generation}) => JSON.stringify([home,kind,id,generation]);
-function holdLease(directory, id, heartbeatMs, owner) {
+let leaseTickets = 0;  // one per hold, in the order the holds began: a later one is the successor
+/**
+ * Beat for one route. A hold replaces the beats of a hold that began before it, never those of one that began after:
+ * a take-back that finishes late installs nothing over its successor's beats, and returns null.
+ */
+function holdLease(directory, id, heartbeatMs, owner, ticket = ++leaseTickets) {
+  if (leases.get(id)?.ticket > ticket) return null;
   const beat = () => controlAttached(directory, { type: 'heartbeat' }, 5_000).catch(() => {});
   // Unref'd: the lease never keeps the owner alive. When the owner exits the beats stop and the expiry ends the route.
   const timer = setInterval(beat, heartbeatMs); timer.unref();
-  leases.set(id, {timer,owner}); beat();
+  dropLease(id);
+  const entry = {timer,owner,ticket};
+  leases.set(id, entry); beat();
+  return entry;
 }
 function dropLease(id) { clearInterval(leases.get(id)?.timer); leases.delete(id); }
 async function dropBroker(id){
@@ -282,7 +298,7 @@ export async function openAttachedRoute(request, deps = {}) {
         const prior=await readJson(join(directory,'bootstrap.json'));
         if(prior) {
           const state=await readJson(join(directory,'state.json')),control=await readJson(join(directory,'control.json'));
-          const live=control?.startIdentity&&await processIdentity(control.pid)===control.startIdentity;
+          const live=control?.startIdentity&&!await bootEnded(control.bootId,deps.bootId)&&await processIdentity(control.pid)===control.startIdentity;
           if(prior.execution!=='generic-session-v1'||state?.handle?.id!==prior.handle?.id||state?.handle?.generation!==prior.handle?.generation||state?.lastView?.cleanup?.state!=='confirmed'||live){
             const refusal=gozarError('route_conflict','A retained session already owns this directory');
             const retainedIdentity=prior.handle?.kind===handle.kind&&prior.handle.id===handle.id&&prior.handle.generation===handle.generation;
@@ -306,10 +322,11 @@ export async function openAttachedRoute(request, deps = {}) {
       }
       bootstrap = { schemaVersion: 1, id, home: redeemed.home, platform: deps.platform ?? process.platform, adapterId: redeemed.adapter.id, request: redeemed.request, plan: redeemed.plan,
         operationId:request.operationId??null,
+        ...(request.ingress!==undefined?{ingressMark:checkIngressRequest(request)}:{}),
         ...(deps.acknowledgeOrigin ? { originAcknowledgment: true, originAckTimeoutMs: deps.originAckTimeoutMs ?? 10_000 } : {}),
         ...(deps.runtimeModules ? { runtimeModules: deps.runtimeModules } : {}),
         ...(deps.socketDirectory ? { socketDirectory: deps.socketDirectory } : {}),
-        ...(session ? {execution:'generic-session-v1',handle,expiresAtMs:session.expiresAtMs} : {}),
+        ...(session ? {execution:'generic-session-v1',handle,expiresAtMs:session.expiresAtMs,...(request.ownerLease===true?{ownerLease:true}:{})} : {}),
         ...(broker?{resolver:broker.descriptor,identity,registryId:deps.registryId,owner:request.owner,consentReview:redeemed.consentReview,fixtureEffects:!!deps.dispatchEffect}:{}),
         ...(deps.registry ? { registry: deps.registry } : {}), leaseExpiryMs: deps.leaseExpiryMs ?? LEASE_EXPIRY_MS, ...(deps.controllerModule ? { controllerModule: deps.controllerModule } : {}) };
       if (session) {
@@ -390,7 +407,7 @@ export async function openAttachedRoute(request, deps = {}) {
       if (record?.lastView && !carried.route) carried.route = startupHistory(record, handle, 'Controller startup identity failed; historical evidence only, retain this handle for cleanup');
       throw carried;
     }
-    if (!session) holdLease(directory, hostKey, deps.heartbeatMs ?? HEARTBEAT_MS, deps.dispatchEffect);
+    if (!session || request.ownerLease === true) holdLease(directory, hostKey, deps.heartbeatMs ?? HEARTBEAT_MS, deps.dispatchEffect);
     const deadline = Date.now() + (deps.startTimeoutMs ?? 120_000);
     try {
       for (;;) {
@@ -412,7 +429,7 @@ export async function openAttachedRoute(request, deps = {}) {
       }
     } catch (error) {
       dropLease(hostKey);
-      const cleanup=await controlAttached(directory, { type: 'close', generation:handle.generation, handleId:handle.id }, 60_000).catch(() => null);
+      const cleanup=await controlAttached(directory, { type: 'close', startFailed: true, generation:handle.generation, handleId:handle.id }, 60_000).catch(() => null);
       if (cleanup?.view) error.route=cleanup.view;
       if(cleanup?.view?.cleanup.state==='unconfirmed'){
         error.route=cleanup.view;
@@ -462,7 +479,7 @@ async function viewFromRecord(directory, handle) {
  * status/watch request, which names no owner, so the recorded owner is the scope (a given owner must still equal it), and a
  * controller that is gone answers like `attachedStatus` does (released stays released), still without any effect.
  */
-export async function observeAttachedRoute(request,{asStatus=false}={}) {
+export async function observeAttachedRoute(request,{asStatus=false,bootId}={}) {
   const handle=checkRef(request);
   if(!['attached','session'].includes(handle.kind))throw gozarError('unsupported','Not a generic controller handle');
   const home=await canonicalHome(request.home,false),directory=await routeDirectory(home,handle);
@@ -472,6 +489,7 @@ export async function observeAttachedRoute(request,{asStatus=false}={}) {
   if(!bootstrap||bootstrap.home!==home||typeof owner!=='string'||owner!==bootstrap.owner||
       bound?.kind!==handle.kind||bound.id!==handle.id||bound.generation!==handle.generation)
     throw gozarError('route_conflict','Observation scope does not match the current controller');
+  if(await endedWithBoot(directory,{bootId}))return bootEndedView(directory,handle);
   try {
     return (await controlAttached(directory,{type:'observe',handleKind:handle.kind,handleId:handle.id,generation:handle.generation})).view;
   } catch(error) {
@@ -488,6 +506,24 @@ async function recordedView(directory,handle,releasedStaysReleased,message) {
 }
 
 /**
+ * Whether the route's controller ran on an earlier boot of this machine: its control record (else its lease record) names a
+ * boot other than this one. Then the controller and every helper it started ended with that boot, whatever their PIDs name now,
+ * so no caller asks the controller's socket or checks its PID. deps.bootId is a test seam (default: this boot).
+ */
+async function endedWithBoot(directory,deps={}) {
+  const recorded=(await readJson(join(directory,'control.json')))?.bootId??(await readJson(join(directory,'state.json')))?.ownerLease?.bootId;
+  return bootEnded(recorded,deps.bootId);
+}
+
+// A route whose controller ended with an earlier boot: released when its cleanup was confirmed, otherwise lost, with the cleanup
+// a close still owes (a provider's own configuration can outlive a restart; the processes it ran cannot).
+async function bootEndedView(directory,handle) {
+  const state=await viewFromRecord(directory,handle);
+  if(state.phase==='released'||state.lastView?.cleanup.state==='confirmed')return releasedView(state.lastView,handle);
+  return {...recoveryHistory(state.lastView,'The computer restarted and the route ended with it; close the route to confirm its cleanup'),state:'lost'};
+}
+
+/**
  * Whether this route's own controller can still move an unverified route to verified. Authenticated like an observation;
  * it never refreshes proof. A lost host resolver can never authorize another proof, and an initial-only proof cannot repeat
  * once settled. `undefined` means the route has no such authority (durable, owner-kept) or it could not be asked.
@@ -498,6 +534,7 @@ export async function attachedReplayProgress(request) {
   if(handle.kind==='session'&&!await genericSessionRecord(request))return undefined;
   try {
     const home=await canonicalHome(request.home,false),directory=await routeDirectory(home,handle);
+    if(await endedWithBoot(directory))return {viable:false};
     const reply=await controlAttached(directory,{type:'observe',handleKind:handle.kind,handleId:handle.id,generation:handle.generation});
     const progress=reply.progress;
     if(!progress)return undefined;
@@ -508,10 +545,47 @@ export async function attachedReplayProgress(request) {
   }
 }
 
+/**
+ * A restarted owner resumes the heartbeats of a route its controller still holds: an attached route, or a session opened
+ * with `ownerLease: true`. Ownership is the controller's private control record in the home (0600, this user) plus the
+ * exact handle, and the owner when the route recorded one. Refused when the route was released, its lease already
+ * expired, its controller is gone, or the lease was held on another boot. `stop()` ends only these heartbeats: the
+ * controller then removes the route after the lease expiry unless an owner adopts it again in time. `mark` is the
+ * route's ingress mark, when its bootstrap carries one. deps.current(), when given, is the asking manager's own check
+ * after the last await: false starts no beats. A take-back never replaces the beats of one that began after it.
+ * Other deps (test seams): { heartbeatMs, bootId() }.
+ */
+export async function adoptRouteLease(request, deps = {}) {
+  const ticket = ++leaseTickets;  // taken before any await: a take-back that began later is this one's successor
+  try {
+    const handle = checkRef(request);
+    if (!['attached', 'session'].includes(handle.kind)) throw gozarError('unsupported', 'Only attached and session routes hold an owner lease');
+    const home = await canonicalHome(request.home, false), directory = await routeDirectory(home, handle);
+    const bootstrap = await readJson(join(directory, 'bootstrap.json'));
+    const bound = handle.kind === 'attached' ? { kind: 'attached', id: bootstrap?.id, generation: 1 } : bootstrap?.handle;
+    if (!bootstrap || bootstrap.home !== home || bound?.kind !== handle.kind || bound.id !== handle.id || bound.generation !== handle.generation)
+      throw gozarError('route_conflict', 'This handle does not name the route this home holds');
+    if (request.owner !== undefined && typeof bootstrap.owner === 'string' && request.owner !== bootstrap.owner)
+      throw gozarError('route_conflict', 'The route belongs to another owner');
+    if (handle.kind === 'session' && bootstrap.ownerLease !== true) throw gozarError('unsupported', 'This session was opened without an owner lease');
+    const bootId = await (deps.bootId ?? currentBoot)() ?? null;
+    if (!bootId) throw gozarError('route_not_found', 'This boot cannot be identified, so no earlier owner lease can be adopted');
+    if (await endedWithBoot(directory, { bootId: async () => bootId })) throw gozarError('route_not_found', 'The computer restarted since this route started; the route ended with it');
+    try { await controlAttached(directory, { type: 'adopt-lease', handleKind: handle.kind, handleId: handle.id, generation: handle.generation, bootId }, 5_000); }
+    catch (error) { if (error.gone) throw gozarError('route_not_found', 'The route controller is gone; the route was released'); throw error; }
+    // The manager that asked may have closed while the lease was taken back: then it starts no beats.
+    const key = localKey(home, handle), current = deps.current ? deps.current() : true;
+    const entry = current ? holdLease(directory, key, deps.heartbeatMs ?? HEARTBEAT_MS, deps.dispatchEffect ?? null, ticket) : null;
+    const mark = bootstrap.ingressMark;
+    return { stop: async () => { if (entry && leases.get(key) === entry) dropLease(key); }, ...(typeof mark === 'string' ? { mark } : {}) };
+  } catch (error) { throw normalizeError(error); }
+}
+
 /** Fresh proof from the controller. Without a controller the last record is all there is, and it says so. */
 export async function attachedStatus(request, deps = {}) {
   const handle = checkRef(request);
   const directory = await routeDirectory(request.home, handle);
+  if (await endedWithBoot(directory, deps)) return bootEndedView(directory, handle);
   try { return (await controlAttached(directory, { type: 'status', fresh: true, generation: handle.generation, handleId:handle.id }, 60_000)).view; }
   catch (error) {
     if (!error.gone) throw error;
@@ -525,7 +599,10 @@ export async function closeAttachedRoute(request, deps = {}) {
   const directory = await routeDirectory(request.home, handle);
   const hostKey = localKey(await canonicalHome(request.home,false),handle);
   dropLease(hostKey);
-  try { const result=(await controlAttached(directory, { type: 'close', generation: handle.generation, handleId:handle.id }, 120_000)).view;if(result.cleanup.state==='confirmed')await dropBroker(hostKey);return result; }
+  // A controller that ended with an earlier boot cannot answer, and its PID may name another process now: recover from the record.
+  const ended = await endedWithBoot(directory, deps);
+  try { if (ended) throw Object.assign(new Error('The route controller ended with an earlier boot'), { gone: true });
+    const result=(await controlAttached(directory, { type: 'close', generation: handle.generation, handleId:handle.id }, 120_000)).view;if(result.cleanup.state==='confirmed')await dropBroker(hostKey);return result; }
   catch (error) {
     if (!error.gone) throw error;
     const state = await viewFromRecord(directory, handle);
@@ -563,7 +640,7 @@ export async function closeAttachedRoute(request, deps = {}) {
          (request.owner!==undefined&&bootstrap.owner!==request.owner))
         throw gozarError('route_conflict','Recovery scope does not match the retained route');
       const controlPath=join(directory,'control.json'),control=await readJson(controlPath);
-      const controllerStillRunning=async value=>Number.isInteger(value?.pid)&&!!value.startIdentity&&
+      const controllerStillRunning=async value=>!ended&&Number.isInteger(value?.pid)&&!!value.startIdentity&&
         await processIdentity(value.pid)===value.startIdentity;
       if(await controllerStillRunning(control))throw gozarError('route_conflict','The route controller is still running');
       const managed=['resolver','registryId','owner','consentReview'].some(key=>Object.hasOwn(bootstrap,key));
@@ -642,8 +719,8 @@ export async function genericSessionRecord(request) {
 }
 
 
-/** Dispose controller ownership after exact recorded reference release. */
-export async function finishCleanupController(request){
+/** Dispose controller ownership after exact recorded reference release. deps.bootId is a test seam (default: this boot). */
+export async function finishCleanupController(request,deps={}){
   const handle=checkRef(request);
   if(!['attached','session'].includes(handle.kind))return;
   const hostKey=localKey(await canonicalHome(request.home,false),handle);
@@ -651,11 +728,35 @@ export async function finishCleanupController(request){
   if(handle.kind==='session'&&!await genericSessionRecord(request))return; // An earlier version's session has no controller here to finalize.
   const home=await canonicalHome(request.home,false);
   const directory=handle.kind==='attached'?await routeDirectory(home,handle):join(home,handle.id.split(':')[0]);
+  // A controller recorded on an earlier boot ended with it: decide that first, so its PID and socket are never asked.
+  if(await endedWithBoot(directory,deps)){await settleOrphanedRemoval(home,directory,handle,request.owner,deps);return;}
   // The reference release is confirmed, so the controller may end. Its own persisted removal milestone, the handle, the generation
   // and its private nonce fence the order; a controller that is already gone has nothing left to end.
   try{await controlAttached(directory,{type:'finalize-removal',handleKind:handle.kind,handleId:handle.id,generation:handle.generation,
     ...(typeof request.owner==='string'?{owner:request.owner}:{})},30_000);}
-  catch(error){if(!error.gone)throw error;}
+  catch(error){if(!error.gone)throw error;await settleOrphanedRemoval(home,directory,handle,request.owner,deps);}
+}
+
+/**
+ * The controller removed its route, then exited (a stop signal, a restart) before its configuration reference was released.
+ * The caller has just released that reference, so the record ends released, as the controller's own finalize-removal would
+ * have left it. Only the controller's own matching removal milestone qualifies, and only while no controller runs for it.
+ */
+async function settleOrphanedRemoval(home,directory,handle,owner,deps={}){
+  if(!(await readJson(join(directory,'state.json')))?.resourceRemoval)return;
+  const root=await attachedRoot(home,false);
+  await withExclusiveLock(join(root,'.open.lock'),async()=>{
+    const state=await readJson(join(directory,'state.json')),evidence=state?.resourceRemoval;
+    if(!evidence||state.recoveredRemoval)return; // A recovered removal settles through finalizeRecoveredRemoval.
+    const matches=h=>h?.kind===handle.kind&&h.id===handle.id&&h.generation===handle.generation;
+    if(!matches(state.handle)||!matches(state.lastView?.handle)||!matches(evidence.handle)||evidence.schemaVersion!==1||
+       evidence.providerId!==state.adapterId||(owner!==undefined&&evidence.owner!==owner))return;
+    const control=await readJson(join(directory,'control.json'));
+    if(control&&!await endedWithBoot(directory,deps)&&Number.isInteger(control.pid)&&control.startIdentity&&
+       await processIdentity(control.pid)===control.startIdentity)return;
+    await atomicWrite(join(directory,'state.json'),{...state,phase:'released',lastView:releasedView(state.lastView,handle),resourceRemoval:null});
+    if(control)await unlink(join(directory,'control.json')).catch(error=>{if(error.code!=='ENOENT')throw error;});
+  },{waitSeconds:30});
 }
 
 /** Capture cleanup authority before close can retire the bootstrap. Not allocation identity. */
@@ -682,10 +783,10 @@ export async function attachedCleanupReference(request,runtime,operationReferenc
     throw gozarError('route_conflict','Cleanup handle does not match its bootstrap');
   const registryId=bootstrap.registryId??bootstrap.embedding?.registryId;
   const owner=bootstrap.owner,providerId=bootstrap.adapterId;
-  const {cleanupRegistryMatches}=await import('./registry-lineage.mjs');
+  const {cleanupAdmitted}=await import('./registry-lineage.mjs');
   if(registryId!==runtime.registryId&&request.mode!=='remove')throw gozarError('cleanup_debt','Earlier registry recovery requires remove mode');
-  if(typeof owner!=='string'||!owner||typeof providerId!=='string'||!providerId||!cleanupRegistryMatches(registryId,runtime)||
-      (bootstrap.home??bootstrap.embedding?.request?.home)!==home)
+  if(typeof owner!=='string'||!owner||typeof providerId!=='string'||!providerId||(bootstrap.home??bootstrap.embedding?.request?.home)!==home||
+      !await cleanupAdmitted(registryId,{home,owner,providerId,handle:bound},runtime))
     throw gozarError('cleanup_debt','Cleanup scope cannot be verified');
   if(request.owner!==undefined&&request.owner!==owner)throw gozarError('route_conflict','Cleanup owner does not match');
   return {home,owner,providerId,registryId,handle:structuredClone(handle)};
@@ -884,7 +985,8 @@ export async function runAttachedController(directory, runtime = {}) {
   // First durable act, before any resolver or provider effect: retire the owner's pre-controller marker.
   if (bootstrap.execution !== 'generic-session-v1') await clearPendingStart(directory, bootstrap);
   let resolverLost=false,onResolverLoss=()=>{};
-  const resolver=bootstrap.resolver?await connectEmbeddingBroker({descriptor:bootstrap.resolver,identity:bootstrap.identity,onLoss:()=>{resolverLost=true;onResolverLoss();}}):null;
+  // runtime.connectResolver is a test seam: an in-process controller test supplies the host resolver directly.
+  const resolver=bootstrap.resolver?await (runtime.connectResolver??connectEmbeddingBroker)({descriptor:bootstrap.resolver,identity:bootstrap.identity,onLoss:()=>{resolverLost=true;onResolverLoss();}}):null;
   // Adapter code from a changed registry is never loaded. The refusal is recorded first so the retained directory stays enumerable.
   if(bootstrap.registryId&&await registryIdentity(bootstrap.registry)!==bootstrap.registryId){
     await recordRefusedStart(directory,bootstrap,resolver,()=>resolverLost);
@@ -902,25 +1004,36 @@ export async function runAttachedController(directory, runtime = {}) {
   const now = runtime.now ?? Date.now;
   const expiryMs = bootstrap.leaseExpiryMs ?? LEASE_EXPIRY_MS;
   const session = bootstrap.execution==='generic-session-v1';
+  // Owner absence counts awake time on this boot (lease-clock.mjs); proof validity stays on the wall clock and fails closed.
+  // A session holds the owner lease only when its caller asked for it.
+  const leased = !session || bootstrap.ownerLease === true;
+  const tickMs = Math.max(20, Math.min(1_000, Math.floor(expiryMs / 4)));
+  const clock = awakeClock({ now, monotonicNow: runtime.monotonicNow, tickMs });
+  const bootId = await (runtime.bootId ?? currentBoot)() ?? null;
   const handle = session ? bootstrap.handle : { kind: 'attached', id: bootstrap.id, generation: 1 };
   if(session && (handle?.kind!=='session'||handle.id!==bootstrap.id||handle.generation!==1||!Number.isFinite(bootstrap.expiresAtMs)))throw gozarError('artifact_integrity_failed','Invalid persisted session identity or expiry');
   if(session && await readJson(join(directory,'state.json')))throw gozarError('route_conflict','This session has already attempted creation');
   const expired=()=>session&&now()>=bootstrap.expiresAtMs;
   const lease = { ...(session?{expiresAtMs:bootstrap.expiresAtMs}:{}), target: bootstrap.request.target, state: 'creating', origin: null, properties: adapter.definition.capabilities, ingress: null, identity:bootstrap.identity??null,
     limits: { recommendedPollIntervalMs: 5_000, idleTimeoutMs: null }, cleanup: { state: 'none' }, checkedAtMs: null };
-  let receipt = null, lastBeat = now(), releasing = null, releasingAt = 0, failure = null, gate = null, proofSession = null,initialSettled=false;
+  // lastBeat and releasingAt are awake time (clock.sample), never wall time.
+  let receipt = null, lastBeat = 0, releasing = null, releasingAt = 0, failure = null, gate = null, proofSession = null,initialSettled=false;
   let ownerLost = false, gateClosing = null, proofClosing = null, localCloseUnconfirmed = false;
+  // A start that failed, or that its owner gave up on, publishes nothing more and ends like a lost owner once no close is in flight.
+  let startAbandoned = false;
+  const startEnded = () => Boolean(failure) || startAbandoned;
   const visibleLease = () => {
-    if (!ownerLost) return lease;
     if (localCloseUnconfirmed) return { ...lease, state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' } };
-    return lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
+    return ownerLost && lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
   };
   const nonce = randomBytes(32).toString('hex');
   const lastView = () => ({...projectAttached(expired()&&visibleLease().state==='usable'?{...visibleLease(),state:'unverified'}:visibleLease(), { handle, now: now() }),operationId:bootstrap.operationId??null,...(lease.consentChange?{consentChange:lease.consentChange}:{}),consentFactsDigest:lease.approvedReview?.consentFactsDigest??bootstrap.consentReview?.consentFactsDigest??null});
   let resourceRemoval=null;
   let saving = Promise.resolve();
+  // The lease record names its boot: a reader on a known other boot takes the lease as gone; one that cannot read its own boot cannot adopt it.
+  const ownerLease = { kind: !leased ? 'none' : runtime.lease?.kind === 'stdin' && !session ? 'stdin' : 'heartbeat', bootId };
   const save = () => saving = saving.catch(() => {}).then(() => atomicWrite(join(directory, 'state.json'), { schemaVersion: 1, adapterId: adapter.id, request: bootstrap.request, plan: bootstrap.plan,
-    receipt, handle, phase: visibleLease().state, lastView: lastView(), resourceRemoval }));
+    receipt, handle, phase: visibleLease().state, lastView: lastView(), resourceRemoval, ownerLease }));
   async function recordRemoval(){
     resourceRemoval={schemaVersion:1,registryId:bootstrap.registryId,owner:bootstrap.owner,providerId:adapter.id,handle:structuredClone(handle)};
     lease.state='uncertain';lease.cleanup={state:'unconfirmed',message:'Resource removed; configuration reference release remains unconfirmed'};
@@ -1009,7 +1122,7 @@ export async function runAttachedController(directory, runtime = {}) {
 
   async function checkProof(sse) {
     const endpoint = lease.origin ?? receipt.origin;
-    const started=now(),activeAttempt=attempt;
+    const started=now(),activeAttempt=attempt,epoch=clock.resumes;
     const checked = proofSession ? await proofSession.verify({ origin: endpoint, receipt, attempt })
       : await adapter.verify(gated ? { ...read, verifyChallenge: gateChecked(sse) } : read, receipt);
     if (proofSession) {
@@ -1018,7 +1131,7 @@ export async function runAttachedController(directory, runtime = {}) {
       }
     }
     const observed=Date.parse(checked.checkedAt);
-    if(resolverLost||activeAttempt!==attempt||attempt.signal.aborted||releasing||ownerLost||now()>=attempt.deadlineMs||!proofObservedDuring(checked,started,now()))return {...checked,status:'unverified'};
+    if(resolverLost||activeAttempt!==attempt||attempt.signal.aborted||releasing||ownerLost||now()>=attempt.deadlineMs||!proofObservedDuring(checked,started,now())||resumedSince(epoch))return {...checked,status:'unverified'};
     // The observation is staged until every common guard has passed: a stale, malformed or out-of-window observation leaves the prior proof and facts as they were.
     if (proofSession) {
       lease.proof = checked;
@@ -1078,8 +1191,24 @@ export async function runAttachedController(directory, runtime = {}) {
       await withdrawInvalidObservation();throw error;
     }
   }
-  let verification;
-  function verify(){if(verification)return verification;verification=refreshProof().finally(()=>{verification=null;});return verification;}
+  let verification, reproveAfterResume=false;
+  function verify(){
+    if(verification)return verification;
+    reproveAfterResume=false;
+    verification=refreshProof().finally(()=>{verification=null;if(reproveAfterResume&&!ownerLost&&!releasing)void verify().catch(()=>{});});
+    return verification;
+  }
+  // Every reading of owner absence, and every command, samples the clock first, so a resume is seen before anything
+  // is answered. Proof taken before a resume is stale: the route leaves usable at once and is proved again.
+  function observeClock(){
+    const {awake,resumed}=clock.sample();
+    if(resumed&&lease.state==='usable'&&!ownerLost&&!releasing&&initialSettled&&!failure){
+      lease.state='unverified';void save().catch(()=>{});
+      reproveAfterResume=true;void verify().catch(()=>{});
+    }
+    return awake;
+  }
+  const resumedSince=epoch=>{observeClock();return clock.resumes!==epoch;};
   async function refreshProof() {
     if (expired()) { await release(); return; }
     if (!receipt || resourceRemoval || releasing || ownerLost || !initialSettled || failure || lease.cleanup.state==='confirmed') return;
@@ -1089,6 +1218,7 @@ export async function runAttachedController(directory, runtime = {}) {
     if(!await enforceConsent())return;
     if (proofAuthorityLost() || (proofSession && !proofSession.refresh)) return;
     try {
+      const epoch=clock.resumes;
       attempt={id:randomUUID(),nonce:randomBytes(32).toString('hex'),deadlineMs:session?Math.min(bootstrap.expiresAtMs,now()+120000):now()+120000,signal:proofAbort.signal};
       if(!proofSession)gate?.rotate();
       const started = now();
@@ -1108,6 +1238,8 @@ export async function runAttachedController(directory, runtime = {}) {
         lease.facts = [...(adapter.definition.facts ?? []), ...(verification.facts ?? [])];
       }
       if(!await enforceConsent()||proofAuthorityLost())return;
+      // A proof attempt that spans a resume may have been observed before it.
+      if(resumedSince(epoch)){lease.state='unverified';reproveAfterResume=true;await save();return;}
       lease.state = verification.status === 'verified' ? 'usable' : 'unverified'; lease.checkedAtMs = Date.parse(verification.checkedAt); lease.sseChecked = false; await save();
     } catch { if (!proofAuthorityLost()) { lease.state = 'unverified'; await save(); } }
   }
@@ -1121,6 +1253,7 @@ export async function runAttachedController(directory, runtime = {}) {
   // effect, so a caller can always reach, observe and close the controller that holds the allocation custody.
   let controlPublished; const controlReady = new Promise(resolve => { controlPublished = resolve; });
   const creation = (async () => {
+    let providerCreateStarted = false;
     try {
       if(!await controlReady)throw gozarError('internal_error','The controller could not publish its control channel');
       if(session)await save();
@@ -1129,16 +1262,17 @@ export async function runAttachedController(directory, runtime = {}) {
       if(!await enforceConsent())throw gozarError('consent_mismatch','Consent changed before route creation');
       let plan = bootstrap.plan;
       if (gated && adapter.prepareProof) {
-        proofSession = await adapter.prepareProof(read, bootstrap.request, attempt);
+        proofSession = await adapter.prepareProof(read, bootstrap.request, attempt, { ingressMark: bootstrap.ingressMark });
         lease.bindTarget = proofSession.target;
         plan = retarget(plan, bootstrap.request.target, proofSession.target);
       } else if (gated) {
-        gate = await createGate(portOf(bootstrap.request.target), { lifetimeMs: GATE_LIFETIME_MS, onExpire: () => release().then(finish) });
+        gate = await createGate(portOf(bootstrap.request.target), { lifetimeMs: GATE_LIFETIME_MS, onExpire: () => release().then(finish), mark: bootstrap.ingressMark });
         lease.bindTarget = `127.0.0.1:${gate.port}`;
         plan = retarget(plan, bootstrap.request.target, lease.bindTarget);
       }
       if(expired())throw gozarError('verification_failed','The session lifetime has expired');
       if(ownerLost){await closeForwarding();throw gozarError('verification_failed','The owner released the lease before the route was created');}
+      providerCreateStarted = true;
       receipt = await adapter.create(context, plan);
       if(receipt?.adapterId!==adapter.id||receipt.resourceKey!==plan.resourceKey||receipt.generation!==context.generation||
         receipt.operationId!==undefined&&receipt.operationId!==(bootstrap.operationId??null))throw gozarError('provider_unavailable','The adapter returned a receipt for another allocation');
@@ -1158,10 +1292,13 @@ export async function runAttachedController(directory, runtime = {}) {
       if (!await acknowledgeAllocatedOrigin(origin))
         throw gozarError('verification_failed', 'The host did not acknowledge the allocated origin; the route was withdrawn');
       // Nothing is reported published until the validation passes; a failed check withdraws the route.
+      const proofEpoch = clock.resumes;
       const checked = await checkProof(claimsSse);
       if(proofAuthorityLost())return;
       if (checked.status !== 'verified') throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn');
       if(!await enforceConsent()||proofAuthorityLost())return;
+      // The first proof is not published when the machine slept after it was taken; it fails like any other first proof.
+      if (resumedSince(proofEpoch)) throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn');
       lease.state = 'usable'; lease.checkedAtMs = Date.parse(checked.checkedAt); lease.sseChecked = gated && claimsSse;
       await save();
     } catch (cause) {
@@ -1169,7 +1306,11 @@ export async function runAttachedController(directory, runtime = {}) {
       const error = normalizeError(cause);
       failure = { code: error.code, message: error.message,nextAction:error.nextAction??null };
       lease.state = 'lost';
-      if (receipt) {
+      if (!providerCreateStarted && isGatePortConflict(cause)) {
+        // The local bind never opened and provider creation never began. Only the exact scoped reference remains.
+        try { await recordRemoval(); await releaseUse(); lease.state = 'released'; lease.cleanup = { state: 'confirmed' }; }
+        catch { lease.state = 'uncertain'; lease.cleanup = { state: 'unconfirmed', message: 'Configuration reference release remains unconfirmed after a failed local bind' }; }
+      } else if (receipt) {
         try { const removal = await removeRoute(); if (!removal.removed || removal.debt) Object.assign(lease, { state: 'uncertain', cleanup: debtOf(removal) }); else {lease.cleanup = {state:'confirmed'};await recordRemoval();await releaseUse();lease.cleanup={state:'confirmed'};} }
         catch { Object.assign(lease, { state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'The route could not be withdrawn; close it again' } }); }
       } else { lease.state = 'uncertain'; lease.cleanup = {state:'unconfirmed',message:'Startup failed before an owned runtime receipt was returned'}; }
@@ -1198,7 +1339,7 @@ export async function runAttachedController(directory, runtime = {}) {
 
   function release() {
     proofAbort.abort();
-    if(!releasing)releasingAt=now();
+    if(!releasing)releasingAt=observeClock();
     releasing ??= (async () => {
       await creation;
       // Cleanup that was already confirmed (a failed start withdraws the route and releases its configuration reference before
@@ -1227,25 +1368,37 @@ export async function runAttachedController(directory, runtime = {}) {
   async function closeForwarding(){
     proofAbort.abort();
     const bound = runtime.ownerLossLocalCloseMs ?? LOCAL_CLOSE_MS;
-    if(gate)gateClosing ??= within(bound, () => gate.close());
-    if(proofSession)proofClosing ??= within(bound, () => proofSession.close());
-    const confirmed = (await Promise.all([gateClosing ?? true, proofClosing ?? true])).every(Boolean);
-    if(!confirmed)localCloseUnconfirmed=true;
+    if(gate)gateClosing ??= Promise.resolve().then(() => gate.close());
+    if(proofSession)proofClosing ??= Promise.resolve().then(() => proofSession.close());
+    // The deadline bounds the wait. The same close can still settle before the controller exits or on retry.
+    const confirmed = await within(bound, () => Promise.all([gateClosing, proofClosing]));
+    localCloseUnconfirmed = !confirmed;
     return confirmed;
+  }
+  // Closes local forwarding for a start that ended without confirmed cleanup, and records a closure it cannot confirm.
+  async function stopLocalPublication(){
+    if(await closeForwarding())return;
+    await within(LOCAL_CLOSE_MS, save);
   }
   // Owner loss ends forwarding even when remote removal or reference reconciliation remains uncertain.
   // Failed journal writes retain the previous record and cannot prevent the detached controller from exiting.
+  // The owner is absent once its last beat is older than the expiry in awake time. An explicit close still in flight
+  // owns the removal; one that has hung past the teardown bound no longer does.
+  function ownerAbsent(awake){
+    return awake-lastBeat>expiryMs&&(!releasing||awake-releasingAt>(runtime.ownerLossTeardownMs??OWNER_LOSS_TEARDOWN_MS));
+  }
   async function abandonOwnerless(){
     if(ownerLost)return;
     ownerLost=true;
     try {
       const localClosed = await closeForwarding();
       const removed = await within(runtime.ownerLossTeardownMs ?? OWNER_LOSS_TEARDOWN_MS, () => release());
-      if(!removed || !localClosed){
+      if(!removed && lease.cleanup.state !== 'confirmed' && lease.cleanup.state !== 'unconfirmed'){
         lease.state='uncertain';
-        lease.cleanup={state:'unconfirmed',message:!localClosed?'Local forwarding closure remains unconfirmed; retain this recovery handle'
-          :resourceRemoval?'Resource removed; configuration reference release remains unconfirmed'
+        lease.cleanup={state:'unconfirmed',message:resourceRemoval?'Resource removed; configuration reference release remains unconfirmed'
           :receipt?'The owner was lost and removal or its journal did not complete; retain this recovery handle':'Startup outcome remains unknown; retain this recovery handle'};
+      }
+      if(!removed || !localClosed){
         if(!await within(LOCAL_CLOSE_MS, save))throw new Error('Owner-loss journal unavailable');
       }
     } catch {
@@ -1283,20 +1436,37 @@ export async function runAttachedController(directory, runtime = {}) {
         const message = JSON.parse(input.split('\n')[0]);
         if (message.nonce !== nonce) throw gozarError('internal_error', 'Controller identity mismatch');
         const command = message.command ?? {};
+        const awake = observeClock();
         if(command.type==='observe'){
           if(message.controllerIdentity?.pid!==process.pid||!controllerStartIdentity||message.controllerIdentity?.startIdentity!==controllerStartIdentity)
             throw gozarError('route_conflict','Controller process identity changed');
           if(command.handleKind!==handle.kind||command.handleId!==handle.id||command.generation!==handle.generation)
             throw gozarError('route_conflict','Observation handle does not match the controller');
-          return reply({view:projectControllerObservation(lastView(),{now:now(),lastBeat,expiryMs,
-            heartbeat:!session&&runtime.lease?.kind!=='stdin',expiresAtMs:session?bootstrap.expiresAtMs:null,
+          // The projection compares wall times; the last beat is placed on the wall clock by its awake age.
+          return reply({view:projectControllerObservation(lastView(),{now:now(),lastBeat:now()-(awake-lastBeat),expiryMs,
+            heartbeat:ownerLease.kind==='heartbeat',expiresAtMs:session?bootstrap.expiresAtMs:null,
             initialSettled,failure,releasing,resourceRemoval,resolverLost,identity:lease.identity}),startupComplete:initialSettled,
             // Authority evidence for a replay: can this controller still produce a fresh proof?
             progress:{initialSettled,resolverLost,refreshable:safeRefresh()}});
         }
         if(session&&command.handleId!==undefined&&command.handleId!==handle.id)throw gozarError('route_conflict','The session was replaced');
         if(expired()&&command.type!=='close'&&command.type!=='finalize-removal'){await release();if(command.type==='status')return reply({view:lastView(),startupComplete:initialSettled});throw gozarError('verification_failed','The session lifetime has expired');}
-        if (command.type === 'heartbeat') { if(!session)lastBeat = now(); return reply({ ok: true }); }
+        if (command.type === 'heartbeat' || command.type === 'adopt-lease') {
+          if (command.type === 'adopt-lease') {
+            // A restarted owner takes over the lease of a route this controller still holds, on this boot only.
+            if(command.handleKind!==handle.kind||command.handleId!==handle.id||command.generation!==handle.generation)throw gozarError('route_conflict','The lease handle does not match the controller');
+            if(ownerLease.kind!=='heartbeat')throw gozarError('unsupported','This route holds no owner lease to adopt');
+            if(!bootId||command.bootId!==bootId)throw gozarError('route_not_found','The owner lease was held on another boot');
+            if(releasing||failure||resourceRemoval||lease.cleanup.state!=='none'||['lost','released','uncertain','releasing'].includes(lease.state))
+              throw gozarError('route_not_found','The route was released; its lease cannot be adopted');
+          }
+          if (ownerLease.kind === 'heartbeat') {
+            // An expired lease is final: a late beat or adoption never revives it.
+            if (ownerLost || ownerAbsent(awake)) { void abandonOwnerless(); throw gozarError('route_not_found', 'The owner lease expired; the route is being removed'); }
+            lastBeat = awake;
+          }
+          return reply({ ok: true });
+        }
         if(command.type==='resolver-lost'){resolverLost=true;lease.state='unverified';proofAbort.abort();await save();return reply({ok:true});}
         if (command.generation !== undefined && command.generation !== handle.generation) throw gozarError('route_conflict', 'The route was replaced; this handle is stale');
         if (command.type === 'status') { if (command.fresh) await verify(); return reply({ view: lastView(),startupComplete:initialSettled }); }
@@ -1342,6 +1512,8 @@ export async function runAttachedController(directory, runtime = {}) {
           reply({view:lastView()});finish();return;
         }
         if (command.type === 'close') {
+          // The owner's start gave up: stop serving locally at once, whatever the removal below concludes.
+          if (command.startFailed === true) { startAbandoned = true; void stopLocalPublication(); }
           // A close that joins a removal already in flight (an automatic retry after the provider process ended) must not return that older
           // attempt's debt as its own answer: the provider may have recovered since it started. Debt from a joined attempt earns one fresh attempt.
           const joined = Boolean(releasing);
@@ -1349,12 +1521,12 @@ export async function runAttachedController(directory, runtime = {}) {
           if (joined && lease.cleanup.state === 'unconfirmed' && !ownerLost) await release();
           // A removal confirmed to the caller means the local forwarding (the gate, the proof session) no longer accepts either: close it before
           // answering, not after the reply has left. A closure that cannot be confirmed keeps the recovery handle instead of a false confirmation.
-          if (lease.cleanup.state === 'confirmed' && !await closeForwarding()) {
-            lease.state = 'uncertain';
-            lease.cleanup = { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' };
-            await within(LOCAL_CLOSE_MS, save);
+          if (lease.cleanup.state === 'confirmed') {
+            const reportedLocalDebt = localCloseUnconfirmed;
+            const localClosed = await closeForwarding();
+            if (reportedLocalDebt || !localClosed) await within(LOCAL_CLOSE_MS, save);
+            if (localClosed) { await retireControl(socket); reply({ view: lastView() }); finish(); return; }
           }
-          if (lease.cleanup.state === 'confirmed') { await retireControl(socket); reply({ view: lastView() }); finish(); return; }
           reply({ view: lastView() }); return;
         }
         throw gozarError('invalid_input', 'Unsupported controller command');
@@ -1364,35 +1536,43 @@ export async function runAttachedController(directory, runtime = {}) {
   try {
     controlEndpoint = await allocateRuntimeSocket(bootstrap.socketDirectory);
     const runtimeSocket = await controlEndpoint.bind(server);
-    await atomicWrite(join(directory, 'control.json'), { pid: process.pid, startIdentity: controllerStartIdentity, nonce, runtimeSocket });
+    await atomicWrite(join(directory, 'control.json'), { pid: process.pid, startIdentity: controllerStartIdentity, nonce, runtimeSocket, bootId });
   } catch (cause) {
     controlPublished(false);
     const retirement = await controlEndpoint?.retire();
     if (retirement && retirement.state !== 'confirmed') throw gozarError('cleanup_debt', 'Controller endpoint startup cleanup remains unconfirmed');
     throw cause;
   }
+  // Setup time before the first command or tick is not a sleep: start sampling from here, before creation proceeds.
+  observeClock();
   controlPublished(true);
 
-  let monitor;
   const stdin = !session && runtime.lease?.kind === 'stdin' ? runtime.lease.stream : null;
   if (stdin) {
     const gone = () => void abandonOwnerless();
     stdin.once('end', gone); stdin.once('close', gone); stdin.resume();
-  } else {
-    monitor = setInterval(() => {
-      if (ownerLost) return;
-      if (session) { if (!releasing && expired()) {lastBeat=now();release().then(()=>{if(lease.cleanup.state==='confirmed')finish();});} return; }
-      // An explicit close still in flight owns the removal; one that has hung past the teardown bound no longer does.
-      if (now() - lastBeat > expiryMs && (!releasing || now() - releasingAt > (runtime.ownerLossTeardownMs ?? OWNER_LOSS_TEARDOWN_MS))) void abandonOwnerless();
-    }, Math.max(20, Math.min(1_000, Math.floor(expiryMs / 4))));
   }
-  creation.then(() => { if (failure&&lease.cleanup.state==='confirmed') finish(); });
+  // Every lease kind gets the tick: it is what sees a resume, and what ends a heartbeat lease whose owner is gone.
+  const monitor = setInterval(() => {
+    const awake = observeClock();
+    if (ownerLost) return;
+    if (session && !releasing && expired()) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
+    if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) void abandonOwnerless();
+  }, tickMs);
+  // A stop request (the detached controller was signalled) ends the route the way a lost owner does.
+  const stopRequested = () => void abandonOwnerless();
+  if (runtime.stopSignal?.aborted) stopRequested(); else runtime.stopSignal?.addEventListener('abort', stopRequested, { once: true });
+  // A failed start with confirmed cleanup is done. One that still owes cleanup closes local forwarding now and keeps its exact
+  // receipt in the record; the monitor then ends it like a lost owner (one bounded removal retry), and a later close removes the
+  // route from that record.
+  creation.then(() => { if (!failure) return; if (lease.cleanup.state==='confirmed') finish(); else void stopLocalPublication(); });
   await finished;
   clearInterval(monitor);
   // Let the reply to the last command leave before the socket goes away.
   await new Promise(resolve => setTimeout(resolve, 50));
+  const reportedLocalDebt = localCloseUnconfirmed;
   await closeForwarding();
-  if(ownerLost && localCloseUnconfirmed)await within(LOCAL_CLOSE_MS, save);
+  if(reportedLocalDebt || (ownerLost && localCloseUnconfirmed))await within(LOCAL_CLOSE_MS, save);
   resolver?.close();
   await retireControl();
   return lastView();
@@ -1425,12 +1605,117 @@ export async function openSessionRoute(request, deps = {}) {
 
 // --- Detached controller entry ------------------------------------------------------------------
 
+// Helpers end with the controller. The detached controller leads its own process group, and every helper it starts
+// without `detached` joins it. The lifeline is a /bin/sh child that stays IN that group and reads a pipe only the
+// controller holds open: when the controller ends for any reason, SIGKILL and native crashes included, the pipe closes
+// and the lifeline sends the group SIGTERM, then SIGKILL after 3.5 s, or as soon as no other member is left. That
+// SIGKILL ends the lifeline too.
+// Because the lifeline is a member until that last signal, the group cannot end and its id cannot be reused while it
+// signals (POSIX: a process group ID is not reused until the group's lifetime ends), so it only ever signals the group
+// the controller led. The lifeline ignores the catchable stop signals, so a SIGTERM to the group (stopController) does
+// not end it before the helpers. A helper that starts its own group (token-process.mjs) ends itself on its stdin pipe
+// or that SIGTERM, escalating to SIGKILL after 3 s; the lifeline waits longer than that so it never kills such a
+// supervisor before the supervisor's own escalation. Together: every helper is gone within HELPER_EXIT_BOUND_MS of the
+// controller's exit (measured on Linux by route-supervision-process-tree.test.mjs).
+export const HELPER_EXIT_BOUND_MS = 5_000;
+// `others` counts the group's members that are not the lifeline or its own children; it prints "unknown" when ps lists
+// nothing. A timer child sends the group SIGKILL 3.5 s after the SIGTERM whatever the count says; once no other member
+// is left the lifeline sends it at once. Either SIGKILL also ends the lifeline and its children, while they are members.
+const LIFELINE = `trap '' HUP INT QUIT TERM USR1 USR2 ALRM PIPE
+echo ready || exit 1
+exec 1>/dev/null
+others() {
+  ps -A -o pgid= -o pid= -o ppid= 2>/dev/null | awk -v g="$1" -v me="$$" '
+    { pg[$2] = $1; pp[$2] = $3; rows++ }
+    END {
+      if (!rows) { print "unknown"; exit }
+      n = 0
+      for (p in pg) if (pg[p] == g) { q = p; d = 0; while (q != "" && q != me && d < 6) { q = pp[q]; d++ } if (q != me) n++ }
+      print n
+    }'
+}
+while read -r _; do :; done
+kill -s TERM -- -"$1" 2>/dev/null
+( sleep 3.5; kill -s KILL -- -"$1" ) &
+while [ "$(others "$1")" != 0 ]; do sleep 0.1; done
+kill -s KILL -- -"$1"`;
+const LIFELINE_READY_MS = 5_000;
+// Signals that would end the controller without an exit event. The controller removes its route first, like a lost owner.
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGUSR2', 'SIGALRM', 'SIGXCPU', 'SIGXFSZ', 'SIGVTALRM'];
+
+/** true when this process leads its own process group, false when it does not, null when that cannot be read. */
+export async function leadsOwnGroup({ platform = process.platform, pid = process.pid, readProc = readFile, run } = {}) {
+  try {
+    if (platform === 'linux') {
+      const stat = await readProc('/proc/self/stat', 'utf8');
+      const pgid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+      return Number.isInteger(pgid) && pgid > 0 ? pgid === pid : null;
+    }
+    if (platform === 'darwin') {
+      const read = run ?? (async () => { const { execFile } = await import('node:child_process');
+        return new Promise(resolve => execFile('/bin/ps', ['-o', 'pgid=', '-p', String(pid)], { timeout: 5_000 }, (error, stdout) => resolve(error ? null : String(stdout)))); });
+      const text = await read();
+      const pgid = Number(String(text ?? '').trim());
+      return text !== null && Number.isInteger(pgid) && pgid > 0 ? pgid === pid : null;
+    }
+  } catch { /* unknown */ }
+  return null;
+}
+
+/**
+ * Starts the lifeline and resolves once it is ready: running in this process's group with its signal traps in place.
+ * Only a group leader may signal its group: a controller started any other way (a test, a foreground owner) shares its
+ * parent's group and gets no lifeline (null). When this process may lead its group but that cannot be read, or the
+ * lifeline does not become ready, it throws, so the controller never starts a helper without one.
+ * deps (test seams): { leads(), spawn, readyMs }.
+ */
+export async function startHelperLifeline(deps = {}) {
+  const leads = await (deps.leads ?? leadsOwnGroup)();
+  if (leads === false) return null;
+  if (leads !== true) throw gozarError('unsupported', 'The route controller cannot tell whether it leads its process group, so it cannot supervise helpers');
+  // Not detached: the lifeline inherits this process's group, which is what keeps that group's id from being reused.
+  const lifeline = (deps.spawn ?? spawn)('/bin/sh', ['-c', LIFELINE, 'gozar-helper-lifeline', String(process.pid)],
+    { stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
+  lifeline.stdin?.on('error', () => {});
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(gozarError('provider_unavailable', 'The helper lifeline did not start')), deps.readyMs ?? LIFELINE_READY_MS);
+      lifeline.once('error', reject);
+      lifeline.once('exit', () => reject(gozarError('provider_unavailable', 'The helper lifeline exited before it was ready')));
+      let text = '';
+      lifeline.stdout.on('data', chunk => { text += chunk; if (text.includes('ready\n')) resolve(); });
+    });
+  } catch (error) {
+    try { lifeline.kill('SIGKILL'); } catch { /* already gone */ }
+    throw error;
+  } finally { clearTimeout(timer); lifeline.removeAllListeners('exit'); lifeline.removeAllListeners('error'); }
+  lifeline.on('error', () => {});
+  lifeline.stdout.destroy();
+  lifeline.unref();
+  lifeline.stdin?.unref?.(); lifeline.stdout?.unref?.();
+  return lifeline;
+}
+
 if (process.argv[2] === '--controller' && process.argv[1] === here) {
   const directory = process.argv[3];
+  const stop = new AbortController();
+  let stopBoundMs = 2 * LOCAL_CLOSE_MS + OWNER_LOSS_TEARDOWN_MS + 5_000;
+  const onStopSignal = () => {
+    // A second signal does not wait: exiting still runs the exit-event hook, and the lifeline ends the group.
+    if (stop.signal.aborted) process.exit(1);
+    stop.abort();
+    setTimeout(() => process.exit(1), stopBoundMs).unref();
+  };
+  for (const signal of STOP_SIGNALS) process.on(signal, onStopSignal);
   try {
+    // Nothing is created or published before the lifeline is ready; a lifeline that ends early stops the route like a stop signal.
+    const lifeline = await startHelperLifeline();
+    lifeline?.once('exit', () => { if (!stop.signal.aborted) onStopSignal(); });
     const { controllerModule } = JSON.parse(await readFile(join(directory, 'bootstrap.json'), 'utf8'));
     const runtime = controllerModule ? await (await import(pathToFileURL(controllerModule).href)).default() : {};
-    await runAttachedController(directory, runtime);
+    stopBoundMs = 2 * (runtime.ownerLossLocalCloseMs ?? LOCAL_CLOSE_MS) + (runtime.ownerLossTeardownMs ?? OWNER_LOSS_TEARDOWN_MS) + 5_000;
+    await runAttachedController(directory, { ...runtime, stopSignal: stop.signal });
     process.exit(0);
   } catch (cause) {
     const error = normalizeError(cause);

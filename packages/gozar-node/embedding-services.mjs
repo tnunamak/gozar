@@ -120,6 +120,10 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
  }
  const scope=(home,providerId,owner)=>{if(owner!==undefined&&(typeof owner!=='string'||!owner))fail('invalid_input');if(typeof providerId!=='string'||!providerId)fail('invalid_input');return hash(JSON.stringify([custodian,home,owner??null,providerId]));};
  const legacyScope=(earlierRegistryId,home,providerId,owner)=>hash(JSON.stringify([earlierRegistryId,home,owner??null,providerId]));
+ // Where a route's configuration use can be recorded: the stable scope, plus any earlier registry's record of this lineage that has not
+ // moved yet (its reservation was made under that registry, and migration waits for it). Exact home, owner and provider only.
+ const useScopes=(state,home,providerId,owner)=>[scope(home,providerId,owner),...(lineage?.replaces??[])
+  .map(R=>legacyScope(R,home,providerId,owner)).filter(key=>state.configs[key]&&!state.configs[key].migratedTo)];
  // Recompute the earlier scope from a trusted registry id and the exact home, owner and provider. Never scan or guess.
  function migrationCandidate(state,{R,key,rec}){
   const operations=Object.entries(state.setupOperations??{}).filter(([,op])=>op?.scopeId===key);
@@ -349,7 +353,11 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
  const api={hostCapabilities,
   readConfiguration:r=>transaction(r.home,async(s,h)=>redacted(h,s,select(await config(s,h,r.providerId,r.owner),r.draftId))),
   readConfigurationDraft:r=>transaction(r.home,async(s,h)=>{if(!r.draftId)fail('invalid_input');const c=await config(s,h,r.providerId,r.owner),d=select(c,r.draftId);return {draftId:r.draftId,scopeId:d.scopeId,baseRevision:d.baseRevision,configuration:await redacted(h,s,d)};},{readOnly:true}),
-  resolveConfiguration:r=>transaction(r.home,async(s,h)=>{const c=select(await config(s,h,r.providerId,r.owner),r.draftId);return resolvedValues(h,s,c,r.providerId);},{readOnly:true}),
+  resolveConfiguration:(r,{expectedRevision}={})=>transaction(r.home,async(s,h)=>{
+   const c=select(await config(s,h,r.providerId,r.owner),r.draftId);
+   if(expectedRevision!==undefined)compare(c,expectedRevision);
+   return resolvedValues(h,s,c,r.providerId);
+  },{readOnly:true}),
   // Trusted host decision: carry one named earlier registry's configuration into the stable scope. Used to choose
   // between several candidates or to name a predecessor that no lineage declares. Never overwrites a used configuration.
   adoptConfiguration:r=>transaction(r.home,async(s,h)=>{
@@ -484,6 +492,25 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
    scope(r.home,r.providerId,r.owner);
    return transaction(r.home,async(s,h)=>{const c=await config(s,h,r.providerId,r.owner);compare(c,r.revision);if(!c.uses.includes(key))c.uses.push(key);});
   },
+  // Read only: does this custodian's configuration for (home, owner, provider) hold the use registered for exactly this handle?
+  // The proof that a registry of this custodian made that route (registry-lineage.mjs cleanupAdmitted). Never adopts or migrates.
+  holdsConfigurationUse:async r=>{
+   if(!r||typeof r.home!=='string'||!r.home)fail('invalid_input');
+   const handleKey=reservationKey(r.handle);
+   scope(r.home,r.providerId,r.owner);
+   try{
+    const home=await canonicalHome(r.home,false);
+    return await withExclusiveLock(join(home,'.embedding-lock'),async()=>{
+     let file;
+     try{file=await checkedFile(join(home,'embedding-state.json'),constants.O_RDONLY,'embedding state');}
+     catch(error){if(error.code==='ENOENT')return false;throw error;}
+     let state;try{state=JSON.parse(await file.readFile('utf8'));}finally{await file.close();}
+     if(state?.schemaVersion!==1||!state.configs||typeof state.configs!=='object')return false;
+     // The same records releaseConfigurationUse drops the use from: the stable scope, and each earlier registry's record that has not moved yet.
+     return useScopes(state,home,r.providerId,r.owner).some(key=>{const c=state.configs[key];return !!c&&!c.migratedTo&&Array.isArray(c.uses)&&c.uses.includes(handleKey);});
+    },{waitSeconds:30});
+   }catch(error){if(error?.code==='invalid_input')throw error;throw embeddingError('secret_backend_unavailable');}
+  },
   releaseConfigurationUse:async r=>{
    if(!r||typeof r.home!=='string'||!r.home)fail('invalid_input');
    const handleKey=reservationKey(r.handle);
@@ -500,10 +527,8 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
      // The stable scope, plus any earlier registry's record that has not moved yet: its reservation was made under that
      // registry, and migration waits for it. Only the exact handle for this exact home, owner and provider is dropped;
      // no configuration is removed and no absence is inferred.
-     const scopeId=scope(home,r.providerId,r.owner),keys=[scopeId];
-     for(const R of lineage?.replaces??[]){const key=legacyScope(R,home,r.providerId,r.owner);if(state.configs[key]&&!state.configs[key].migratedTo)keys.push(key);}
      let changed=false;
-     for(const key of keys){
+     for(const key of useScopes(state,home,r.providerId,r.owner)){
       const c=state.configs[key];
       if(c===undefined)continue;
       if(c?.scopeId!==key||!Array.isArray(c.uses)||!c.uses.every(x=>typeof x==='string'))fail('secret_backend_unavailable');

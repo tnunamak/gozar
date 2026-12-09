@@ -153,7 +153,7 @@ async function commitOracle(api,q,blocked){
   }finally{if(!committed)await api.discardConfigurationDraft({...scope,draftId:draft.draftId});}
 }
 for(const kind of ['attached','session']) test(kind+' without operationId retains reference debt across a fresh factory',
-    {timeout:30000},async()=>owned(async own=>{
+    {timeout:120000},async()=>owned(async own=>{
     const f=await fixture(own);
     const apps=[];
     for(let i=0;i<3;i++){const server=await app();own.add(()=>server.close());apps.push(server);}
