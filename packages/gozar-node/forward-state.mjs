@@ -32,7 +32,7 @@
 //   approval: null | { fingerprint: 'sha256:<64 hex>', provider, disclosureRevision,
 //                      factsDigest: 'consent-v1:<64 hex>',      // saved identities, never authority bearers
 //                      registryId?, content?: 'sha256:<64 hex>', protection?, endedAt? },
-//   origin: null | { url: https origin, observedAt: UTC ISO-8601 },  // last verified origin
+//   origin: null | { url: https origin (or a local network http origin), observedAt: UTC ISO-8601 },  // last verified origin
 //   downSince: null | UTC ISO-8601,                                  // retained outage start
 //   cleanup: { certainty: 'settled'|'unconfirmed',
 //              debt: null | { runId: uuid, generation, since: UTC ISO-8601 } },
@@ -162,12 +162,21 @@ const isoString = (value, where) => {
   return value;
 };
 
-// A public HTTPS origin, the same shape the service route records accept.
+// A plain-HTTP origin is a local network route's: a private IPv4 or IPv6 host, or a .local name.
+const privateHost = hostname => {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host)?.slice(1).map(Number);
+  if (v4) { const [a, b] = v4; return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254); }
+  return host.includes(':') ? /^(fe[89ab]|fc|fd)/.test(host) : host.endsWith('.local');
+};
+
+// An HTTPS origin, the same shape the service route records accept, or a local network route's HTTP origin.
 function originValue(value) {
   if (typeof value !== 'string' || value.length > 2048) throw gozarError('invalid_input', 'origin.url must be an HTTPS origin');
   let url;
   try { url = new URL(value); } catch { throw gozarError('invalid_input', 'origin.url must be an HTTPS origin'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+  const scheme = url.protocol === 'https:' || (url.protocol === 'http:' && privateHost(url.hostname));
+  if (!scheme || url.username || url.password || url.search || url.hash ||
       !url.hostname || (value !== url.origin && value !== url.origin + '/'))
     throw gozarError('invalid_input', 'origin.url must be an HTTPS origin');
   return url.origin;

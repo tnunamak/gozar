@@ -647,8 +647,42 @@ export type ForwardRequest = {
 /** What guards the published target: the app's own statement. */
 export type RouteProtection = 'sign-in-required' | 'open' | 'unknown';
 
+/** What the app needs from an address. Default: internet reach over HTTPS, an address that may change. */
+export type RouteNeeds = {
+  reach?: 'internet' | 'tailnet' | 'lan';
+  /** 'http' only with reach 'lan'. */
+  transport?: 'https' | 'http';
+  /** false: only ways whose address stays the same. */
+  addressMayChange?: boolean;
+};
+
 /** `forward.start` takes the same request without `onAction`: steps are answered through `route.answer`. */
-export type ManagedRouteRequest = Omit<ForwardRequest, 'onAction'>;
+export type ManagedRouteRequest = Omit<ForwardRequest, 'onAction'> & {
+  needs?: RouteNeeds;
+  /** A way id from `plan()`: only that provider and kind is used. An address the owner runs is used only when chosen. */
+  way?: string;
+};
+
+/** One way to reach the app, as `plan()` lists it. */
+export type RouteWay = {
+  /** provider:kind, what `forward.start({ way })` takes. */
+  id: string;
+  kind: 'durable' | 'session' | 'attached';
+  lifetime: 'lasting' | 'session';
+  words: { name: string; description: string | null; needs: string | null };
+  facts: { id: string; label: string; value: string | number | boolean | null }[];
+  /** How many steps the person takes before it is on; 0 when it is ready and already approved. */
+  steps: number;
+  asks: ('approve' | 'value' | 'choice' | 'secret' | 'open')[];
+  reach: 'internet' | 'tailnet' | 'lan' | 'this-device' | 'unknown' | null;
+  addressMayChange: boolean;
+};
+
+/** A way that is not offered, with the observed facts that keep it out. */
+export type RouteWayAbsence = { way: string | null; provider: string | null; kind: string | null; missing: string[];
+  policyChanges: ForwardPolicy | null };
+
+export type RoutePlanRequest = { app: string; port: number; needs?: RouteNeeds; protection?: RouteProtection; owner?: string; policy?: ForwardPolicy };
 
 /** One step for the person. `id` is stable across restarts; `revision` changes whenever its content changes. */
 export type RouteStep = {
@@ -672,6 +706,9 @@ export type RouteStep = {
   outcome?: 'unknown';
   /** kind 'approve' for a route: the loopback listener, as host:port. */
   target?: string;
+  /** kind 'approve' for a route: who can reach the address, and from where Gozar checks it. */
+  reach?: string;
+  check?: { vantage: string };
 };
 
 /** The answer to the current step. `approve: false` declines (and, for a wait step, stops the route). */
@@ -694,8 +731,8 @@ export type RouteSnapshot = {
   status: 'off' | 'starting' | 'needs-you' | 'on' | 'down' | 'stopping' | 'cleanup-unconfirmed';
   exposure: RouteExposure;
   /** The only address to give other programs: verified, inside its proof validity, public HTTPS. */
-  address: null | { url: string; reach: 'internet'; canChange: boolean; verifiedAt: string; validUntil: string;
-    check: { vantage: 'public' | 'this-device'; streaming: boolean } };
+  address: null | { url: string; reach: 'internet' | 'tailnet' | 'lan'; canChange: boolean; verifiedAt: string; validUntil: string;
+    check: { vantage: string; streaming: boolean } };
   way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
   step: RouteStep | null;
   progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
@@ -796,6 +833,17 @@ export function forward(request: ForwardRequest): Promise<ForwardRoute>;
 export namespace forward {
   /** The managed route, returned at once; read `snapshot()` and answer steps by id. Invalid input throws. */
   function start(request: ManagedRouteRequest): ManagedRoute;
+  /** The same as the package's `plan`. */
+  function plan(request: RoutePlanRequest): Promise<RouteWay[]>;
+  namespace plan {
+    function diagnostics(request: RoutePlanRequest): Promise<RouteWayAbsence[]>;
+  }
+}
+/** The ways this app can be reached now, recommended first. Read-only: starts, writes and asks nothing. */
+export function plan(request: RoutePlanRequest): Promise<RouteWay[]>;
+export namespace plan {
+  /** Every way that is not offered, with its reasons. */
+  function diagnostics(request: RoutePlanRequest): Promise<RouteWayAbsence[]>;
 }
 /** From the persisted records alone, no live manager needed: may any route of this app (or `owner`) be reachable now. */
 export function exposure(request: { app: string; owner?: string }): Promise<RouteExposure>;
@@ -815,4 +863,6 @@ export function createGozar(options?: GozarOptions): import('./embedding-contrac
  forward: typeof forward;
  /** The same `exposure` as the package root, over this factory's `forwardHome`. */
  exposure: typeof exposure;
+ /** The same `plan` as the package root, over this factory's registry. */
+ plan: typeof plan;
 };

@@ -127,6 +127,8 @@ async function scripted(t, { url = 'https://one.fixture.example', validMs = 3_60
   w.api = {
     async catalogRoutes(query) {
       call('catalogRoutes', query);
+      // A test may list its own rows (several providers): each row is built for the query's target.
+      if (w.rows) return { candidates: w.rows(query).filter(row => !query.providerId || row.providerId === query.providerId) };
       if (query.usage.kind !== kind) return { candidates: [] };
       const row = candidate({ kind, registryId: w.registryId, disclosureRevision: w.disclosureRevision, token: `tok-${++w.serial}`,
         target: query.target, expiresAt: iso(clock.at + 3_600_000), action: w.offer });
@@ -135,7 +137,8 @@ async function scripted(t, { url = 'https://one.fixture.example', validMs = 3_60
     async expose(request) {
       call('expose', request);
       const handle = { kind, id: `r-${++w.serial}`, generation: 1 };
-      const route = { url: w.url, target: request.target, digest: request.approval.consentFactsDigest, operationId: request.operationId };
+      const route = { url: w.urlFor?.(request) ?? w.url, target: request.target, digest: request.approval.consentFactsDigest,
+        operationId: request.operationId, providerId: request.providerId };
       w.routes.set(handle.id, route);
       return viewOf(handle, route);
     },
@@ -205,7 +208,7 @@ test('the snapshot is on only while a verified public HTTPS address is inside it
   assert.equal(on.address.url, 'https://one.fixture.example');
   assert.equal(on.address.reach, 'internet');
   assert.equal(on.exposure, 'published');
-  assert.equal(on.way.id, 'fixture-run');
+  assert.equal(on.way.id, 'fixture-run:session');
   assert.match(on.operationId, /^[0-9a-f-]{36}$/, 'the operation id of this start, for a host acknowledgment to match');
   assert.equal(on.operationId, (await s.state()).run.operationId);
   // Time alone ends the proof: past validUntil the route is not on, and no address is offered.
@@ -236,10 +239,12 @@ for (const [label, url, vantage] of [
   invariant(route, s.clock);
   const asked = await until(route, x => x.status === 'needs-you');
   await route.answer(answerOf(asked.step));
-  await waitFor(() => s.count('expose') === 1);
-  const after = await until(route, x => x.way !== null);
-  assert.notEqual(after.status, 'on');
+  await waitFor(() => s.count('expose') >= 1);
+  // An address that cannot give public reach is removed as soon as it is published: the start ends off.
+  const after = await until(route, x => x.status === 'off');
+  assert.equal(after.error?.code, 'provider_unavailable', JSON.stringify(after));
   assert.equal(after.address, null);
+  assert.equal(s.w.routes.size, 0, 'removed');
   await route.stop();
 });
 
@@ -786,4 +791,145 @@ test('an address the relay drops while the provider stays up is down at the firs
   const off = await route.stop();
   assert.equal(off.cleanup.state, 'confirmed');
   assert.equal(w.transports.size, 0);
+});
+
+// --- Ways: what the app needs, the plan, a chosen way --------------------------------------------------------
+
+/** Catalog rows for several providers; each test lists them by kind, built for the query's target. */
+function rowsOf(s, list) {
+  let serial = 0;
+  return query => list.filter(row => (row.kind ?? 'session') === query.usage.kind)
+    .map(row => candidate({ ...row, target: query.target, token: `tok-${row.providerId}-${++serial}`, expiresAt: iso(s.clock.at + 3_600_000),
+      requirements: { reach: query.requirements.reach, transport: query.requirements.transport } }));
+}
+const ownAction = () => setupAction({ id: 'origin', kind: 'provide-value', label: 'Provide the HTTPS address you run',
+  valueFormat: 'https-origin', valueLabel: 'HTTPS address' });
+const WAYS = () => [
+  { providerId: 'quick-trial', rank: 1, stability: 'ephemeral' },
+  { providerId: 'steady-name', rank: 2, stability: 'stable' },
+  { providerId: 'needs-setup', rank: 1, stability: 'stable', action: setupAction({ id: 'sign-in', step: { purpose: 'authorize' } }) },
+  { providerId: 'home-network', rank: 1, reach: 'lan', transport: 'http', vantage: 'lan', stability: 'stable' },
+];
+
+test('needs are checked when the route starts: plain HTTP only on a local network, known fields only', async t => {
+  const s = await scripted(t);
+  for (const needs of [{ reach: 'internet', transport: 'http' }, { reach: 'tailnet', transport: 'http' }, { reach: 'moon' }, { speed: 'fast' }, { addressMayChange: 'no' }])
+    assert.throws(() => s.start({ needs }), { code: 'invalid_input' }, JSON.stringify(needs));
+  assert.throws(() => s.start({ way: 'not a way' }), { code: 'invalid_input' });
+  await assert.rejects(s.engine()({ app: 'faravan', port: s.port, needs: { reach: 'lan' } }), { code: 'invalid_input' }, 'the 0.5 call takes no needs');
+});
+
+test('plan lists the ways recommended first, changes nothing, and gives absent ways their reasons', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, WAYS());
+  const ways = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.deepEqual(ways.map(way => way.id), ['quick-trial:session', 'steady-name:session', 'needs-setup:session']);
+  assert.deepEqual(ways.map(way => [way.steps, way.asks]), [[1, ['approve']], [1, ['approve']], [2, ['approve']]]);
+  assert.deepEqual(ways.map(way => way.addressMayChange), [true, false, false]);
+  assert.ok(ways.every(way => way.reach === 'internet' && way.words.name && way.facts.length));
+  assert.equal(s.count('expose') + s.count('runSetupAction') + s.count('storeSecret'), 0, 'read-only');
+  assert.equal(await s.state(), null, 'nothing written');
+  const absent = await s.engine().plan.diagnostics({ app: 'faravan', port: s.port });
+  assert.deepEqual(absent.map(row => [row.way, row.missing]), [['home-network:session', ['public-internet-https']]]);
+  const stable = await s.engine().plan({ app: 'faravan', port: s.port, needs: { addressMayChange: false } });
+  assert.deepEqual(stable.map(way => way.id), ['steady-name:session', 'needs-setup:session']);
+  const absentStable = await s.engine().plan.diagnostics({ app: 'faravan', port: s.port, needs: { addressMayChange: false } });
+  assert.deepEqual(absentStable.find(row => row.way === 'quick-trial:session').missing, ['stable address']);
+  const lan = await s.engine().plan({ app: 'faravan', port: s.port, needs: { reach: 'lan', transport: 'http' } });
+  assert.deepEqual(lan.map(way => [way.id, way.reach]), [['home-network:session', 'lan']]);
+  await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, way: 'quick-trial:session' }), { code: 'invalid_input' });
+});
+
+test('an app that needs an address that does not change never gets one that may change', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, WAYS());
+  const route = s.start({ needs: { addressMayChange: false } });
+  invariant(route, s.clock);
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.match(asked.step.words.title, /Fixture steady-name/);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.equal(on.way.id, 'steady-name:session');
+  assert.equal(on.address.canChange, false);
+  assert.equal(s.w.calls.find(([name]) => name === 'catalogRoutes')[1].requirements.address, 'stable');
+  await route.stop();
+});
+
+test('a chosen way is the one used, even when another ranks first', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, WAYS());
+  const route = s.start({ way: 'steady-name:session' });
+  const asked = await until(route, x => x.status === 'needs-you');
+  assert.match(asked.step.words.title, /Fixture steady-name/);
+  await route.answer(answerOf(asked.step));
+  assert.equal((await until(route, x => x.status === 'on')).way.id, 'steady-name:session');
+  assert.ok(s.w.calls.filter(([name]) => name === 'catalogRoutes').every(([, query]) => query.providerId === 'steady-name'));
+  await route.stop();
+  const gone = s.start({ way: 'absent-provider:session' });
+  const off = await until(gone, x => x.status === 'off');
+  assert.equal(off.error.code, 'requirements_unsatisfied');
+});
+
+test('on a local network: plain HTTP to a private address turns on; this computer\'s own address never does', async t => {
+  for (const [url, expected] of [['http://192.168.1.20:8080', 'on'], ['http://127.0.0.1:8080', 'off']]) {
+    const s = await scripted(t, { url });
+    s.w.vantage = 'lan';
+    s.w.rows = rowsOf(s, WAYS());
+    const route = s.start({ needs: { reach: 'lan', transport: 'http' } });
+    invariant(route, s.clock);
+    const asked = await until(route, x => x.status === 'needs-you');
+    assert.equal(asked.step.reach, 'lan');
+    assert.match(asked.step.words.body ?? '', /Fixture disclosure/);
+    assert.match(asked.step.words.help, /plain HTTP/);
+    await route.answer(answerOf(asked.step));
+    const settled = await until(route, x => x.status === 'on' || x.status === 'off', 5000);
+    assert.equal(settled?.status, expected, `${url}: ${JSON.stringify(route.snapshot())}`);
+    if (expected === 'on') {
+      assert.deepEqual([settled.address.reach, settled.address.check.vantage], ['lan', 'lan']);
+      assert.equal((await s.state()).origin.url, url, 'the record keeps the local network origin');
+    } else {
+      assert.equal(settled.error.code, 'provider_unavailable');
+      assert.equal(settled.exposure, 'none', 'the address that could not serve was removed');
+      assert.equal(s.w.routes.size, 0);
+    }
+    await route.stop();
+  }
+});
+
+test('an address the owner runs: chosen as a way, its HTTPS origin checked by Gozar, its reach and check shown before approval', async t => {
+  const s = await scripted(t, { url: 'https://app.owner.example' });
+  s.w.vantage = 'this-device';
+  let origin = null;
+  const own = () => origin
+    ? { providerId: 'own-address', ownership: 'external-owned', needsAccount: null, vantage: 'this-device', stability: 'stable' }
+    : { providerId: 'own-address', ownership: 'external-owned', needsAccount: null, vantage: 'this-device', stability: 'stable', action: ownAction() };
+  s.w.rows = query => rowsOf(s, [...WAYS(), own()])(query);
+  s.w.setup = {
+    run(request) { origin = request.value; return { state: 'complete', revision: 1, nextAction: null, scope: { scopeId: 'scope-1', configurationRevision: 'cfg-1' } }; },
+    read() { return { state: 'complete', revision: 1, nextAction: null }; },
+  };
+  const listed = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.deepEqual(listed.find(way => way.id === 'own-address:session')?.asks, ['value', 'approve'], 'listed as a way it can be');
+  const unchosen = s.start({});
+  const first = await until(unchosen, x => x.status === 'needs-you');
+  assert.doesNotMatch(first.step.words.title, /own-address/, 'never picked unless chosen');
+  await unchosen.stop();
+
+  const route = s.start({ way: 'own-address:session' });
+  invariant(route, s.clock);
+  const ask = await until(route, x => x.status === 'needs-you');
+  assert.ok(ask, JSON.stringify(route.snapshot()));
+  assert.deepEqual([ask.step.kind, ask.step.format], ['value', 'https-origin']);
+  for (const bad of ['http://app.owner.example', 'https://app.owner.example/path', 'not an address'])
+    await assert.rejects(route.answer(answerOf(ask.step, { value: bad })), { code: 'invalid_input', message: /https-origin/ }, bad);
+  assert.equal(s.count('runSetupAction'), 0, 'nothing acted on a malformed address');
+  await route.answer({ stepId: ask.step.id, stepRevision: ask.step.revision, generation: ask.step.generation, value: 'https://app.owner.example/' });
+  assert.ok(await waitFor(() => origin !== null, 5000), 'the setup ran');
+  assert.equal(origin, 'https://app.owner.example', 'the checked origin is what Gozar used');
+  const approve = await until(route, x => x.status === 'needs-you' && x.step.kind === 'approve');
+  assert.deepEqual([approve.step.reach, approve.step.check.vantage], ['internet', 'this-device']);
+  await route.answer(answerOf(approve.step));
+  const on = await until(route, x => x.status === 'on');
+  assert.deepEqual([on.way.id, on.address.url, on.address.check.vantage], ['own-address:session', 'https://app.owner.example', 'this-device']);
+  await route.stop();
 });

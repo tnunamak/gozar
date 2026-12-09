@@ -10,6 +10,8 @@
 - **`owner`, `adopt` and `protection` on the forward request.** `owner` uses the provider settings saved under that owner; `adopt: handle` takes an existing route into the managed record when it still qualifies, and otherwise removes it and asks once; `protection` states what guards the app and is part of the approval.
 - **`stop()` and `release()`.** `stop()` turns the route off and confirms removal; `release({ deadlineMs })` lets the app exit while keeping the route and any waiting step for the next start.
 - **`exposure({ app, owner })` and `mayTreatAsLocal({ ingress, exposure })`.** An app can ask, from saved records alone, whether any of its routes may be reachable, and treat a request as local only when it did not come through a route and nothing is exposed.
+- **Ways: an app can list how it can be reached and let the person choose.** `plan({ app, port, needs, protection, owner })` lists the ways the app can be reached now, recommended first, with words, facts, the number of steps and what they ask, without changing anything; `plan.diagnostics` says why other ways are not offered. `forward.start({ way })` uses only the chosen way. An address the person runs themselves is offered as a way and used only when chosen; Gozar checks the HTTPS origin the person gives before anything acts.
+- **`needs` on `forward.start`.** An app can ask for a tailnet or local network address (`reach`), plain HTTP on a local network (`transport: 'http'`), or an address that does not change (`addressMayChange: false`). The snapshot's address says its reach and how it was checked.
 
 ### Changed
 

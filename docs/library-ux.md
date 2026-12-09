@@ -229,6 +229,30 @@ owner (through the configuration calls), so the host does not admit a second own
 qualifies; otherwise Gozar removes it, confirms the removal and asks for approval once with
 reason `'library-updated'`.
 
+### Ways, and what the app needs
+
+`needs` says what the app needs from an address: `reach` (`'internet'`, the default; `'tailnet'`; or
+`'lan'`), `transport` (`'https'`, the default, or `'http'`, only for `'lan'`) and `addressMayChange`
+(`false` keeps only ways whose address stays the same). The snapshot's `address.reach` and
+`address.check.vantage` say who can open the address and from where Gozar checked it; an address only
+this computer can open never counts.
+
+`plan` lists the ways the app can be reached now, recommended first, without starting, writing or
+asking anything. The app can show them and start the one the person picks:
+
+```js
+const ways = await gozar.plan({ app: 'faravan', port, needs: { addressMayChange: false } });
+// [{ id: 'tailscale-funnel:durable', words: { name, description, needs }, facts, steps: 1, asks: ['approve'],
+//    reach: 'internet', addressMayChange: false }, ...]
+const route = gozar.forward.start({ app: 'faravan', port, way: ways[0].id });
+const absent = await gozar.plan.diagnostics({ app: 'faravan', port });   // each way not offered, with its reasons
+```
+
+`steps` counts what the person does before the way is on; `asks` names the kinds of answer they give.
+A chosen `way` is the only one used. An address the person runs themselves is listed as a way and used
+only when chosen: it asks for the HTTPS origin (Gozar checks the format before anything acts), then shows
+its reach and how Gozar checks it before the approval.
+
 Two calls need no running route:
 
 ```js

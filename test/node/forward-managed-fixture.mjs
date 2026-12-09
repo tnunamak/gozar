@@ -60,25 +60,29 @@ export async function steppedRegistry({ id, dir }) {
 // --- A scripted SDK stand-in for the managed-route cases the fakes cannot reach -------------------------------
 // Orchestration only: catalog rows carry real consent-v1 snapshots, every other answer is scripted per test.
 
-export const traffic = { tlsTermination: 'provider', providerCanReadPayload: true, readers: ['fixture edge'], metadataVisibleTo: [], evidenceRef: 'fixture' };
+const fixtureTraffic = { tlsTermination: 'provider', providerCanReadPayload: true, readers: ['fixture edge'], metadataVisibleTo: [], evidenceRef: 'fixture' };
+export const traffic = fixtureTraffic;
 
 export function candidate({ providerId = 'fixture-run', kind = 'session', registryId = 'reg-test', disclosureRevision = 'disc-1',
-    token = 'tok', target = '127.0.0.1:18765', action = null, expiresAt = new Date(Date.now() + 3_600_000).toISOString(), stability = 'ephemeral' } = {}) {
-  const disclosures = { ownership: 'gozar-owned', reach: 'internet', transport: 'https', traffic,
+    token = 'tok', target = '127.0.0.1:18765', action = null, expiresAt = new Date(Date.now() + 3_600_000).toISOString(), stability = 'ephemeral',
+    reach = 'internet', transport = 'https', ownership = 'gozar-owned', needsAccount = false, vantage = 'public', rank = 1, label = `Fixture ${providerId}`,
+    requirements = { reach: 'internet', transport: 'https' } } = {}) {
+  const traffic = ownership === 'external-owned' ? { ...fixtureTraffic, tlsTermination: 'unknown', providerCanReadPayload: null } : fixtureTraffic;
+  const disclosures = { ownership, reach, transport, traffic,
     address: { stability, scope: 'fixture', conditions: [], ports: null }, cost: { kind: 'free', summary: 'Fixture cost.' },
     lifetimes: [kind === 'durable' ? 'durable' : 'session'], supervision: 'controller', protocols: { sse: true, streamableHttp: true, oauthDcr: true },
     disclosure: { revision: disclosureRevision, text: `Fixture disclosure ${disclosureRevision}.`, links: [] } };
   const review = consentReview({
     scope: { kind: 'route', registryId, providerId, configurationRevision: 'cfg-1', scopeId: 'scope-1',
       query: { usage: kind === 'durable' ? { kind: 'durable', routeId: 'forward-faravan' } : { kind, lifetimeMs: 14_400_000 },
-        reach: 'internet', transport: 'https', target, expectedOrigin: null } },
+        reach: requirements.reach, transport: requirements.transport, target, expectedOrigin: null } },
     typedDisclosures: disclosures, facts: [] });
   return {
-    providerId, ownership: 'gozar-owned', rank: 1, eligible: !action, unmet: [],
-    display: { label: `Fixture ${providerId}`, description: 'Fixture candidate.', needs: 'Fixture prerequisites.' },
-    properties: { reach: 'internet', transport: 'https', traffic, address: { stability, scope: 'fixture', conditions: [], ports: null },
-      cost: { kind: 'free', summary: 'Fixture cost.' }, needsAccount: false, lifetimes: ['session'], supervision: 'controller',
-      protocols: { sse: true, streamableHttp: true, oauthDcr: true }, proof: { vantage: 'public', checks: ['tls', 'nonce'] } },
+    providerId, ownership, rank, eligible: !action, unmet: [],
+    display: { label, description: 'Fixture candidate.', needs: 'Fixture prerequisites.' },
+    properties: { reach, transport, traffic, address: { stability, scope: 'fixture', conditions: [], ports: null },
+      cost: { kind: 'free', summary: 'Fixture cost.' }, needsAccount, lifetimes: ['session'], supervision: 'controller',
+      protocols: { sse: true, streamableHttp: true, oauthDcr: true }, proof: { vantage, checks: ['tls', 'nonce'] } },
     availability: Object.fromEntries(['durable', 'session', 'attached'].map(name => [name, { state: name === kind ? 'available' : 'unsupported', reason: 'fixture' }])),
     configuration: { revision: 'cfg-1', scopeId: 'scope-1', inputRequirements: [], values: {}, credentials: {}, actions: [] },
     setup: action ? { state: 'action-required', actions: [action] } : { state: 'ready', actions: [] },

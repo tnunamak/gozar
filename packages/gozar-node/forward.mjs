@@ -53,7 +53,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
-import { selectForwardCandidate } from './forward-policy.mjs';
+import { checkValue } from './route-setup.mjs';
+import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } from './forward-policy.mjs';
 import { consentReview } from './consent-facts.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
@@ -70,6 +71,7 @@ const RECONNECT = Object.freeze({ attempts: 5, baseMs: 1000, capMs: 60_000 });
 // re-established. A relay can drop an address while the provider's process stays up; the check through the
 // address is the only signal, so waiting longer only lengthens the outage.
 const REPROOF_FAILURES = 2;
+const DEFAULT_NEEDS = Object.freeze({ reach: 'internet', transport: 'https', addressMayChange: true });
 const REQUIREMENTS = Object.freeze({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] });
 const CONSENT_REFUSALS = ['consent_mismatch', 'consent_unknown', 'consent_expired', 'consent_required', 'candidate_stale'];
 // Route states (route-contract.d.ts) after which the SDK route no longer publishes and will not recover on
@@ -105,8 +107,11 @@ const kindsFor = lifetime => lifetime === 'lasting' ? ['durable'] : lifetime ===
 const usageFor = (kind, run) => kind === 'durable' ? { kind: 'durable', routeId: run.routeId ?? `forward-${run.app}` }
   : kind === 'session' ? { kind: 'session', lifetimeMs: SESSION_LIFETIME_MS } : { kind: 'attached' };
 
+/** The catalog requirements for the app's needs; the default needs ask exactly the 0.5 requirements. */
+const requirementsFor = needs => ({ ...REQUIREMENTS, reach: needs.reach, transport: needs.transport === 'http' ? 'any' : 'https',
+  address: needs.addressMayChange ? 'any' : 'stable' });
 const queryFor = (kind, run) => ({ schemaVersion: 1, owner: run.owner, target: run.target, home: run.home,
-  usage: usageFor(kind, run), requirements: REQUIREMENTS });
+  usage: usageFor(kind, run), requirements: requirementsFor(run.needs) });
 
 /**
  * The approval identity of a catalog candidate: a sha256 fingerprint over the exact public consent
@@ -186,20 +191,34 @@ function proofOf(view) {
 }
 
 /**
+ * Can this address, checked from this vantage, give the reach the app needs? Never an address only this
+ * computer can open. Internet: public HTTPS checked from the public side or through the public address from
+ * this device. Tailnet: HTTPS. Local network: a private host, over HTTPS or, when the app asked for it, HTTP.
+ */
+function addressFits(url, vantage, providerReach, needs) {
+  if (providerReach !== needs.reach || typeof url !== 'string') return false;
+  let parsed;
+  try { parsed = new URL(url); } catch { return false; }
+  const host = hostReach(parsed.hostname);
+  if (host === 'this-device') return false;
+  if (needs.reach === 'internet') return ['public', 'this-device'].includes(vantage) && parsed.protocol === 'https:' && host === 'internet';
+  if (vantage === 'none') return false;
+  if (needs.reach === 'tailnet') return parsed.protocol === 'https:';
+  return host === 'lan' && (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && needs.transport === 'http'));
+}
+
+/**
  * The address a person may be given now, or null. A public HTTPS route is 'on' only with a verified proof
  * still inside its validity, checked from a vantage that went through the public address (the public relay,
  * or this device fetching the public HTTPS origin), for a provider that declares internet reach, at an
  * https address whose host is not this computer's or a local network's.
  */
-function currentAddress(proof, { url, providerReach, canChange }, at) {
+function currentAddress(proof, { url, providerReach, canChange, needs = DEFAULT_NEEDS }, at) {
   if (!proof || proof.url !== url || typeof url !== 'string') return null;
   const until = Date.parse(proof.validUntil ?? ''), verified = Date.parse(proof.verifiedAt ?? '');
   if (!Number.isFinite(until) || until <= at || !Number.isFinite(verified)) return null;
-  if (!['public', 'this-device'].includes(proof.vantage) || providerReach !== 'internet') return null;
-  let parsed;
-  try { parsed = new URL(url); } catch { return null; }
-  if (parsed.protocol !== 'https:' || hostReach(parsed.hostname) !== 'internet') return null;
-  return { url, reach: 'internet', canChange, verifiedAt: proof.verifiedAt, validUntil: proof.validUntil,
+  if (!addressFits(url, proof.vantage, providerReach, needs)) return null;
+  return { url, reach: needs.reach, canChange, verifiedAt: proof.verifiedAt, validUntil: proof.validUntil,
     check: { vantage: proof.vantage, streaming: proof.streaming } };
 }
 
@@ -273,6 +292,9 @@ function usableNow(candidate, at) {
 /** The content fields of a stored record, or null. */
 const contentOf = record => record ? Object.fromEntries(CONTENT_FIELDS.map(field => [field, record[field]])) : null;
 
+const CHECKED_FORMATS = ['https-origin', 'domain', 'text'];
+const REACH_WORDS = { internet: 'a public HTTPS address', tailnet: 'a tailnet address', lan: 'a local network address' };
+const REACH_CLIENTS = { internet: 'public internet clients', tailnet: 'devices on your tailnet', lan: 'devices on your local network' };
 const STAGE_WORDS = Object.freeze({ checking: 'Checking the ways this app can be reached', opening: 'Opening the address',
   proving: 'Checking that the address reaches this app' });
 
@@ -307,7 +329,7 @@ export function createForward(api, { home, now = Date.now, reconnect } = {}) {
   function admit(request, managed) {
     if (request === undefined || request === null || typeof request !== 'object' || Array.isArray(request))
       throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
-    const { app, port, policy = {}, onAction, owner, adopt, routeId, protection = 'unknown', ...rest } = request;
+    const { app, port, policy = {}, onAction, owner, adopt, routeId, protection = 'unknown', needs, way, ...rest } = request;
     if (typeof app !== 'string' || !APP.test(app))
       throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -324,9 +346,12 @@ export function createForward(api, { home, now = Date.now, reconnect } = {}) {
     if (!PROTECTIONS.includes(protection)) throw gozarError('invalid_input', 'protection must be sign-in-required, open or unknown');
     if (routeId !== undefined && (typeof routeId !== 'string' || !OWNER.test(routeId)))
       throw gozarError('invalid_input', 'routeId must be a printable id of 1..256 characters');
+    if (!managed && (needs !== undefined || way !== undefined)) throw gozarError('invalid_input', 'needs and way are forward.start options');
     // One policy implementation validates and interprets the request: the selector's closed vocabulary.
     selectForwardCandidate({ candidates: [], policy });
-    return { app, port, policy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined,
+    const admittedNeeds = forwardNeeds(needs);
+    if (way !== undefined) parseWay(way);
+    return { app, port, policy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, needs: admittedNeeds, way: way ?? null,
       adopt: adopt ? { kind: adopt.kind, id: adopt.id, generation: adopt.generation } : null, protection,
       // A durable route keeps one id: an adopted durable route keeps its own; the default is forward-<app>.
       routeId: adopt?.kind === 'durable' ? adopt.id : routeId ?? null };
@@ -342,7 +367,7 @@ export function createForward(api, { home, now = Date.now, reconnect } = {}) {
     }
   }
 
-  const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, owner: admitted.owner,
+  const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, owner: admitted.owner, needs: admitted.needs, way: admitted.way,
     ownerGiven: admitted.ownerGiven, adopt: admitted.adopt, protection: admitted.protection, routeId: admitted.routeId, target: `127.0.0.1:${admitted.port}`,
     policy: admitted.policy, onAction: admitted.onAction, state: openForwardState({ home, app: admitted.app }),
     release: lease?.release ?? null, leasePath: lease?.leasePath ?? null, now, retry, managed });
@@ -365,12 +390,69 @@ export function createForward(api, { home, now = Date.now, reconnect } = {}) {
     run.boot(() => acquire(admitted));
     return run.route;
   };
+
+  /**
+   * plan({ app, port, needs, protection, owner, policy }): the ways this app can be reached now, recommended
+   * first, from fresh catalog reads. Read-only: it starts, writes and asks nothing. plan.diagnostics(request)
+   * gives each absent way with the observed facts that keep it out.
+   */
+  async function survey(request) {
+    if (request === null || typeof request !== 'object' || Array.isArray(request))
+      throw gozarError('invalid_input', 'plan needs { app, port } and optionally needs, protection, owner and policy');
+    const extra = Object.keys(request).filter(key => !['app', 'port', 'needs', 'protection', 'owner', 'policy'].includes(key));
+    if (extra.length) throw gozarError('invalid_input', `plan does not take ${extra.sort().join(', ')}`);
+    const admitted = admit(request, true);
+    const scope = { owner: admitted.owner, target: `127.0.0.1:${admitted.port}`, home, app: admitted.app, routeId: null, needs: admitted.needs };
+    const candidates = [];
+    for (const kind of kindsFor(admitted.policy.lifetime ?? 'prefer-lasting'))
+      for (const candidate of (await api.catalogRoutes(queryFor(kind, scope)))?.candidates ?? []) candidates.push({ kind, candidate });
+    return { admitted, ...forwardWays({ candidates, policy: admitted.policy, needs: admitted.needs }) };
+  }
+  forward.plan = async function plan(request) {
+    const { admitted, ways } = await survey(request);
+    let saved = null;
+    try { saved = (await openForwardState({ home, app: admitted.app }).read())?.approval ?? null; } catch { saved = null; }
+    return ways.map(way => publicWay(way, saved, admitted.protection));
+  };
+  forward.plan.diagnostics = async function diagnostics(request) {
+    const { absent } = await survey(request);
+    return absent.map(row => ({ way: row.provider ? wayId(row.provider, row.kind) : null, ...row }));
+  };
   return forward;
 }
 
+/** What one listed way asks of the person, by the kind of answer each step takes. */
+const askOf = action => action.kind === 'provide-value' ? (action.step?.options?.length ? 'choice' : 'value')
+  : action.kind === 'provide-secret' ? 'secret' : action.kind === 'open-url' ? 'open' : 'approve';
+
+/** One way as plan() lists it: words and facts to show, how many steps it takes and what they ask. */
+function publicWay(way, saved, protection) {
+  const candidate = way.candidate, properties = candidate.properties ?? {};
+  let approved = false;
+  try { approved = way.ready && assentMatches(saved, approvalIdentity(candidate, protection)); } catch { approved = false; }
+  const actions = way.ready ? [] : candidate.setup.actions;
+  return {
+    id: wayId(candidate.providerId, way.kind), kind: way.kind, lifetime: way.kind === 'durable' ? 'lasting' : 'session',
+    words: { name: candidate.display?.label ?? candidate.providerId, description: candidate.display?.description ?? null,
+      needs: candidate.display?.needs ?? null },
+    facts: [
+      { id: 'cost', label: 'Cost', value: properties.cost?.summary ?? null },
+      { id: 'provider-can-read', label: 'The provider can read the traffic', value: properties.traffic?.providerCanReadPayload ?? null },
+      { id: 'needs-account', label: 'Needs an account', value: properties.needsAccount ?? null },
+      { id: 'transport', label: 'Transport', value: properties.transport ?? null },
+      { id: 'proof', label: 'How the address is checked', value: properties.proof?.vantage ?? null },
+    ],
+    steps: actions.length + (approved ? 0 : 1),
+    asks: [...new Set([...actions.map(askOf), ...(approved ? [] : ['approve'])])],
+    reach: properties.reach ?? null,
+    addressMayChange: properties.address?.stability !== 'stable',
+  };
+}
+
 class ManagedRun {
-  constructor({ api, home, app, owner, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false }) {
-    Object.assign(this, { api, home, app, owner, ownerGiven, adopt, protection, routeId, target, policy, onAction, state, now, retry, managed });
+  constructor({ api, home, app, owner, needs = DEFAULT_NEEDS, way = null, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false }) {
+    // needs: what the app needs from an address; way: a way the app or person chose (provider:kind), or null.
+    Object.assign(this, { api, home, app, owner, needs, way, ownerGiven, adopt, protection, routeId, target, policy, onAction, state, now, retry, managed });
     this.leasePath = leasePath;
     this.releaseManager = release;
     this.runIdentity = null;
@@ -720,6 +802,7 @@ class ManagedRun {
       ...(meta.blocked ? { blocked: meta.blocked } : {}),
       ...(meta.outcome ? { outcome: meta.outcome } : {}),
       ...(consent ? { target: descriptor.target } : {}),
+      ...(consent && meta.reach ? { reach: meta.reach, check: { vantage: meta.vantage } } : {}),
     };
     return { id, revision: `rev_${digest24([body, meta.digest ?? null])}`, generation: record?.run.generation ?? null, ...body };
   }
@@ -753,7 +836,12 @@ class ManagedRun {
     let mapped = null;
     if (only('approve') && given.approve === false) mapped = { approve: false };
     else if (current.kind === 'approve' || current.kind === 'open') mapped = only('approve') && given.approve === true ? { approve: true } : null;
-    else if (current.kind === 'value') mapped = only('value') && typeof given.value === 'string' ? { approve: true, value: given.value } : null;
+    else if (current.kind === 'value' && only('value') && typeof given.value === 'string') {
+      // A format Gozar knows is checked here, before anything acts; the step stays as it is.
+      const value = CHECKED_FORMATS.includes(current.format) ? checkValue(current.format, given.value) : given.value;
+      if (value === null) return Promise.reject(gozarError('invalid_input', `The value is not a valid ${current.format}; nothing was done`));
+      mapped = { approve: true, value };
+    }
     else if (current.kind === 'choice') mapped = only('choice') && current.options.some(option => option.value === given.choice) ? { approve: true, value: given.choice } : null;
     else if (current.kind === 'secret') mapped = only('secret') && typeof given.secret === 'string' && given.secret ? { approve: true, secret: given.secret } : null;
     if (!mapped) return Promise.reject(gozarError('invalid_input', `A ${current.kind} step takes ${({ approve: '{ approve: true }', open: '{ approve: true }',
@@ -896,7 +984,7 @@ class ManagedRun {
         current = listed.find(candidate => candidate.consent?.consentFactsDigest === view.consentFactsDigest) ?? null;
       } catch { current = null; }
       if (current) {
-        const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy });
+        const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy, needs: this.needs, way: this.way });
         if (outcome.outcome !== 'selected' || outcome.candidate !== current) current = null;
       }
     }
@@ -968,19 +1056,25 @@ class ManagedRun {
   }
 
   async observeKinds() {
+    if (this.way) {
+      // The chosen way only: its own kind and provider, never a substitute the person did not choose.
+      const { kind, providerId } = parseWay(this.way);
+      const candidates = (await this.api.catalogRoutes({ ...queryFor(kind, this), providerId }))?.candidates ?? [];
+      return selectForwardCandidate({ candidates: candidates.map(candidate => ({ kind, candidate })), policy: this.policy, needs: this.needs, way: this.way });
+    }
     const kinds = kindsFor(this.policy.lifetime ?? 'prefer-lasting');
     const catalogs = {};
     const envelopes = kind => (catalogs[kind] ?? []).map(candidate => ({ kind, candidate }));
     // A ready durable route answers without anonymous-session probes; any other outcome needs the rest.
     if (kinds.includes('durable')) {
       catalogs.durable = await this.catalog('durable');
-      const lasting = selectForwardCandidate({ candidates: envelopes('durable'), policy: this.policy });
+      const lasting = selectForwardCandidate({ candidates: envelopes('durable'), policy: this.policy, needs: this.needs });
       if (lasting.outcome === 'selected') return lasting;
     }
     for (const kind of kinds) if (!catalogs[kind]) catalogs[kind] = await this.catalog(kind);
     const all = [];
     for (const kind of kinds) all.push(...envelopes(kind));
-    return selectForwardCandidate({ candidates: all, policy: this.policy });
+    return selectForwardCandidate({ candidates: all, policy: this.policy, needs: this.needs });
   }
 
   async catalog(kind) {
@@ -1020,7 +1114,7 @@ class ManagedRun {
     try { current = await this.pinnedCandidate(kind, saved.provider); }
     catch { return null; }  // no current SDK authority is read: conservative, the route is settled instead
     if (!current) return null;
-    const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy });
+    const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy, needs: this.needs, way: this.way });
     if (outcome.outcome !== 'selected' || outcome.candidate !== current) return null;
     if (!assentMatches(saved, approvalIdentity(current, this.protection))) return null;
     await this.save(content => ({ ...content, run: { ...content.run, phase: 'active', provider: saved.provider } }));
@@ -1235,7 +1329,8 @@ class ManagedRun {
     if (!assentMatches(saved, identity) || this.forcedReason) {
       const reason = this.forcedReason ?? approvalReason(saved, identity);
       const answer = await this.ask(this.consentDescriptor(kind, candidate), { purpose: 'consent', provider: candidate.providerId,
-        actionId: `approve-route:${kind}`, digest: identity.fingerprint, reason });
+        actionId: `approve-route:${kind}`, digest: identity.fingerprint, reason,
+        reach: candidate.properties?.reach ?? null, vantage: candidate.properties?.proof?.vantage ?? null });
       if (answer.approve !== true) return this.stopRun('The user declined this forward step');
       this.checkFenced();
       // A fresh current grant after the held await; the SDK's redemption re-proves it independently.
@@ -1293,6 +1388,13 @@ class ManagedRun {
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
       const refused = gozarError('provider_unavailable', 'The route was allocated but its publication was not verified. For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.');
       if (view) refused.route = view;
+      await this.retainFailedAllocation(refused, operationId);
+      throw refused;
+    }
+    // A managed route takes only an address that can give the reach the app needs; another is removed at once.
+    if (this.managed && !addressFits(view.published, proofOf(view)?.vantage, candidate.properties?.reach ?? null, this.needs)) {
+      const refused = gozarError('provider_unavailable', `The provider published an address that does not give the ${this.needs.reach} reach this app needs`);
+      refused.route = view;
       await this.retainFailedAllocation(refused, operationId);
       throw refused;
     }
@@ -1438,7 +1540,7 @@ class ManagedRun {
     const at = this.at(), record = this.record;
     const fenced = this.stopped || (this.closing && !this.released);
     const address = fenced ? null : currentAddress(this.proof, { url: this.currentUrl, providerReach: this.pub?.reach ?? null,
-      canChange: this.pub ? this.pub.provider.address.stability !== 'stable' : true }, at);
+      canChange: this.pub ? this.pub.provider.address.stability !== 'stable' : true, needs: this.needs }, at);
     const debt = record?.cleanup?.certainty === 'unconfirmed';
     const status = address ? 'on'
       : debt ? 'cleanup-unconfirmed'
@@ -1454,7 +1556,7 @@ class ManagedRun {
       status,
       exposure: exposureOf(record, !!this.releaseManager),
       address,
-      way: this.pub ? { id: this.pub.provider.id, kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
+      way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
         words: { name: this.pub.provider.label ?? this.pub.provider.id }, provider: this.pub.provider } : null,
       step: fenced ? null : this.step,
       progress: stage ? { stage, words: STAGE_WORDS[stage] } : null,
@@ -1705,8 +1807,8 @@ class ManagedRun {
     return {
       step: 'approve-route',
       kind: 'consent',
-      label: `Publish ${this.app} at a public HTTPS address through ${candidate.display?.label ?? 'the selected provider'}`,
-      help: `The route reaches public internet clients over HTTPS and lasts ${kind === 'durable' ? 'as a persistent provider rule' : 'for this managed session'}.`,
+      label: `Publish ${this.app} at ${REACH_WORDS[this.needs.reach]} through ${candidate.display?.label ?? 'the selected provider'}`,
+      help: `The route reaches ${REACH_CLIENTS[this.needs.reach]} over ${candidate.properties?.transport === 'http' ? 'plain HTTP, which anyone on the path can read,' : 'HTTPS'} and lasts ${kind === 'durable' ? 'as a persistent provider rule' : 'for this managed session'}.`,
       disclosure: { revision: candidate.disclosure.revision, text: candidate.disclosure.text, links: candidate.disclosure.links },
       facts: candidate.consent?.facts ?? [],
       target: this.target,
