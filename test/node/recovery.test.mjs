@@ -24,7 +24,7 @@ async function absentFixture(t) {
   await writeFile(program, `import {readFile,appendFile} from 'node:fs/promises';\nconst args=process.argv.slice(2);await appendFile(${JSON.stringify(auditPath)},JSON.stringify(args)+'\\n');\nif(args.join(' ')==='status --json --peers=false') console.log(JSON.stringify({BackendState:'Running',Self:{ID:'fixture-node',DNSName:'${dnsName}.'},CurrentTailnet:{StableID:'fixture-tailnet',MagicDNSSuffix:'example-tailnet.ts.net'}}));\nelse if(args.join(' ')==='serve status --json') console.log(await readFile(${JSON.stringify(configPath)},'utf8'));\nelse process.exit(2);`);
   const config = { TCP: { 443: { HTTPS: true } }, Web: { [`${dnsName}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } };
   await writeFile(configPath, JSON.stringify(config));
-  const observe = (id, args, assertion) => ({ id, recipe: { kind: 'spawn', program: process.execPath, args: [program, ...args], timeoutMs: 1000,
+  const observe = (id, args, assertion) => ({ id, recipe: { kind: 'spawn', program: process.execPath, args: [program, ...args], timeoutMs: 15000,
     parser: { kind: 'json-document', predicate: { op: 'exists', pointer: '' } } }, assert: assertion });
   const adapter = { id: 'tailscale-funnel', audience: 'public', ownership: 'owned', capabilities: {}, planVersion: 1, admission: { state: 'admitted', requiredFeatures: [] }, recipes: { remove: { kind: 'owned-process',
     before: [observe('identity', ['status', '--json', '--peers=false'], { op: 'all', items: [

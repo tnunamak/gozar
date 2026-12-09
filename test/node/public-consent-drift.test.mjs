@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,writeFile,mkdtemp,rm} from 'node:fs/promises';
+import {readFile,writeFile,mkdtemp,realpath,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {fork} from 'node:child_process';
 import {join} from 'node:path';
@@ -340,7 +340,7 @@ function recoveryRead(result,route,cost,published){
 }
 
 for(const kind of ['attached','session'])test('invalid Cost retained withdrawal and restored-valid watch with independent live-host reader for '+kind,{timeout:90000},async t=>{
- const home=await mkdtemp(join(tmpdir(),'gozar-cost-reader-'));
+ const home=await realpath(await mkdtemp(join(tmpdir(),'gozar-cost-reader-')));
  let f,route,reader,stopped=false,readerStopped=false,primary,finished=false;
  try{
   f=await fixture(t,{home,runtimeCost:true,immutableDeclaration:true,kind,owner:'recovery-'+kind,operationId:'cost-recovery-'+kind});

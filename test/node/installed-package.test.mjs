@@ -168,7 +168,7 @@ console.log(JSON.stringify({ inventory, fixtureInventory, authorityInventory, in
   // 0.4 adds the external-route consent review/approval and the service context the host API uses; they ship from the same module.
   assert.deepEqual(seen.serviceExports, ['addService', 'approveExternalConsent', 'cancelHandBack', 'confirmHandBack', 'createServiceVerifier', 'releaseRoute', 'removeService',
     'reviewExternalConsent', 'statusServices', 'withServiceContext']);
-  assert.deepEqual(seen.testingExports, ['createReadContext', 'createRouteApi', 'createTestingGozar', 'fakeReadContext', 'fakeRegistry', 'fakeRouteScenarios'], 'the testing export is in the archive and names its public helpers');
+  assert.deepEqual(seen.testingExports, ['createReadContext', 'createRouteApi', 'createTestingGozar', 'createTestingWorld', 'fakeReadContext', 'fakeRegistry', 'fakeRouteScenarios'], 'the testing export is in the archive and names its public helpers');
   assert.deepEqual(seen.fakeIds, ['fake-0a1b2c3d']);
   assert.deepEqual(seen.fakeEligible, [true], 'the fake provider is listed from the installed bytes');
   assert.equal(seen.types, './packages/gozar-node/route-contract.d.ts');

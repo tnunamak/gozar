@@ -12,7 +12,6 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createServiceVerifier } from '@tnunamak/gozar';
@@ -23,14 +22,14 @@ import { verification } from '../../packages/gozar-node/service-state.mjs';
 import { scratch, query } from './route-schema-check.mjs';
 import { ExactAttemptHost } from './consumer-host-fixture.mjs';
 import { installFakeTailscale } from './fake-tailscale.mjs';
+import { processRunning } from './process-fixtures.mjs';
 
 const run = promisify(execFile);
 // Gozar removes an owned process by signalling its recorded pid and treats a zombie as gone. Node learns of the exit one event later, so a fixture
 // that only watched `exitCode` could still call a just-removed child present. This reads the same fact Gozar does.
 const liveChild = child => {
   if (child.exitCode !== null || child.signalCode !== null) return false;
-  try { const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8'); return stat.slice(stat.lastIndexOf(')') + 2)[0] !== 'Z'; }
-  catch { return false; }
+  return processRunning(child.pid);
 };
 
 export const PROVIDERS = ['localhost-run', 'tunnl-gg', 'lan', 'tailscale-funnel', 'tailscale-private'];

@@ -477,6 +477,7 @@ test('stand-in: a change before the first subscriber is replayed, then live chan
   assert.ok(originMoved, 'the verified origin change was persisted');
   const seen = [];
   resource.on('change', event => seen.push(event));
+  assert.ok(await waitFor(async () => seen.length >= 1), 'the earlier change is replayed to the new subscriber');
   await sleep(50);
   assert.equal(seen.length, 1);
   assert.deepEqual({ oldOrigin: seen[0].oldOrigin, newOrigin: seen[0].newOrigin },

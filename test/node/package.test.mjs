@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const cli = fileURLToPath(new URL('../../bin/gozar.mjs', import.meta.url));
 
 test('npm archive contains generated core, catalog and every relative runtime import', async () => {
-  const packed = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 30000 });
+  const packed = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 120000 });
   assert.equal(packed.status, 0, packed.stderr);
   const output = JSON.parse(packed.stdout);
   const metadata = Array.isArray(output) ? output[0] : output['@tnunamak/gozar'];

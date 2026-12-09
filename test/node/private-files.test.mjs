@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, lstat, unlink, symlink, chmod } from 'node:fs/promises';
 import { PrivateFiles } from '../../packages/gozar-node/private-files.mjs';
 import { fixture, effect, persist } from './helpers.mjs';
+import { processArgv } from './process-fixtures.mjs';
 
 test('credential materializes only in a mode 0600 private file; completion and journal contain handles only', async t => {
   const { journal } = await fixture(t, {});
@@ -57,7 +58,7 @@ test('owned-process resolves a private-file argv handle and removes only its rec
   assert.equal(created.ok, true, JSON.stringify(created));
   assert.equal(Number(created.result.stdout), secret.length);
   const processResource = journal.value.owned[created.result.resourceId];
-  const argv = await readFile(`/proc/${processResource.pid}/cmdline`, 'utf8');
+  const argv = await processArgv(processResource.pid);
   assert.equal(argv.includes(secret), false);
   assert.equal(argv.includes(path), true);
   assert.equal((await readFile(journal.path, 'utf8')).includes(secret), false);

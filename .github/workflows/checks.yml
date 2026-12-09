@@ -1,0 +1,72 @@
+name: PR checks
+
+# Runs the Node suite on Linux and macOS for every pull request and every push to main.
+# The compiled WASM core is not in git, so each job builds it with the same pinned wasm-bindgen as publish.yml.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            wasm_bindgen_target: x86_64-unknown-linux-musl
+            wasm_bindgen_sha256: b391448c4926ac4b11425a6752484d85164e72489d97804461d5e868c643b88a
+          - os: macos-latest # arm64
+            wasm_bindgen_target: aarch64-apple-darwin
+            wasm_bindgen_sha256: 2011b2027c3dc68616c3d3265be95f37e12fef8ef21e2dcf0011275da58d19bb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # same as publish.yml
+          cache: npm
+      - run: npm ci
+      - run: npm exec --offline -- tsc --version
+      - name: Install wasm-bindgen 0.2.105 and the WASM target
+        run: |
+          rustup target add wasm32-unknown-unknown
+          dir="$RUNNER_TEMP/wasm-bindgen"
+          mkdir -p "$dir"
+          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-${{ matrix.wasm_bindgen_target }}.tar.gz"
+          curl -sSfL "$url" -o "$dir/wb.tar.gz"
+          echo "${{ matrix.wasm_bindgen_sha256 }}  $dir/wb.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$dir/wb.tar.gz" -C "$dir" --strip-components=1
+          echo "$dir" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: bash scripts/build-wasm.sh
+      # Some tests require a private (mode 0700) ~/.tmp, as on a developer machine.
+      - run: mkdir -p ~/.tmp && chmod 700 ~/.tmp
+      # Unix socket paths are limited to about 100 bytes, so TMPDIR must be short. It must also be a real path:
+      # on macOS /tmp is a link to /private/tmp, and several tests compare the path they made with the path Gozar reports.
+      - name: Short real TMPDIR
+        run: echo "TMPDIR=$(cd "$(mktemp -d /tmp/gz.XXXXXXXX)" && pwd -P)" >> "$GITHUB_ENV"
+      # Eight test files at a time suits the 4-core Linux runner. On the 3-core macOS runner, one run in two stalled a session start for
+      # a minute at eight (none in four at three or four), so macOS runs four.
+      - name: Node tests
+        env:
+          GOZAR_TEST_CONCURRENCY: ${{ runner.os == 'macOS' && '4' || '8' }}
+        run: npm run test:node
+      - name: Rust tests
+        run: cargo test -p gozar-core --locked
+      - name: Package closure
+        run: node scripts/check-package.mjs
