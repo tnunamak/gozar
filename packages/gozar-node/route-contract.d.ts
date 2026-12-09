@@ -114,9 +114,18 @@ export type Properties = {
     stability: 'stable' | 'ephemeral' | 'unknown'; scope: string; conditions: string[];
     /** The public ports a route of the queried (or viewed) usage kind may use, in the order Gozar tries them; null when the provider assigns the port. */
     ports: number[] | null;
+    /**
+     * Whether the address carries a port number other than 443: for a route view, of the address it has; before that, of the address it
+     * would give. null when that is decided as the route starts or is not known.
+     */
+    portInAddress: boolean | null;
+    /** What a person reads beside an address that has or may have a port number, as Gozar wrote it; null when it has none. */
+    portNote: string | null;
   };
   cost: Cost;
   needsAccount: boolean | null;
+  /** Whether the account this way needs costs nothing; null when it needs none or its cost is not settled. */
+  accountFree: boolean | null;
   lifetimes: ('session' | 'attached' | 'durable')[];
   supervision: 'controller' | 'provider-persistent' | 'host-supervised';
   protocols: { sse: boolean; streamableHttp: boolean; oauthDcr: boolean };

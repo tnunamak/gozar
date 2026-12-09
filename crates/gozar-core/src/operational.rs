@@ -557,11 +557,26 @@ fn resolve_bindings(
                 if candidates.len() > 128 || occupied.iter().any(|p| !typed("port", p)) {
                     return Err("Invalid occupied port facts".into());
                 }
+                // A declared permitted set (for example the ports a provider policy allows) narrows the candidates;
+                // when it is declared but not captured, nothing is permitted.
+                let permitted = match spec.get("permitted") {
+                    None => None,
+                    Some(p) => Some(
+                        source(&e.facts, str_field(p, "source"))
+                            .and_then(|v| v.pointer(str_field(p, "pointer")))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ),
+                };
                 Some(
                     candidates
                         .iter()
                         .find(|p| {
-                            typed("port", p) && !protected.contains(p) && !occupied.contains(p)
+                            typed("port", p)
+                                && !protected.contains(p)
+                                && !occupied.contains(p)
+                                && permitted.as_ref().is_none_or(|set| set.contains(p))
                         })
                         .cloned()
                         .ok_or("All explicit listener candidates are occupied or protected")?,
@@ -731,6 +746,26 @@ fn capture(
         }
         return Ok(json!(ports));
     }
+    if kind == "capability-ports" {
+        // Keys of one object that start with `prefix` and end in a comma-separated port list, such as
+        // `https://tailscale.com/cap/funnel-ports?ports=443,8443`. A key whose list is not plain ports adds nothing.
+        let prefix = str_field(spec, "prefix");
+        let pointer = pointer_text(str_field(spec, "pointer"), bindings)?;
+        let mut ports = std::collections::BTreeSet::new();
+        if let Some(map) = doc.pointer(&pointer).and_then(Value::as_object) {
+            for key in map.keys() {
+                let Some(list) = key.strip_prefix(prefix).filter(|_| !prefix.is_empty()) else {
+                    continue;
+                };
+                let parsed: Option<Vec<u64>> = list
+                    .split(',')
+                    .map(|p| p.parse::<u64>().ok().filter(|n| *n > 0 && *n <= 65535))
+                    .collect();
+                ports.extend(parsed.unwrap_or_default());
+            }
+        }
+        return Ok(json!(ports));
+    }
     let pointer = pointer_text(str_field(spec, "pointer"), bindings)?;
     let values = values_at(doc, &pointer);
     if values.is_empty() && spec.get("optional") == Some(&Value::Bool(true)) {
@@ -868,6 +903,14 @@ fn assertion(
                     && ports.iter().all(|p| typed("port", p))
                     && !ports.contains(&expanded["port"])
             }),
+        "port-in-set" => selected
+            .pointer(&pointer)
+            .and_then(Value::as_array)
+            .is_some_and(|ports| {
+                typed("port", &expanded["port"])
+                    && ports.iter().all(|p| typed("port", p))
+                    && ports.contains(&expanded["port"])
+            }),
         "exact-route" => expanded
             .get("expected")
             .is_some_and(|v| selected.pointer(&pointer) == Some(v)),
@@ -939,7 +982,7 @@ fn valid_assertion(rule: &Value, depth: usize) -> bool {
             &["op", "fact", "endpoint", "upstream", "policyRef", "origin"]
         }
         "private-file" => &["op", "binding", "mode", "parentMode", "owner"],
-        "port-unoccupied" => {
+        "port-unoccupied" | "port-in-set" => {
             if rule.get("source").is_none()
                 || rule.get("pointer").is_none()
                 || rule.get("port").is_none()
@@ -977,6 +1020,7 @@ fn valid_capture(spec: &Value, depth: usize) -> bool {
         "trimTrailingDot",
         "fields",
         "paths",
+        "prefix",
     ];
     if spec
         .as_object()
@@ -989,6 +1033,13 @@ fn valid_capture(spec: &Value, depth: usize) -> bool {
             .get("fields")
             .and_then(Value::as_object)
             .is_some_and(|o| o.len() <= 32 && o.values().all(|v| valid_capture(v, depth + 1))),
+        "capability-ports" => {
+            spec.get("pointer").is_some_and(Value::is_string)
+                && spec
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty())
+        }
         "port-set" => spec
             .get("paths")
             .and_then(Value::as_array)
@@ -1238,6 +1289,7 @@ fn admissible(a: &Adapter, state: &State) -> Result<(), String> {
                         "trimTrailingDot",
                         "candidates",
                         "protectedPorts",
+                        "permitted",
                         "materialize",
                         "provision",
                     ]

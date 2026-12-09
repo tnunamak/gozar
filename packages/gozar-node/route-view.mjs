@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import {readRecord} from './service-state.mjs';
 import { enrichRoute, cleanupForSession } from './embedding-state.mjs';
 import {cleanupRecovery} from './embedding-projections.mjs';
+import { PORT_NOTE, addressFacts, accountFreeOf } from './address-facts.mjs';
+export { PORT_NOTE, addressFacts, accountFreeOf, portInAddress } from './address-facts.mjs';
 
 import { gozarError, normalizeError } from './error-normalizer.mjs';
 export { gozarError, normalizeError };
@@ -24,8 +26,8 @@ export function checkRef(request) {
 export const unknownProperties = () => ({
   reach: 'unknown', transport: 'https',
   traffic: { tlsTermination: 'unknown', providerCanReadPayload: null, readers: [], metadataVisibleTo: [], evidenceRef: null },
-  address: { stability: 'unknown', scope: 'owner-managed', conditions: [], ports: null },
-  cost: { kind: 'unknown', summary: 'Cost is not known to Gozar' },
+  address: { stability: 'unknown', scope: 'owner-managed', conditions: [], ports: null, portInAddress: null, portNote: PORT_NOTE },
+  cost: { kind: 'unknown', summary: 'Cost is not known to Gozar' }, accountFree: null,
   needsAccount: null, lifetimes: ['durable'], supervision: 'host-supervised',
   protocols: { sse: false, streamableHttp: false, oauthDcr: false },
   proof: { vantage: 'none', checks: [] },
@@ -39,13 +41,14 @@ const usageEntry = (definition, kind) => definition?.byUsage?.[kind] ?? {};
 export const needsFor = (definition, kind) => usageEntry(definition, kind).needs ?? definition.needs ?? '';
 
 /**
- * A definition may leave out the two facts that came after 0.2; the consumer shape always carries them, saying "none" when
+ * A definition may leave out the facts that came after 0.2; the consumer shape always carries them, saying "none" when
  * unknown. With the definition and a usage kind, the ports are that kind's.
  */
 export const completeProperties = (properties, definition, kind) => {
   const own = usageEntry(definition, kind);
   const ports = Object.hasOwn(own, 'ports') ? own.ports : properties.address.ports ?? null;
-  return { ...properties, address: { ...properties.address, ports }, proof: properties.proof ?? { vantage: 'none', checks: [] } };
+  return { ...properties, address: addressFacts({ ...properties.address, ports }), accountFree: accountFreeOf(properties),
+    proof: properties.proof ?? { vantage: 'none', checks: [] } };
 };
 
 /**
@@ -66,6 +69,8 @@ const challengeChecks = origin => (typeof origin === 'string' && origin.startsWi
 const debtMessage = debt => typeof debt === 'string' ? debt : debt?.message ?? debt?.reason ?? 'Cleanup is incomplete';
 
 function view({ handle, origin, published, state, ownership, properties, ingress = null, verification, limits, cleanup = { state: 'none' }, target, bindTarget, expiresAt, validUntil, now, facts,consentChange,consentFactsDigest,operationId,binding }) {
+  // The address facts are those of the address this route has, once it has one.
+  if (properties?.address) properties = { ...properties, address: addressFacts(properties.address, origin), accountFree: accountFreeOf(properties) };
   return enrichRoute({ schemaVersion: 2, handle: { kind: handle.kind, id: handle.id, generation: handle.generation }, origin, published, state, ownership,
     properties, ingress, verification, limits, cleanup,...(binding?{binding}:{}),...(consentChange?{consentChange}:{}),...(consentFactsDigest?{consentFactsDigest}:{}),operationId:operationId??null }, { target, bindTarget, expiresAt, validUntil, now, facts });
 }

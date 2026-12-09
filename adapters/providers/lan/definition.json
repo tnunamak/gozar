@@ -24,6 +24,7 @@
           "firewall and routing are the owner\u2019s prerequisites",
           "no TLS: HTTPS-required clients cannot use it"
         ],
+        "portInAddress": true,
         "ports": null
       },
       "cost": {

@@ -25,9 +25,44 @@ export class SessionAllocation {
     this.hostLimitations = new Set();
     this.keyLease = null;
     this.heldProbe = null;
+    this.providerExitedBeforeAnnouncing = false;
+    this.onProviderExit = onProviderExit;
+    this.rotated = false;
     this.driver = driver ?? new EffectDriver({ adapters, journal, sessionId, targetPort, origin, bindAddresses, firewallApproved,
-      // Told to the session controller, which decides what the loss means. Never awaited from the effect completion it must drain.
-      onExit: () => { if (!this.driver.stopped) setImmediate(() => Promise.resolve(onProviderExit ? onProviderExit() : this.shutdown()).catch(() => {})); } });
+      onExit: () => this.providerLost(),
+      onProcessOutput: row => this.observeRouteOutput(row) });
+  }
+
+  // Told to the session controller, which decides what the loss means. Never awaited from the effect completion it must drain.
+  providerLost() {
+    if (this.driver.stopped) return;
+    setImmediate(() => Promise.resolve(this.onProviderExit ? this.onProviderExit() : this.shutdown()).catch(() => {}));
+  }
+
+  /**
+   * A relay can give the route a new name while its tunnel stays open. Consent and proof cover one exact origin, so a new origin
+   * announced by the owned process ends the route, just as a process exit does.
+   * The core decides what counts as an origin: its own `owned-process-origin` transition reads the line with the create recipe's URL parser
+   * and says whether it is a replacement. That transition runs here on a copy of the state and its result is dropped; only the verdict is used.
+   * The same origin printed again, and any line the parser does not accept, change nothing.
+   */
+  observeRouteOutput(row) {
+    const line = row.completeLine;
+    if (line === undefined || this.driver.stopped || this.rotated || !this.state) return;
+    const parser = this.adapters.find(item => item.id === row.adapterId)?.recipes?.create?.parser;
+    const prefix = parser?.kind === 'url' ? parser.prefix : undefined;
+    if (!prefix || !line.includes(prefix)) return;
+    // Candidate tokens only: a prefix up to the next space or escape. The core's parser alone accepts or refuses each one.
+    for (let at = line.indexOf(prefix); at !== -1; at = line.indexOf(prefix, at + 1)) {
+      const origin = line.slice(at).split(/[\s\u001b]/, 1)[0];
+      let verdict;
+      try {
+        verdict = this.step({ state: this.state, adapters: this.adapters, requirements: this.requirements, host: { ...this.driver.host, nowMs: this.driver.nowMs() },
+          command: { type: 'owned-process-origin', sessionId: this.sessionId, adapterId: row.adapterId, resourceId: row.resourceId, continuityRef: row.continuityRef,
+            allocationGeneration: row.generation, origin, line } });
+      } catch { continue; }
+      if (verdict.events?.some(item => item.type === 'route-change' || item.type === 'route-lost')) { this.rotated = true; this.providerLost(); return; }
+    }
   }
 
   // Only core transitions are serialized. Slow effects do not prevent a stop from fencing the allocation.
@@ -57,6 +92,8 @@ export class SessionAllocation {
   async dispatch(effect) {
     const completion = await this.driver.execute(effect);
     if (!completion.ok && completion.result?.code === 'needs-validation') this.hostLimitations.add(completion.result.detail);
+    // The provider process this session started ended before it announced anything, as a provider does when it refuses the listener.
+    if (!completion.ok && effect.operation === 'create' && typeof completion.result?.exitCode === 'number') this.providerExitedBeforeAnnouncing = true;
     const output = await this.apply(completion);
     await Promise.all(output.effects.map(next => this.schedule(next)));
   }
@@ -122,6 +159,20 @@ export class SessionAllocation {
       const result = await driver.probe({ ...request, ...refs });
       return { ...result, provenance: driver.proofProvenance };
     } finally { signal?.removeEventListener('abort', cancel); }
+  }
+
+  /**
+   * Starts once more in the same core session, as a new generation, after a start that published nothing. It first stops and reconciles
+   * that attempt exactly as `shutdown` does, and starts again only when every resource it owned is proven removed; otherwise it returns null
+   * and the debt stays recorded. The new attempt reads the provider afresh, so it never reuses a choice the failed attempt made.
+   */
+  async restart(command) {
+    const settled = await this.shutdown();
+    if (settled?.snapshot?.phase !== 'stopped' || settled.localCleanupFailures?.length || Object.keys(this.journal.value.owned ?? {}).length) return null;
+    this.driver.stopped = false;
+    this.heldProbe = null;
+    this.providerExitedBeforeAnnouncing = false;
+    return this.command(command);
   }
 
   shutdown() {

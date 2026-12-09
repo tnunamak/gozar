@@ -13,9 +13,9 @@
     },
     "unknowns": [
       "Public HTTPS and timed SSE require genuine intended-vantage instance proof before publication.",
-      "This exact current capability-port key is source-shaped from installed 1.104.6; unknown policy formats deny safely.",
+      "The funnel-ports capability key format is source-shaped from installed 1.104.6; only the ports it lists are used, and a key in an unknown format permits nothing.",
       "Foreground CLI watcher cleanup is owned by immutable process identity; any leftover or administrator-created mapping remains cleanup debt.",
-      "Some clients reject :8443; client compatibility is not implied by local status.",
+      "Port 443 is used when nothing on this node serves it; otherwise the address carries :8443 or :10000, which some clients reject. Client compatibility is not implied by local status.",
       "Operational recipe is active only after core/host feature admission."
     ],
     "recipes": {

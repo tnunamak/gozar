@@ -26,6 +26,7 @@
           "trial: uptime and URL lifetime are not guaranteed",
           "a new connection gets a new URL"
         ],
+        "portInAddress": false,
         "ports": null
       },
       "cost": {

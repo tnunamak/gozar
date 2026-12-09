@@ -1201,13 +1201,15 @@ export async function runAttachedController(directory, runtime = {}) {
     if(!releasing)releasingAt=now();
     releasing ??= (async () => {
       await creation;
+      // Cleanup that was already confirmed (a failed start withdraws the route and releases its configuration reference before
+      // `creation` settles) is final: a later release, such as the provider-loss callback, must not release the reference again.
+      if (lease.cleanup.state === 'confirmed') {lease.state='released';await save();return;}
       if (resourceRemoval) {
         // The route is already removed; only the configuration reference remains. A failed release keeps that debt recorded and retryable.
         try {await releaseUse();lease.state='released';lease.cleanup={state:'confirmed'};}
         catch (cause) {lease.state='uncertain';lease.cleanup={state:'unconfirmed',message:'Resource removed; configuration reference release remains unconfirmed'};}
         await save();return;
       }
-      if (lease.cleanup.state === 'confirmed') {lease.state='released';await save();return;}
       lease.state = 'releasing'; await save().catch(() => {});
       try {
         if(!receipt)throw gozarError('cleanup_debt','Startup outcome remains unknown; retain this recovery handle');

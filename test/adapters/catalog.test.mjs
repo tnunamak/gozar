@@ -88,13 +88,13 @@ test('auto-admitted projection contains detection only and no optimistic capabil
 test('Funnel and Serve never target protected ports or use global cleanup', () => {
   for (const id of ['tailscale-funnel', 'tailscale-private']) {
     const definition = definitions.find(item => item.id === id);
-    // Funnel may use 8443 then 10000; the Serve route keeps 10000 protected. Both always protect 443, 8444 and 9443.
-    const protectedPorts = id === 'tailscale-funnel' ? [443, 8444, 9443] : [443, 8444, 9443, 10000], candidates = id === 'tailscale-funnel' ? [8443, 10000] : [9444, 9445];
+    // Funnel uses 443 when free, then 8443, then 10000; the Serve route keeps 443 and 10000 protected. Both always protect 8444 and 9443.
+    const protectedPorts = id === 'tailscale-funnel' ? [8444, 9443] : [443, 8444, 9443, 10000], candidates = id === 'tailscale-funnel' ? [443, 8443, 10000] : [9444, 9445];
     assert.deepEqual([...definition.safety.protectedPorts].sort((a, b) => a - b), [...protectedPorts].sort((a, b) => a - b));
     assert.deepEqual(definition.safety.candidatePorts, candidates);
     assert.equal(definition.bindings.port.type, 'unused-port');
     assert.deepEqual(definition.bindings.port.candidates, candidates);
-    assert.deepEqual([...definition.bindings.port.protectedPorts].sort((a, b) => a - b), id === 'tailscale-funnel' ? [443, 8444, 9443] : [443, 10000]);
+    assert.deepEqual([...definition.bindings.port.protectedPorts].sort((a, b) => a - b), id === 'tailscale-funnel' ? [8444, 9443] : [443, 10000]);
     assert.ok(candidates.every(port => !definition.safety.protectedPorts.includes(port) && !definition.bindings.port.protectedPorts.includes(port)));
     for (const operation of ['create', 'remove']) {
       const recipe = definition.recipes[operation];

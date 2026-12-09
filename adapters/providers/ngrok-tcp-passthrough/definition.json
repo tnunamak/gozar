@@ -25,6 +25,7 @@
           "the listener lives only while the host process runs",
           "initial proof verifies the tunnel transport, not application identity or readiness"
         ],
+        "portInAddress": true,
         "ports": null
       },
       "cost": {

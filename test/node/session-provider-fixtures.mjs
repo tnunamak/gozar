@@ -51,7 +51,12 @@ const forward = (target, url, headers) => new Promise((resolve, reject) => {
     response.once('end', () => resolve({ status: response.statusCode, headers: response.headers, chunks }));
   }).once('error', reject);
 });
-const waitFirstOutput = child => new Promise(resolve => { const timer = setTimeout(() => resolve(''), 4000); child.stdout.once('data', chunk => { clearTimeout(timer); resolve(String(chunk)); }); });
+// The first thing a watcher says: a line on stdout (it is listening) or on stderr (the provider refused it), or nothing within 4 s.
+const waitFirstOutput = child => new Promise(resolve => {
+  const timer = setTimeout(() => resolve({ stdout: '', stderr: '' }), 4000);
+  child.stdout.once('data', chunk => { clearTimeout(timer); resolve({ stdout: String(chunk), stderr: '' }); });
+  child.stderr.once('data', chunk => { clearTimeout(timer); resolve({ stdout: '', stderr: String(chunk) }); });
+});
 
 /**
  * `options.acknowledge`  how the host answers: undefined = the exact-attempt host, false = no handler declared, or a function (request, host) -> reply.
@@ -142,7 +147,8 @@ export async function providerWorld(t, providerId, { acknowledge, hold, tailscal
     forwardTarget = async url => {
       const state = await fake.read();
       for (const entry of Object.values(state.foreground ?? {})) if (entry.exitedAt === undefined) {
-        const proxy = entry.config.Web?.[url.host]?.Handlers?.['/']?.Proxy; if (proxy) return proxy.replace(/^http:\/\//, '');
+        // tailscaled keys a Web rule by host and port, 443 included, while a URL on the default port has no port.
+        const proxy = entry.config.Web?.[`${url.hostname}:${url.port || 443}`]?.Handlers?.['/']?.Proxy; if (proxy) return proxy.replace(/^http:\/\//, '');
       }
       return null;
     };
@@ -157,9 +163,12 @@ export async function providerWorld(t, providerId, { acknowledge, hold, tailscal
         const handle = `fixture-tailscale-${++serial}`; owned.set(handle, { child, present: () => liveChild(child) });
         events.push({ at: 'allocate', handle });
         child.once('exit', () => events.push({ at: 'remove', handle }));
-        return { handle, pid: child.pid, stdout: first, stderr: '', exitCode: null };
+        return { handle, pid: child.pid, ...first, exitCode: null };
       } },
-      { kind: 'spawn', operation: 'read', handle: async ({ handle }) => ({ present: owned.get(handle)?.present() === true }) },
+      { kind: 'spawn', operation: 'read', handle: async ({ handle }) => {
+        const entry = owned.get(handle);
+        return entry?.present() === true ? { present: true } : { present: false, exitCode: entry?.child.exitCode ?? 0 };
+      } },
       { kind: 'spawn', operation: 'close', handle: async ({ handle }) => { owned.get(handle)?.child.kill('SIGTERM'); return { closed: true }; } },
       publicFetch,
     ];

@@ -7,13 +7,13 @@ const json = async path => JSON.parse(await readFile(new URL(path, root), 'utf8'
 const manifest = await json('adapters/manifest.json');
 const records = await Promise.all(manifest.normalizedDefinitions.map(async path => (await json(`adapters/${path}`)).definition));
 const contract = await json('adapters/plan-contract.json');
-const captureTypes = new Set(['bool', 'port', 'dns-name', 'opaque-ref', 'origin', 'mount', 'record', 'port-set']);
-const assertionOps = new Set(['all', 'not', 'equals', 'exists', 'verified', 'private-file', 'port-unoccupied', 'exact-route', 'owned-ledger-match', 'owned-route-absent']);
+const captureTypes = new Set(['bool', 'port', 'dns-name', 'opaque-ref', 'origin', 'mount', 'record', 'port-set', 'capability-ports']);
+const assertionOps = new Set(['all', 'not', 'equals', 'exists', 'verified', 'private-file', 'port-unoccupied', 'port-in-set', 'exact-route', 'owned-ledger-match', 'owned-route-absent']);
 function checkAssertion(rule) {
   assert.ok(assertionOps.has(rule.op), `unsupported assertion ${rule.op}`);
   if (rule.op === 'all') for (const child of rule.items ?? rule.rules ?? rule.predicates) checkAssertion(child);
   if (rule.op === 'not') checkAssertion(rule.predicate ?? rule.rule);
-  if (['port-unoccupied', 'exact-route', 'owned-ledger-match', 'owned-route-absent'].includes(rule.op)) {
+  if (['port-unoccupied', 'port-in-set', 'exact-route', 'owned-ledger-match', 'owned-route-absent'].includes(rule.op)) {
     assert.equal(typeof rule.source, 'string'); assert.equal(typeof rule.pointer, 'string');
   }
   if (rule.op === 'exact-route') assert.ok(Object.hasOwn(rule, 'expected'));
@@ -22,6 +22,7 @@ function checkAssertion(rule) {
 function checkCapture(spec) {
   assert.ok(captureTypes.has(spec.type));
   if (spec.type === 'port-set') { assert.ok(spec.paths.length); return; }
+  if (spec.type === 'capability-ports') assert.ok(typeof spec.prefix === 'string' && spec.prefix.length);
   assert.equal(typeof spec.pointer, 'string');
   if (spec.type === 'record') for (const child of Object.values(spec.fields)) checkCapture(child);
 }

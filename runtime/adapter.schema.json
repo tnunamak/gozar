@@ -443,6 +443,18 @@
                 "type": "integer",
                 "minimum": 1
               }
+            },
+            "portInAddress": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "portNote": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "additionalProperties": false
@@ -451,6 +463,12 @@
           "$ref": "#/$defs/Cost"
         },
         "needsAccount": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "accountFree": {
           "type": [
             "boolean",
             "null"

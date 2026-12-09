@@ -1,7 +1,8 @@
 // A fake `tailscale` CLI for session tests: it answers `status`, `serve status --json` and the foreground `funnel`
 // watcher from one state file, so the real core and the real effect driver run the Funnel recipe against it.
 //
-//   - `funnel` (and the private `serve`, without the AllowFunnel row) registers a Foreground entry for its port and stays alive. A port that is visible already is refused.
+//   - `funnel` (and the private `serve`, without the AllowFunnel row) registers a Foreground entry for its port and stays alive. A port that is visible already is refused:
+//     the watcher prints the error and exits 1 a moment later, as the real CLI does after asking tailscaled.
 //   - On SIGTERM the watcher records when it exited and leaves. The entry stays visible for `lingerMs` after that,
 //     which is how a tailscaled that tears a foreground session down late looks to `serve status`.
 //   - With `failServeStatus` set in the state, `serve status` fails, as a tailscaled that stops answering does.
@@ -39,7 +40,8 @@ if (args[0] === 'serve' && args[1] === 'status') { record(state); if (state.fail
 if (args[0] === 'funnel' || (args[0] === 'serve' && args[1] !== 'status')) {
   const port = Number(args.find(arg => arg.startsWith('--https='))?.slice(8)), target = args.at(-1), host = state.status.Self.DNSName.replace(/\\.$/, '');
   record(state);
-  if (state.refuseFunnel || takenPort(state, port)) { console.error('error: listener already exists for port ' + port); process.exit(1); }
+  // tailscaled refuses a port another listener holds; the CLI says so on stderr and exits non-zero after its round trip to the daemon.
+  if (state.refuseFunnel || takenPort(state, port)) { console.error('error: listener already exists for port ' + port); setTimeout(() => process.exit(1), 200); return; }
   const id = 'session-' + process.pid;
   const fresh = load();
   (fresh.foreground ??= {})[id] = { config: { TCP: { [port]: { HTTPS: true } }, Web: { [host + ':' + port]: { Handlers: { '/': { Proxy: target } } } }, ...(args[0] === 'funnel' ? { AllowFunnel: { [host + ':' + port]: true } } : {}) } };

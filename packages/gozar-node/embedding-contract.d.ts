@@ -49,6 +49,12 @@ export interface ProviderInventory {
  addressStability:Observation<'stable'|'ephemeral'>;
  idleTimeoutMs:Observation<number|null>;
  needsAccount:Observation<boolean>;
+ /** Whether the account the way needs costs nothing. Unknown with reason `no-account` when it needs none, `not-declared` when its cost is not settled. */
+ accountFree:Observation<boolean>;
+ /** Whether the address this way gives carries a port number other than 443. Unknown with reason `decided-at-start` when the way picks 443 or another port as it starts, `not-declared` when nothing says. */
+ portInAddress:Observation<boolean>;
+ /** What a person reads beside the way while its address has or may have a port number, as Gozar wrote it; null when it has none. */
+ portNote:string|null;
  availability:Availability;
  prerequisites:Prerequisite[];configuration:ProviderConfiguration;facts:Fact[];
  /** Present when the host factory caches polling reads: the honest freshness of this row's detection. */

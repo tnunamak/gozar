@@ -66,6 +66,17 @@ export async function recoverStop(directory) {
   return allocation.shutdown();
 }
 
+/**
+ * Whether a start that announced nothing asked the provider for the first of several candidate ports. Only then can a fresh read choose
+ * another one. A start the core stopped because every port was taken, or one that never reached the provider, is not retried.
+ */
+export function triedPreferredPort(snapshot, journal, providerPort) {
+  const candidates = providerPort?.candidates ?? [];
+  if (candidates.length < 2 || (snapshot?.limitations ?? []).includes(LISTENERS_TAKEN)) return false;
+  const creates = Object.values(journal?.value.intents ?? {}).filter(intent => intent.operation === 'create' && intent.record);
+  return creates.length === 1 && creates[0].record.bindings?.port?.value === candidates[0];
+}
+
 const stopped = (result, journal) => result?.snapshot?.phase === 'stopped' && !(result.localCleanupFailures?.length) && Object.keys(journal.value.owned ?? {}).length === 0;
 
 /**
@@ -193,14 +204,22 @@ export function sessionRecipeEffects({ adapter, readContext, request, handle, di
       await allocation.command({ type: 'detect' });
       await allocation.command({ type: 'recommend' });
       // Another session holding this installation key is a route conflict the app can act on; it is refused before the provider is touched.
-      const started = await allocation.command({ type: 'start', adapterId: definition.id, consent: true }).catch(error => { throw error?.code === 'route_conflict' ? refused(error) : error; });
+      const start = { type: 'start', adapterId: definition.id, consent: true };
+      let started = await allocation.command(start).catch(error => { throw error?.code === 'route_conflict' ? refused(error) : error; });
+      // The preferred port was free when it was read, but the provider process exited before announcing: something took the port before
+      // the listener started. Any other failed start (a host error, a proof failure) is not retried.
+      // Once every owned resource of that attempt is proven gone, start once more in the same session; the fresh read then picks the next free port.
+      if ((!allocation.heldProbe || !started.snapshot.candidate) && allocation.providerExitedBeforeAnnouncing && triedPreferredPort(started.snapshot, journal, providerPort)) {
+        const again = await allocation.restart(start);
+        if (again) started = again;
+      }
       if (!allocation.heldProbe || !started.snapshot.candidate) {
         // Nothing was announced. The controller removes through the same receipt, so a start that changed nothing ends confirmed and one that did stays debt.
         const failure = await sessionStartFailure(started.snapshot, { home, adapterId: adapter.id, loadDefinitionFor: runtime.loadDefinition, portHoldersOf: runtime.portHolders, sessionPort: port });
         throw runtimeFailure(Object.assign(failure, { cleanupReceipt: receipt() }));
       }
-      // The origin names the one provider port this session took; the other candidates are free again for others.
-      const taken = Number(new URL(started.snapshot.candidate).port);
+      // The origin names the one provider port this session took; the other candidates are free again for others. An https origin on 443 names no port.
+      const taken = Number(new URL(started.snapshot.candidate).port || 443);
       if (reservedPorts.length > 1 && reservedPorts.includes(taken)) await narrowSessionReservation({ home, port, providerPorts: [taken] }).catch(() => {});
       return receipt(started.snapshot.candidate);
     } catch (error) {

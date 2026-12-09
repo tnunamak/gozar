@@ -73,7 +73,9 @@ try {
   releaseLock = await acquireLiveLock(values.route);
   before = await routeBaseline(); report.before = before;
   if (values.route === 'tailscale-funnel') {
-    assertUnusedPort(before, 8443);
+    // The session takes the first free of 443, 8443 and 10000; the baseline must leave one of them free.
+    report.selectedFunnelPort = [443, 8443, 10000].find(port => { try { assertUnusedPort(before, port); return true; } catch { return false; } });
+    assert.ok(report.selectedFunnelPort, 'every authorized Funnel port is occupied');
   }
   if (values.route === 'tailscale-private') {
     report.selectedPrivatePort = [9444, 9445].find(port => { try { assertUnusedPort(before, port); return true; } catch { return false; } });
@@ -202,7 +204,7 @@ finally {
       if (before) {
         report.after = await routeBaseline();
         assert.equal(canonical(report.after), canonical(before), 'foreign routes or owned route residue changed baseline');
-        if (values.route === 'tailscale-funnel') assertUnusedPort(report.after, 8443);
+        if (report.selectedFunnelPort) assertUnusedPort(report.after, report.selectedFunnelPort);
         if (report.selectedPrivatePort) assertUnusedPort(report.after, report.selectedPrivatePort);
       }
     } catch (error) { report.result = 'failed'; report.baselineError = error.stack; report.zeroOwnedResidue = false; clean = false; }
