@@ -26,6 +26,7 @@ const FAST = { attempts: 3, baseMs: 20, capMs: 100 };
 // --- The fake world ------------------------------------------------------------------------------------------------
 
 const hex = n => n.toString(16).padStart(32, '0');
+const FIRST_MANAGEMENT_FIXTURE = 'synthetic-secret-1';
 const tailnetNode = { BackendState: 'Running', Self: { DNSName: 'fixture.node.invalid.', ID: 'fixture-node',
   CapMap: { https: [], funnel: [], 'https://tailscale.com/cap/funnel-ports?ports=443,8443,10000': [] } },
   CurrentTailnet: { MagicDNSEnabled: true, MagicDNSSuffix: 'node.invalid' }, CertDomains: ['fixture.node.invalid'] };
@@ -41,16 +42,20 @@ async function world(t) {
   const app = http.createServer((req, res) => { if (!verifier(req, res)) res.end('app'); });
   await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
   const port = app.address().port;
-  const w = { home, port, faults: { proof502: false, tokenStatus: 'active', noSsh: false }, reached: [], routes: [], processes: new Map(),
+  const w = { home, port, faults: { proof502: false, expireFirstManagement: false, noSsh: false }, reached: [], routes: [], processes: new Map(),
     tailnet: { config: {}, version: 1 }, ledger: new Map(), cloudflare: { tunnels: new Map(), dns: new Map(), config: new Map() }, serial: 0 };
 
-  const cloudflare = ({ method, path: full, body }) => {
+  const cloudflare = ({ method, path: full, token, body }) => {
     const ok = (result, extra = {}) => ({ status: 200, body: { success: true, result, ...extra } });
     const missing = { status: 404, body: { success: false } };
     const [path, query] = full.split('?');
     const q = new URLSearchParams(query ?? '');
     const cf = w.cloudflare;
-    if (path === '/user/tokens/verify') return ok({ status: w.faults.tokenStatus });
+    if (path === '/user/tokens/verify') {
+      // The old synthetic authorization stays expired while the person answers the new step.
+      // The replacement is not seen here until the SDK has accepted that step.
+      return ok({ status: w.faults.expireFirstManagement && token === FIRST_MANAGEMENT_FIXTURE ? 'expired' : 'active' });
+    }
     if (method === 'GET' && path === '/zones') return ok([{ id: hex(1), name: 'example.test', account: { id: hex(2), name: 'Acme' } }], { result_info: { total_pages: 1 } });
     let g = /^\/zones\/(\w+)\/dns_records(?:\/(\w+))?$/.exec(path);
     if (g) {
@@ -292,18 +297,22 @@ test('every step an app is shown carries what it needs to render and answer it',
 
 // --- A secret after a value ------------------------------------------------------------------------------------------
 
-test('a secret step after a saved value is taken (an earlier step saved a value, a later one asks for a secret)', { todo: 'Cloudflare: after values were saved, an expired API token still yields one secret step, not a second; the walk change for a re-authorize offer is not enough on its own' }, async t => {
+test('a secret step after a saved value is taken (an earlier step saved a value, a later one asks for a secret)', async t => {
   // Cloudflare saves the account and zone choices, then the person's API token expires: the same setup asks for a secret again.
   const w = await world(t);
   const route = w.start(w.forward(), { way: 'cloudflare-named:attached' });
   let secrets = 0, expired = false;
   const { final } = await drive(route, { answer: step => {
     if (step.kind === 'secret') secrets++;
-    // Once the hostname is chosen (values saved), the token stops being accepted: the next read asks for a secret again.
-    if (step.kind === 'value' && /Unused hostname/.test(step.words.title) && !expired) { expired = true; w.faults.tokenStatus = 'expired'; }
-    if (step.kind === 'secret' && secrets === 2) w.faults.tokenStatus = 'active';
-    return answerTo(step, { secret: `synthetic-secret-${secrets}` });
+    // The account and zone are saved. Authorization expires while the owner is choosing the hostname,
+    // before that answer can be applied. The engine must re-read and show the new authorization offer.
+    if (step.kind === 'value' && /Unused hostname/.test(step.words.title) && !expired) {
+      expired = true;
+      w.faults.expireFirstManagement = true;
+    }
+    return answerTo(step, { secret: secrets === 1 ? FIRST_MANAGEMENT_FIXTURE : `synthetic-secret-${secrets}` });
   } });
+  assert.equal(expired, true, 'the existing authorization expired while the hostname was being chosen');
   assert.equal(secrets, 2, 'the app was asked for the token a second time, after values were saved');
   on(final);
   assert.equal(final.address.url, 'https://app.example.test');

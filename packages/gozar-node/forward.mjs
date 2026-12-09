@@ -1558,13 +1558,13 @@ export class ManagedRun {
   async walkOperation({ base, operationId, view, configurationRevision, candidate }) {
     let offers = 0, blocked = null;
     const provider = base.providerId;
+    const isReauthorization = observed => ['expired', 'denied'].includes(observed?.state) &&
+      observed.nextAction?.kind === 'provide-secret' && observed.nextAction.step?.purpose === 'authorize';
     const scopeCandidate = candidate ?? { providerId: provider, configuration: { scopeId: view?.scope?.scopeId, revision: configurationRevision } };
     while (view) {
       const offer = view.nextAction;
       // An expired or denied setup can explicitly offer a fresh authorization, never a retry of the old approval.
-      const reauthorize = ['expired', 'denied'].includes(view.state) &&
-        offer?.kind === 'provide-secret' && offer.step?.purpose === 'authorize';
-      if (['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state) && !reauthorize) break;
+      if (['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state) && !isReauthorization(view)) break;
       if (!offer) { view = await this.pollOperation(); await this.setupResult(operationId); continue; }
       if (++offers > STEP_BUDGET) throw gozarError('provider_unavailable', 'The setup operation did not settle within its offer budget');
       const answer = await this.ask(this.setupDescriptor(offer), { purpose: 'setup', provider, operationId, actionId: offer.id,
@@ -1582,7 +1582,20 @@ export class ManagedRun {
       blocked = null;
       await this.journalEffect({ actionId: offer.id, actionDigest: typeof offer.digest === 'string' ? offer.digest : null, setupRevision: view.revision });
       await this.guardSend({ setupId: operationId });
-      view = await this.effect(() => this.api.runSetupAction(request));
+      try {
+        view = await this.effect(() => this.api.runSetupAction(request));
+      } catch (error) {
+        if (normalizeError(error).code !== 'consent_mismatch') throw error;
+        // The SDK re-observes the offer before admitting an answer. A credential can expire while the app
+        // is showing a value step, so that answer is refused before the walk receives the new offer.
+        await this.setupResult(operationId);
+        const fresh = await this.effect(() => this.api.readSetupOperation({ ...base, operationId })).catch(() => null);
+        if (!isReauthorization(fresh) || fresh.operationId !== operationId ||
+            fresh.scope?.scopeId !== view.scope?.scopeId || fresh.scope?.providerId !== provider ||
+            fresh.scope?.registryId !== view.scope?.registryId || fresh.revision === view.revision) throw error;
+        // Nothing from the refused answer is replayed; the new offer obtains its own answer and approval.
+        view = fresh;
+      }
       await this.setupResult(operationId);
       await this.journalEffect(null);
       this.checkFenced();

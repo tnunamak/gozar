@@ -395,6 +395,54 @@ test('a locked secret store blocks the step and stores nothing; the same step is
   await route.stop();
 });
 
+test('an SDK-refused setup answer shows a new authorization offer without replaying the old answer', async t => {
+  const s = await scripted(t);
+  const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
+  const value = setupAction({ id: 'label', kind: 'provide-value', label: 'Fixture label',
+    valueLabel: 'Label', valueFormat: 'text', step: { purpose: 'configure' } });
+  const reauthorization = setupAction({ id: 'fixture-access', kind: 'provide-secret', secretLabel: 'Fixture access',
+    step: { purpose: 'authorize' } });
+  let phase = 'entry', admittedLabel = 0;
+  const view = (request, state, revision, nextAction) => ({ operationId: request.operationId, state, revision, nextAction,
+    scope: { scopeId: 'scope-1', providerId: request.providerId, configurationRevision: 'cfg-1' } });
+  s.w.offer = entry;
+  s.w.setup = {
+    run(request) {
+      if (request.expectedSetupRevision === 0) return view(request, 'authorization-required', 1, entry);
+      if (request.actionId === 'entry') { phase = 'first-label'; return view(request, 'pending', 2, value); }
+      if (request.actionId === 'label' && phase === 'first-label') {
+        phase = 'expired';
+        throw Object.assign(new Error('Fixture setup offer changed'), { code: 'consent_mismatch' });
+      }
+      if (request.actionId === 'fixture-access' && phase === 'expired') {
+        assert.equal(request.expectedSetupRevision, 3);
+        assert.equal(request.value, undefined, 'the previous value is not carried into this answer');
+        phase = 'fresh-label';
+        return view(request, 'pending', 4, value);
+      }
+      assert.equal(phase, 'fresh-label', 'the value is never retried ahead of fresh authorization');
+      assert.equal(request.value, 'second answer');
+      admittedLabel++;
+      s.w.offer = null;
+      return view(request, 'complete', 5, null);
+    },
+    read(request) { assert.equal(phase, 'expired'); return view(request, 'expired', 3, reauthorization); },
+  };
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.step?.kind === 'approve')).step));
+  await route.answer(answerOf((await until(route, x => x.step?.kind === 'value')).step, { value: 'first answer' }));
+  const again = await until(route, x => x.step?.kind === 'secret' || x.error);
+  assert.equal(again.step?.kind, 'secret', JSON.stringify(again.error));
+  assert.equal(admittedLabel, 0);
+  assert.equal(s.count('readSetupOperation'), 1);
+  await route.answer(answerOf(again.step, { secret: 'inert-fixture-answer' }));
+  await route.answer(answerOf((await until(route, x => x.step?.kind === 'value')).step, { value: 'second answer' }));
+  const consent = await until(route, x => x.step?.kind === 'approve' || x.error);
+  assert.equal(consent.step?.kind, 'approve', JSON.stringify(consent.error));
+  assert.equal(admittedLabel, 1);
+});
+
 test('a restart offers the same setup step again when its effect provably never ran', async t => {
   const s = await scripted(t);
   const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });
