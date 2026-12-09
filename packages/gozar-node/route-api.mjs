@@ -33,6 +33,7 @@ import {attachedCleanupReference,attachedRemovalEvidence,finishCleanupController
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
 import {validateSocketDirectory} from './runtime-sockets.mjs';
 import {catalogFactsFor} from './catalog-facts.mjs';
+import {checkIngressRequest} from './ingress-registry.mjs';
 
 const lazy = loader => { let loaded; return () => (loaded ??= loader()); };
 const engine = lazy(() => import('./durable-route.mjs'));
@@ -200,6 +201,7 @@ export function createRouteApi(deps = {}) {
 
     /** A request with schemaVersion 1 is the route API; anything else is the legacy session call (handled by the caller). */
     expose: request => guard(async () => {
+      checkIngressRequest(request);
       const options = { ...await shared(request), ...deps.expose };
       await preflightExpose(request, options);
       // Recheck the same executable registry snapshot that minted this factory's approval.

@@ -101,10 +101,10 @@ export function createNamedAdapter({ detectBinary = async () => findOnPath('clou
         return { digest: sha({ target: request.target, origin: config.origin, port: config.port, tokenHash: sha(config.token) }), origin: config.origin, resourceKey,
           effects: [{kind:'process-runtime',operation:'open',target:request.target}], readback: { kind: 'attached', target: request.target, origin: config.origin }, cleanup: { kind: 'connector-process' }, precondition: null };
       },
-      async prepareProof(ctx, request) {
+      async prepareProof(ctx, request, _attempt, { ingressMark } = {}) {
         const config = settings(await ctx.configuration(null));
         if (!config) throw effectError('setup_required', 'Complete the connector inputs');
-        const gate = await createGate(Number(request.target.split(':').at(-1)), { listenPort: config.port, lifetimeMs: 2147483647 });
+        const gate = await createGate(Number(request.target.split(':').at(-1)), { listenPort: config.port, lifetimeMs: 2147483647, mark: ingressMark });
         const verify = async ({ origin, attempt }) => {
           let status = 'unverified';
           while (!attempt.signal.aborted && Date.now() < attempt.deadlineMs) {
