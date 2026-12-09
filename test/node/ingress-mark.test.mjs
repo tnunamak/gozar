@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createGate, NORMALISED_HEADER, ROUTE_MARK_HEADER, STRIPPED_FORWARDING_HEADERS } from '../../packages/gozar-node/gate.mjs';
-import { PROXIED_REQUEST, checkIngressRequest, classifyRequest, newRouteMark, registerRouteMark, unregisterRouteMark } from '../../packages/gozar-node/ingress-registry.mjs';
+import { PROXIED_REQUEST, attachInventory, checkIngressRequest, classifyRequest, newRouteMark, refreshInventory, registerRouteMark, resetIngressRegistry, unregisterRouteMark } from '../../packages/gozar-node/ingress-registry.mjs';
 import * as api from '../../packages/gozar-node/api.mjs';
 import { createNamedAdapter } from '../../adapters/providers/cloudflare-named/index.mjs';
 import { attachedStatus, closeAttachedRoute, openAttachedRoute } from '../../packages/gozar-node/attached-route.mjs';
@@ -41,7 +41,13 @@ function raw(port, headerLines, { path = '/mcp' } = {}) {
 }
 const rawGet = (port, headers = {}) => raw(port, [`Host: provider.example`, ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`)]);
 
-test.afterEach(() => { for (const key of ['a', 'b', 'c', 'ungated']) unregisterRouteMark(key); });
+// Each test starts with nothing recorded and one home whose records hold no route, so the inventory is known.
+test.beforeEach(async () => {
+  resetIngressRegistry();
+  attachInventory('/inventory-fixture', async () => []);
+  assert.equal(await refreshInventory('/inventory-fixture'), true);
+});
+test.after(() => resetIngressRegistry());
 
 test('a request proxied for a marked route carries the mark and classifies as that route', async t => {
   const app = await recordingApp(t), mark = newRouteMark();
@@ -119,7 +125,9 @@ test('an unregistered route, and a route replaced by a later generation, stop cl
   assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'a', generation: 1, mark: first }))), 'route_conflict');
   assert.equal(classifyRequest(request(second)).through, 'route', 'a refused registration changes nothing');
   assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'b', generation: 1, mark: second }))), 'invalid_input', 'one mark names one route');
-  unregisterRouteMark('a');
+  unregisterRouteMark('a', 1);
+  assert.equal(classifyRequest(request(second)).through, 'route', 'forgetting an earlier generation leaves the later one');
+  unregisterRouteMark('a', 2);
   assert.deepEqual(classifyRequest(request(second)), { through: 'not-a-route' });
 });
 
@@ -127,12 +135,67 @@ test('a registered route that bypasses the gate makes every unmarked answer unkn
   const mark = newRouteMark();
   registerRouteMark({ routeKey: 'a', generation: 1, mark });
   assert.deepEqual(classifyRequest({ headers: {} }), { through: 'not-a-route' });
-  registerRouteMark({ routeKey: 'ungated', ungated: true });
+  registerRouteMark({ routeKey: 'ungated', generation: 1, ungated: true });
   assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' });
   assert.deepEqual(classifyRequest({ headers: { [ROUTE_MARK_HEADER]: newRouteMark() } }), { through: 'unknown' }, 'a wrong mark may have come the ungated way');
   assert.deepEqual(classifyRequest({ headers: { [ROUTE_MARK_HEADER]: mark } }), { through: 'route', routeKey: 'a' }, 'a valid mark still names its route');
-  assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'ungated', ungated: true, mark }))), 'invalid_input');
-  unregisterRouteMark('ungated');
+  assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'ungated', generation: 2, ungated: true, mark }))), 'invalid_input');
+  unregisterRouteMark('ungated', 1);
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'not-a-route' });
+});
+
+test('a generation is replaced or forgotten only exactly: a late teardown, an earlier ungated record or a disagreeing replay never loses the live one', async () => {
+  const first = newRouteMark(), second = newRouteMark();
+  const request = mark => ({ headers: { [ROUTE_MARK_HEADER]: mark } });
+  registerRouteMark({ routeKey: 'a', generation: 2, mark: second });
+  // An earlier generation, marked or not, cannot replace the live one.
+  assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'a', generation: 1, ungated: true }))), 'route_conflict');
+  assert.equal(classifyRequest(request(second)).through, 'route');
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'not-a-route' });
+  // A teardown of the earlier generation arriving late forgets nothing.
+  unregisterRouteMark('a', 1);
+  assert.equal(classifyRequest(request(second)).through, 'route');
+  // The live generation recorded again with another mark, or without one, is ambiguous: neither mark, nor no mark, is trusted.
+  assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'a', generation: 2, mark: first }))), 'route_conflict');
+  for (const mark of [first, second]) assert.deepEqual(classifyRequest(request(mark)), { through: 'unknown' });
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' });
+  // The same record again agrees and changes nothing; an ungated replay of a marked generation is a disagreement too.
+  unregisterRouteMark('a', 2);
+  const third = newRouteMark();
+  registerRouteMark({ routeKey: 'c', generation: 1, mark: third });
+  registerRouteMark({ routeKey: 'c', generation: 1, mark: third });
+  assert.equal(classifyRequest(request(third)).through, 'route');
+  assert.equal(await codeOf(Promise.resolve().then(() => registerRouteMark({ routeKey: 'c', generation: 1, ungated: true }))), 'route_conflict');
+  assert.deepEqual(classifyRequest(request(third)), { through: 'unknown' });
+});
+
+test('the answer is unknown until every home is read, while a start is in flight, and after a read fails', async () => {
+  const { beginRouteStart, inventoryChanged } = await import('../../packages/gozar-node/ingress-registry.mjs');
+  resetIngressRegistry();
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' }, 'no home has been read');
+  let fail = true;
+  attachInventory('/inventory-a', async () => { if (fail) throw new Error('unreadable'); return []; });
+  assert.equal(await refreshInventory('/inventory-a'), false);
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' }, 'an unreadable home');
+  fail = false;
+  assert.equal(await refreshInventory('/inventory-a'), true);
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'not-a-route' });
+  const end = beginRouteStart();
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' }, 'a start in flight');
+  end();
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'not-a-route' });
+  // A second home that is not read yet makes the whole answer unknown.
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  attachInventory('/inventory-b', () => held);
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' });
+  release([{ handle: { kind: 'durable', id: 'kept', generation: 3 }, cleanup: { state: 'none' } }]);
+  await refreshInventory('/inventory-b');
+  assert.deepEqual(classifyRequest({ headers: {} }), { through: 'unknown' }, 'a durable route reaches the app without a mark');
+  // A failure with no route view makes the home be read again; the confirmed removal it then finds forgets the route.
+  attachInventory('/inventory-b', async () => [{ handle: { kind: 'durable', id: 'kept', generation: 3 }, cleanup: { state: 'confirmed' } }]);
+  inventoryChanged('/inventory-b');
+  await refreshInventory('/inventory-b');
   assert.deepEqual(classifyRequest({ headers: {} }), { through: 'not-a-route' });
 });
 

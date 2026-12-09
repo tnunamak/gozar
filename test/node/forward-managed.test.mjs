@@ -1067,20 +1067,37 @@ test('a change of network interfaces proves the route again at once; a failed ch
   assert.equal(down.down.cause, 'network');
 });
 
-test('the optional capabilities are used only when present: no lease or mark is asked for without them', async t => {
-  const s = await scripted(t);
-  const route = s.start();
-  t.after(() => route.stop().catch(() => {}));
-  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
-  await until(route, x => x.status === 'on');
-  const [, request] = s.w.calls.find(([name]) => name === 'expose');
-  assert.equal(request.ownerLease, undefined);
-  assert.equal(request.ingress, undefined);
-  const { classifyIngress } = await import('../../packages/gozar-node/forward.mjs');
-  assert.deepEqual(classifyIngress({ headers: {} }), { through: 'unknown' }, 'without the registry nothing is called local');
+test('a managed route through the gate is started with a fresh mark and an owner lease; a durable or owner-run way with neither', async t => {
   const api = await import('../../packages/gozar-node/api.mjs');
-  assert.deepEqual(api.ingress({ headers: {} }), { through: 'unknown' });
-  assert.equal(api.mayTreatAsLocal({ ingress: api.ingress({ headers: {} }), exposure: 'none' }), false);
+  const cases = [
+    ['session', {}, true],
+    ['durable', { kind: 'durable' }, false],
+    ['owner-run', { rows: [{ providerId: 'own-address', ownership: 'external-owned', rank: 1 }] }, false],
+  ];
+  for (const [label, { kind, rows }, gated] of cases) {
+    const s = await scripted(t, kind ? { kind } : {});
+    if (rows) s.w.rows = rowsOf(s, rows);
+    const route = s.start(rows ? { way: 'own-address:session' } : {});
+    t.after(() => route.stop().catch(() => {}));
+    const asked = await until(route, x => x.status === 'needs-you' || x.status === 'off');
+    assert.equal(asked.status, 'needs-you', `${label}: ${JSON.stringify(asked.error)}`);
+    await route.answer(answerOf(asked.step));
+    await until(route, x => x.status === 'on');
+    const [, request] = s.w.calls.find(([name]) => name === 'expose');
+    if (!gated) {
+      assert.equal(request.ingress, undefined, `${label}: no mark`);
+      assert.equal(request.ownerLease, undefined, `${label}: no owner lease`);
+      continue;
+    }
+    assert.match(request.ingress?.mark ?? '', /^[A-Za-z0-9_-]{43}$/, `${label}: a fresh mark`);
+    assert.equal(request.ownerLease, true);
+    // The route is recorded with its mark: a request carrying it came through this route. The rest of this stand-in home was
+    // never read from records, so an unmarked request is not called local.
+    const handle = [...s.w.routes.keys()].at(-1);
+    assert.deepEqual(api.ingress({ headers: { 'gozar-route': request.ingress.mark } }), { through: 'route', routeKey: JSON.stringify(['session', handle]) });
+    assert.deepEqual(api.ingress({ headers: {} }), { through: 'unknown' });
+    assert.equal(api.mayTreatAsLocal({ ingress: api.ingress({ headers: {} }), exposure: 'none' }), false);
+  }
 });
 
 // --- Model rules: a stop is final, every provider call is re-checked, nothing is left owed ---------------------

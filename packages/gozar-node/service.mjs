@@ -110,6 +110,8 @@ async function present(route) {
  return {...route,verification:checked,...(consentChanged?{consentChange:{oldDigest:route.embedding.consentReview.consentFactsDigest,newDigest:current.review.consentFactsDigest,reason:'consent-or-proof-changed',nextAction:instructionAction('review-route-consent','Review changed route consent','Call reviewRouteConsent for this handle and show its current snapshot before approval.')}}:{})};
 }
 async function addServiceUnguarded({ origin, target, verifyCmd = null, home = defaultHome(),embedding,configurationRevision }) {
+  // An owner-run route has no gate, so it never carries a route mark, and its saved record must not hold one.
+  if (embedding?.request && Object.hasOwn(embedding.request, 'ingress')) throw refuse('invalid_input', 'An owner-run route cannot carry ingress');
   let route = config({ origin, target, verifyCmd,embedding,generation:1 });
   await mutate(home, route.origin, async dir => {
     const name = filename(route.origin), path = join(dir, name);

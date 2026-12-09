@@ -408,7 +408,8 @@ export type ExposeRequest = Query & {
   /**
    * Opt this route into a mark. `mark` is 32 random bytes as base64url, minted and held by the app. The gate writes it as the
    * `gozar-route` header on every request it proxies for this route, after removing any `gozar-route` header the caller sent.
-   * It is held in the controller's private bootstrap and never appears in a RouteView, snapshot, error or log.
+   * It is held in the controller's private bootstrap and never appears in a RouteView, snapshot, error, log or other saved file.
+   * Only an attached or session route through Gozar's gate carries a mark; an owner-run address refuses it before approval is spent.
    */
   ingress?: { mark: string };
 };
@@ -479,8 +480,9 @@ export function cancelSetupOperation(request: SetupOperationRef): Promise<SetupO
 export function resolveClientAddress(proof: ClientAddressProof, ingress: Ingress): ResolveClientAddressResult;
 
 /**
- * Which gozar route, if any, carried a request. `route`: it carries the mark of a live registered route. `unknown`: it does not, but a
- * registered route reaches the app without passing the gate. `not-a-route`: it does not, and every registered route passes the gate.
+ * Which gozar route, if any, carried a request. `route`: it carries the mark of a route Gozar has not confirmed removed.
+ * `not-a-route`: it does not, Gozar has read the saved routes of every home this process uses, no start is in progress, and every
+ * route it knows writes a mark. `unknown`: anything else, including before the first read of a home's saved routes.
  * Provenance only: it does not say who the caller is, and `not-a-route` does not mean the request came from this computer.
  */
 export type RequestIngress = { through: 'route'; routeKey: string } | { through: 'unknown' } | { through: 'not-a-route' };
@@ -906,7 +908,7 @@ export namespace plan {
 export function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
 /** From the persisted records alone, no live manager needed: may any route of this app (or `owner`) be reachable now. */
 export function exposure(request: { app: string; owner?: string }): Promise<RouteExposure>;
-/** Did this request reach the app through one of this process's routes? 'unknown' whenever Gozar cannot tell. */
+/** Did this request reach the app through one of its routes? 'unknown' whenever Gozar cannot tell (see RequestIngress). */
 export function ingress(request: unknown): { through: 'route'; routeKey: string } | { through: 'not-a-route' } | { through: 'unknown' };
 /** True only for ingress 'not-a-route' (or `{ through: 'not-a-route' }`) with exposure 'none'. */
 export function mayTreatAsLocal(request: { ingress: 'route' | 'not-a-route' | 'unknown' | { through: string }; exposure: RouteExposure }): boolean;
