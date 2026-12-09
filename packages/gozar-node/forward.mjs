@@ -828,10 +828,14 @@ export class ManagedRun {
       this.offIntent = true;
       try { await this.settleOwned('Cleanup of the stopped route is unconfirmed'); }
       catch (error) {
-        if (!this.abandoned) {
-          if (!this.record || !STOPPING.has(this.record.run.phase)) this.owedUnsaved();
-          else this.failure = publicFailure(normalizeError(error));
-        }
+        if (this.abandoned) return;
+        if (!this.record || !STOPPING.has(this.record.run.phase)) { this.owedUnsaved(); return; }
+        if (this.record.cleanup?.certainty === 'unconfirmed') { this.failure = publicFailure(normalizeError(error)); return; }
+        // The stop is saved but its cleanup failed: save the cleanup as owed, so no answer says nothing is owed.
+        let debt;
+        try { debt = await this.persistDebt('Cleanup of the stopped route failed'); }
+        catch { if (!this.abandoned) this.owedUnsaved(); return; }
+        if (!this.abandoned && debt) this.failure = publicFailure(debt);
       }
     })();
     const expired = await within(work.then(() => false, () => false), deadlineMs, true);

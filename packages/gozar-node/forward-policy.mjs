@@ -133,7 +133,7 @@ const trafficKnown = (candidate, chosen = false) => { const t = candidate.proper
   if (['endpoint', 'provider'].includes(t.tlsTermination)) return true;
   // Plain LAN HTTP has no TLS termination; its named network reader is the disclosure.
   return candidate.properties?.reach === 'lan' && candidate.properties?.transport === 'http' && t.tlsTermination === 'unknown' &&
-    Array.isArray(t.readers) && t.readers.some(reader => typeof reader === 'string' && reader.trim()) &&
+    Array.isArray(t.readers) && t.readers.length > 0 && t.readers.every(reader => typeof reader === 'string' && reader.trim()) &&
     typeof t.evidenceRef === 'string' && t.evidenceRef.trim().length > 0;
 };
 const reachOk = (candidate, needs) => candidate.properties?.reach === needs.reach &&
@@ -145,6 +145,7 @@ const pendingOwnerOrigin = (candidate, chosen, needs) => chosen &&
   candidate.ownership === 'external-owned' && needs.reach === 'internet' &&
   candidate.properties?.reach === 'unknown' && candidate.properties?.transport === 'https' &&
   candidate.setup?.state === 'action-required' && Array.isArray(candidate.setup.actions) &&
+  candidate.setup.actions.length === 1 && !candidate.setup.actions[0]?.step &&
   candidate.setup.actions[0]?.id === 'origin' && candidate.setup.actions[0].kind === 'provide-value' &&
   candidate.setup.actions[0].valueFormat === 'https-origin';
 

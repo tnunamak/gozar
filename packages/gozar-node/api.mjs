@@ -20,7 +20,7 @@ export function createGozar({ forwardHome, manifest, root, secretBackend, hostCa
   const bound = bindForward(api, forwardHome);
   return { ...api, forward: bound, plan: bound.plan, settle: bound.settle, exposure: bindExposure(api, forwardHome) };
 }
-/** Publish an existing loopback listener as a managed public HTTPS route, using the bundled providers and the default Gozar home. */
+/** Publish an existing loopback listener as a managed route (public HTTPS unless `needs` asks for a tailnet or local network), using the bundled providers and the default Gozar home. */
 export const forward = bindForward(routes, undefined);
 /** `plan({ app, port, needs, protection, owner?, policy? })`: the ways to reach this app now, recommended first. Read-only. */
 export const plan = forward.plan;

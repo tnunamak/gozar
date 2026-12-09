@@ -1938,6 +1938,19 @@ for (const fault of ['second state read', 'stop commit']) test(`inert settle rep
   assert.equal(retry.record().run.phase, 'stopped', 'an explicit fresh settle saved the stop');
 });
 
+for (const fault of ['removal', 'setup release']) test(`inert settle with intent off reports owed cleanup when the ${fault} throws after the stop is saved`, async () => {
+  const thrown = () => { throw Object.assign(new Error('provider exploded'), { code: 'internal' }); };
+  const record = inertRecord(inertHandle);
+  if (fault === 'setup release') record.run.setup = { operationId: 'fixture-setup' };
+  const f = inertManagedRun({ record, api: { closeRoute: thrown, cancelSetupOperation: thrown, getSetupOperation: thrown } });
+  if (fault === 'setup release') f.run.settleSetup = thrown;
+  const result = await f.run.settleNow({ off: true, deadlineMs: 1000 });
+  assert.deepEqual([result.status, result.cleanup.state, result.error?.code],
+    ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt']);
+  assert.notEqual(result.exposure, 'none');
+  assert.deepEqual(f.record().run.handle, inertHandle, 'the handle is kept so a later settle retries the removal');
+});
+
 test('inert unsaved stop tells the app to settle again, never to start', () => {
   const f = inertManagedRun();
   f.run.settleExpired = true;

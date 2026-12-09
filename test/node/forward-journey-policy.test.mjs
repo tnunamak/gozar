@@ -15,7 +15,7 @@ test('plain LAN HTTP is selectable with disclosed network readers, never as HTTP
   assert.equal(forwardWays({ candidates, needs }).ways[0]?.candidate.providerId, 'lan');
   assert.equal(selectForwardCandidate({ candidates, needs, way }).outcome, 'selected');
   assert.equal(selectForwardCandidate({ candidates, needs: { ...needs, transport: 'https' }, way }).outcome, 'requirements_unsatisfied');
-  for (const [field, value] of [['readers', []], ['evidenceRef', '']]) {
+  for (const [field, value] of [['readers', []], ['readers', ['', 'the local network path']], ['readers', [null, 'the local network path']], ['evidenceRef', '']]) {
     const unproven = structuredClone(lan);
     unproven.candidate.properties.traffic[field] = value;
     assert.equal(selectForwardCandidate({ candidates: [unproven], needs, way }).outcome, 'requirements_unsatisfied');
@@ -44,6 +44,13 @@ test('an owner-run HTTPS address is listed but only offered when chosen and not 
   const originNotOfferedFirst = structuredClone(own);
   originNotOfferedFirst.candidate.setup.actions.unshift({ id: 'other-field', kind: 'provide-value' });
   assert.equal(selectForwardCandidate({ candidates: [originNotOfferedFirst], way }).outcome, 'requirements_unsatisfied');
+
+  for (const extra of [{ step: { purpose: 'authorize' } }, null]) {
+    const moreThanOrigin = structuredClone(own);
+    if (extra) Object.assign(moreThanOrigin.candidate.setup.actions[0], extra);
+    else moreThanOrigin.candidate.setup.actions.push({ id: 'other-field', kind: 'provide-value' });
+    assert.equal(selectForwardCandidate({ candidates: [moreThanOrigin], way }).outcome, 'requirements_unsatisfied');
+  }
 
   const ready = structuredClone(own);
   Object.assign(ready.candidate, { eligible: true, candidateToken: 'fixture-candidate', setup: { state: 'ready', actions: [] } });
