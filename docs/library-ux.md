@@ -229,6 +229,23 @@ stopping and its approval is still the one the call is made under. If the app ex
 `gozar.settle({ app })` finishes the stop, even with the route turned off, and resolves with the
 snapshot; it also retries any removal that is not yet confirmed. `forward.start` settles first by itself.
 
+An app that exited with `release()` left its route on. To turn it off without starting it again (the person
+switched it off while the app was closed, say), call `gozar.settle({ app, owner, intent: 'off' })`: Gozar saves
+the stop, removes the route and resolves once the removal is confirmed, with `intent: 'off'`, `status: 'off'` and
+`cleanup.state: 'confirmed'`, or with `cleanup.state: 'unconfirmed'` and the `cleanup_debt` error. The route stays
+off: nothing turns it on again until the app calls `forward.start`, which then begins a new run under the saved
+approval. While a live process manages the route, `settle` rejects with `busy`; that process stops it with `stop()`.
+
+`settle` answers within `deadlineMs` (default 60000, at most 600000). When a provider has not answered by then,
+Gozar saves the stop as unconfirmed cleanup and resolves at once with `status: 'cleanup-unconfirmed'`, the
+`cleanup_debt` error and `cleanup.next` saying how the removal is retried: the next `settle` or `forward.start`
+tries it again. The app is never left waiting on the provider, and the next call is not refused as `busy`.
+
+A route left on by one release of Gozar can be removed by a later release, in the same boot, even when its
+approval changed and it cannot be taken over: removal rests on the configuration that release saved for exactly
+that route in this home, under the same registry lineage. A registry of another lineage, or of none, cannot
+remove it; the route then stays as unconfirmed cleanup until its own lineage removes it.
+
 A step has `kind` (`approve`, `value`, `secret`, `choice`, `open` or `wait`), `words`,
 `facts` and, for an approval, `reason`: `'first-time'`, `'changed'`, `'library-updated'`,
 `'approval-ended'` or `'unknown'`. Its `id` stays the same across restarts of the app, and
@@ -240,6 +257,18 @@ the secret store is locked, a secret step comes back with `blocked: 'secret-stor
 and nothing is saved. Gozar saves a step before it shows it, and saves what a setup step will
 do before it runs, so a restarted app continues the same setup step instead of starting over,
 and never repeats a setup step it cannot prove did not run.
+
+A setup step shows, before it is approved, every value it will act on: after the provider's facts come rows with
+`source: 'action'` and ids `action.<field>` for its command (one row, quoted as a shell takes it), the programs it
+needs, the host and port it connects to, the address it listens on, the permissions and requests it uses, the thing
+it acts on and what it changes on this computer. Its `link` is the page it opens and its `options` the values on
+offer. These are exactly the values its approval covers, so the person approves what runs and nothing else.
+
+A route approval also carries `disclosures`, typed for an app to show: `reach`, `transport`, `tlsEndsAt` (where TLS
+ends: `'endpoint'`, `'provider'` or `'unknown'`), `readers` (`provider`: whether the provider can read the traffic,
+`null` when unknown; `others`; `metadata`), `cost` and `address` (`canChange` is false only for a stable address). They
+are read from the same consent data the approval digest covers, so a change to any of them asks again. Each way from
+`plan()` carries the same `disclosures`.
 
 An approval stays valid until something it covered changes: the provider, its disclosed facts,
 the account or grant, the library version or the stated `protection`. Time alone never ends it.

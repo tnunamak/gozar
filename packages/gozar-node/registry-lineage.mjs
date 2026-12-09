@@ -25,3 +25,23 @@ export const isBundledLineage = lineage => lineage === bundled;
 // Cleanup admission only. This never authorizes allocation, consent or publication.
 export const cleanupRegistryMatches = (recorded, runtime) => recorded === runtime.registryId ||
   isBundledLineage(runtime.lineage) && PUBLISHED_REGISTRY_IDS.includes(recorded);
+
+/**
+ * Cleanup admission of one exact route this home holds. The registry id is a content digest, so every release whose provider files
+ * change has a new one; it names the code that made a route, not who may remove it. A route is this runtime's to remove when the same
+ * registry recorded it, when it is a published predecessor of the bundled registry, or when this runtime's configuration custodian
+ * (its lineage: the bundled one, or the one its host declares) holds the use registered for exactly this route: owner, provider, home
+ * and handle. Only a registry of the same custodian registers such a use, so a registry of another lineage, or of none, is refused
+ * whatever its content, and a record whose owner, provider, home or handle was changed names no held use.
+ * `use` is { home, owner, providerId, handle } as the route registered it.
+ */
+export async function cleanupAdmitted(recorded, use, runtime) {
+  if (cleanupRegistryMatches(recorded, runtime)) return true;
+  return !!runtime.lineage && await custodianHoldsUse(use, runtime);
+}
+
+/** Whether this runtime's configuration custodian holds the use registered for exactly this route. Unreadable is no. */
+export async function custodianHoldsUse(use, runtime) {
+  if (typeof runtime.embeddingServices?.holdsConfigurationUse !== 'function') return false;
+  try { return await runtime.embeddingServices.holdsConfigurationUse(use) === true; } catch { return false; }
+}

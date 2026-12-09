@@ -641,6 +641,23 @@ export type ForwardAnswerSpec =
   | { type: 'value'; format: 'https-origin' | 'domain' | 'text'; label: string | null; options: { value: string; label: string }[] | null }
   | { type: 'secret'; label: string | null };
 
+/**
+ * What a route approval discloses, typed for an app to show. Read from the consent snapshot: exactly the values the approval
+ * digest covers, so changing any of them asks for approval again.
+ */
+export type ApprovalDisclosures = {
+  /** Who can open the address. */
+  reach: Reach;
+  transport: Properties['transport'];
+  /** Where TLS ends: at this app's endpoint, at the provider, or unknown. */
+  tlsEndsAt: Properties['traffic']['tlsTermination'];
+  /** Who can read the traffic: the provider (null when unknown), anyone else named, and who can see its metadata. */
+  readers: { provider: boolean | null; others: string[]; metadata: string[] };
+  cost: Cost;
+  /** `canChange` is false only for a stable address. */
+  address: { canChange: boolean; stability: Properties['address']['stability']; scope: string; conditions: string[]; ports: number[] | null };
+};
+
 /** The one decision before a route is published: approve its disclosure or decline. */
 export type ForwardConsentAction = {
   step: 'approve-route';
@@ -649,6 +666,8 @@ export type ForwardConsentAction = {
   help: string;
   disclosure: Disclosure;
   facts: Fact[];
+  /** What the approval covers, typed; null when the provider gave no consent snapshot. */
+  disclosures: ApprovalDisclosures | null;
   /** The loopback listener that will be published, as host:port. */
   target: string;
   answer: { type: 'decision'; approve: 'boolean' };
@@ -730,6 +749,8 @@ export type RouteWay = {
   asks: ('approve' | 'value' | 'choice' | 'secret' | 'open')[];
   reach: 'internet' | 'tailnet' | 'lan' | 'this-device' | 'unknown' | null;
   addressMayChange: boolean;
+  /** What approving this way would cover, typed; null when the provider gave no consent snapshot. */
+  disclosures: ApprovalDisclosures | null;
 };
 
 /** A way that is not offered, with the observed facts that keep it out. */
@@ -748,7 +769,14 @@ export type RouteStep = {
   /** Why an approval is asked: null for a setup or wait step. */
   reason: null | 'first-time' | 'changed' | 'library-updated' | 'approval-ended' | 'unknown';
   words: { title: string | null; body: string | null; help: string | null; field?: string };
+  /**
+   * The provider's facts, then, for a setup step, every value the step acts on (`source: 'action'`, ids `action.<field>`): its
+   * command (one row, quoted as a shell takes it), programs, connection, listener, permissions, requests, the thing it acts on and
+   * what it changes. These are the values its approval covers; the page it opens is `link`, its accepted values `options`.
+   */
   facts: Fact[];
+  /** The route approval (kind 'approve', reason set): what it covers, typed. Absent on setup steps, whose values are in `facts`. */
+  disclosures?: ApprovalDisclosures | null;
   /** kind 'choice': the accepted values. */
   options?: { value: string; label: string }[];
   /** kind 'value': the kind of text Gozar validates. */
@@ -889,7 +917,7 @@ export namespace forward {
   /** The managed route, returned at once; read `snapshot()` and answer steps by id. Invalid input throws. */
   function start(request: ManagedRouteRequest): ManagedRoute;
   /** The same as the package's `settle`. */
-  function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
+  function settle(request: SettleRequest): Promise<RouteSnapshot>;
   /** The same as the package's `plan`. */
   function plan(request: RoutePlanRequest): Promise<RouteWay[]>;
   namespace plan {
@@ -902,12 +930,29 @@ export namespace plan {
   /** Every way that is not offered, with its reasons. */
   function diagnostics(request: RoutePlanRequest): Promise<RouteWayAbsence[]>;
 }
+export type SettleRequest = {
+  app: string;
+  owner?: string;
+  /**
+   * 'off': the person turned the route off while the app is not running it. Gozar saves the stop, removes what the app left on
+   * and confirms the removal, as `route.stop()` does. The next `forward.start` is a fresh run. Without it, settle removes
+   * nothing the app still wants.
+   */
+  intent?: 'off';
+  /**
+   * How long settle may take, in ms (default 60000, at most 600000). A provider that has not answered by then leaves the
+   * stop saved as unconfirmed cleanup: settle resolves at once with `cleanup_debt` and `cleanup.next`, and the next settle
+   * or `forward.start` retries the removal.
+   */
+  deadlineMs?: number;
+};
 /**
  * Finish what a stopped or interrupted route of this app still owes: a stop cut short is finished and unconfirmed
- * removals are retried, even with the route turned off. Starts and removes nothing the app still wants. Resolves
- * with the snapshot; rejects with `busy` while a live process manages the app. `forward.start` settles first too.
+ * removals are retried, even with the route turned off. Starts nothing. With `intent: 'off'` it also turns off a route
+ * the app left on. Resolves with the snapshot; rejects with `busy` while a live process manages the app (stop that
+ * route with `route.stop()`). `forward.start` settles first too.
  */
-export function settle(request: { app: string; owner?: string }): Promise<RouteSnapshot>;
+export function settle(request: SettleRequest): Promise<RouteSnapshot>;
 /** From the persisted records alone, no live manager needed: may any route of this app (or `owner`) be reachable now. */
 export function exposure(request: { app: string; owner?: string }): Promise<RouteExposure>;
 /** Did this request reach the app through one of its routes? 'unknown' whenever Gozar cannot tell (see RequestIngress). */

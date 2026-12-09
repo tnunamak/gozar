@@ -61,7 +61,8 @@ import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
 import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } from './forward-policy.mjs';
-import { consentReview } from './consent-facts.mjs';
+import { consentReview, safeSetupAction } from './consent-facts.mjs';
+import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
 
@@ -100,6 +101,7 @@ const MANAGED_EVENTS = [...EVENTS, 'snapshot'];
 const PROTECTIONS = ['sign-in-required', 'open', 'unknown'];
 const OWNER = /^[\x21-\x7e]{1,256}$/;
 const WAIT_POLL_MS = 1000;
+const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits
 const REFRESH_FLOOR_MS = 250;
 const EXPOSURE_RANK = { none: 0, applying: 1, published: 2, unknown: 3 };
 const SECRET_STORE_DOWN = new Set(['secret_backend_locked', 'secret_backend_unavailable']);
@@ -494,26 +496,33 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     return { admitted, ...forwardWays({ candidates, policy: admitted.policy, needs: admitted.needs }) };
   }
   /**
-   * settle({ app, owner? }): finish what a stopped or interrupted run of this app still owes, with no route
-   * started: a stop cut short is finished, unconfirmed removals and setup operations are retried. It never
-   * starts or removes a route the app still wants. Resolves with the snapshot; refused with busy while a live
-   * process manages the app (its own stop settles it).
+   * settle({ app, owner?, intent?, deadlineMs? }): finish what a stopped or interrupted run of this app still owes,
+   * with no route started: a stop cut short is finished, unconfirmed removals and setup operations are retried.
+   * Without `intent` it never removes a route the app still wants. `intent: 'off'` is the person turning the route
+   * off while no process manages it: the stop is saved first, then everything the run owns is removed and confirmed,
+   * exactly as route.stop() does. It resolves with the snapshot within `deadlineMs` (default 60 s): a provider that
+   * has not answered by then leaves the stop saved as unconfirmed cleanup for the next settle or start to retry.
+   * Refused with busy while a live process manages the app (its own stop settles it).
    */
   forward.settle = async function settle(request) {
     if (request === null || typeof request !== 'object' || Array.isArray(request))
-      throw gozarError('invalid_input', 'settle needs { app } and optionally owner');
-    const { app, owner, ...rest } = request;
+      throw gozarError('invalid_input', "settle needs { app } and optionally owner and intent: 'off'");
+    const { app, owner, intent, deadlineMs = SETTLE_DEADLINE_MS, ...rest } = request;
     if (Object.keys(rest).length) throw gozarError('invalid_input', `settle does not take ${Object.keys(rest).sort().join(', ')}`);
     if (typeof app !== 'string' || !APP.test(app)) throw gozarError('invalid_input', 'settle needs app: 1..64 lowercase letters, digits or hyphens');
     if (owner !== undefined && (typeof owner !== 'string' || !OWNER.test(owner)))
       throw gozarError('invalid_input', 'owner must be a printable id of 1..256 characters');
+    // Settling never starts a route, so 'off' is the only intent it can carry out.
+    if (intent !== undefined && intent !== 'off') throw gozarError('invalid_input', "settle takes intent: 'off' only; start a route with forward.start");
+    if (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 600_000)
+      throw gozarError('invalid_input', 'settle deadlineMs must be an integer from 1 to 600000');
     const leasePath = await forwardManagerLock({ home, app });
     let release;
     try { release = await acquireProcessLock(leasePath, { waitMs: 0 }); }
     catch (cause) { throw gozarError('busy', `A live process manages the route of app ${app}; its own stop settles it`, null, cause); }
     const run = new ManagedRun({ api, home, app, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, target: null, policy: {},
       state: openForwardState({ home, app }), release, leasePath, now, retry, managed: true, monotonicNow, networkInterfaces, pollMs, bootId });
-    return run.settleNow();
+    return run.settleNow({ off: intent === 'off', deadlineMs });
   };
 
   forward.plan = async function plan(request) {
@@ -532,6 +541,19 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
 /** What one listed way asks of the person, by the kind of answer each step takes. */
 const askOf = action => action.kind === 'provide-value' ? (action.step?.options?.length ? 'choice' : 'value')
   : action.kind === 'provide-secret' ? 'secret' : action.kind === 'open-url' ? 'open' : 'approve';
+
+/**
+ * What a route approval discloses, typed for an app to show: read from the candidate's consent snapshot, the same values
+ * its approval digest covers, and nothing else. Null when the candidate carries no consent snapshot.
+ */
+export function approvalDisclosures(disclosures) {
+  if (!disclosures || typeof disclosures !== 'object' || !disclosures.traffic || !disclosures.address || !disclosures.cost) return null;
+  const { reach, transport, traffic, address, cost } = structuredClone(disclosures);
+  return { reach, transport, tlsEndsAt: traffic.tlsTermination,
+    readers: { provider: traffic.providerCanReadPayload, others: traffic.readers, metadata: traffic.metadataVisibleTo },
+    cost, address: { canChange: address.stability !== 'stable', stability: address.stability, scope: address.scope,
+      conditions: address.conditions, ports: address.ports ?? null } };
+}
 
 /** One way as plan() lists it: words and facts to show, how many steps it takes and what they ask. */
 function publicWay(way, saved, protection) {
@@ -554,6 +576,7 @@ function publicWay(way, saved, protection) {
     asks: [...new Set([...actions.map(askOf), ...(approved ? [] : ['approve'])])],
     reach: properties.reach ?? null,
     addressMayChange: properties.address?.stability !== 'stable',
+    disclosures: approvalDisclosures(candidate.consent?.disclosures),
   };
 }
 
@@ -615,6 +638,8 @@ class ManagedRun {
     this.revision = 0;
     this.lastJson = null;
     this.offIntent = false;      // the person turned the route off (close, stop or a declined step)
+    this.abandoned = false;      // settle ran out of time: this run makes no further provider call or write
+    this.settleExpired = false;  // ...and its snapshot says how the removal is retried
     this.forcedReason = null;    // the reason the next approval is asked with, whatever the saved approval says
     this.booting = null;         // forward.start: the lease acquisition the run waits for
     this.expiryTimer = null;
@@ -628,7 +653,8 @@ class ManagedRun {
   // --- The persisted record (CAS after every held await; never locked across a provider call) -------
 
   /** Read-modify-commit with a revision fence. Only this manager writes, so contention is bounded. */
-  async save(mutate) {
+  async save(mutate, { late = false } = {}) {
+    if (!late) this.checkAbandoned();
     for (let attempt = 0; ; attempt++) {
       const record = await this.readRecord();
       if (this.runIdentity && !this.owns(record)) throw this.stoppedByUser('A successor owns this managed service');
@@ -666,10 +692,10 @@ class ManagedRun {
   }
 
   /** Commit the run stopped with unconfirmed cleanup owned by the run it names; return the debt error. */
-  async persistDebt(message) {
+  async persistDebt(message, { late = false } = {}) {
     const debt = await this.save(content => ({ run: { ...content.run, phase: 'stopped' }, journal: content.journal, owner: content.owner, step: null,
       approval: content.approval, origin: content.origin, downSince: content.downSince, bootId: content.bootId ?? null,
-      cleanup: { certainty: 'unconfirmed', debt: { runId: content.run.id, generation: content.run.generation, since: this.iso() } } }));
+      cleanup: { certainty: 'unconfirmed', debt: { runId: content.run.id, generation: content.run.generation, since: this.iso() } } }), { late });
     this.stopped = true;
     this.currentUrl = null;
     this.touch();
@@ -731,21 +757,50 @@ class ManagedRun {
     await this.save(content => content && !STOPPING.has(content.run.phase) ? { ...content, run: { ...content.run, phase: 'stopping' } } : null);
   }
 
-  /** forward.settle: finish what this app's record still owes, start nothing, then give the snapshot. */
-  async settleNow() {
+  /**
+   * forward.settle: finish what this app's record still owes, start nothing, then give the snapshot. With `off`
+   * a run the app left on is stopped in place (the stop is saved before anything is removed), so the next
+   * forward.start begins a fresh run instead of reattaching it.
+   */
+  async settleNow({ off = false, deadlineMs = SETTLE_DEADLINE_MS } = {}) {
+    const work = (async () => {
+      const record = await this.readRecord();
+      if (!record) { this.offIntent = true; this.stopped = true; return; }
+      this.runIdentity = { id: record.run.id, generation: record.run.generation };
+      if (!off && !STOPPING.has(record.run.phase)) { this.released = true; return; }  // the app still wants this route
+      this.offIntent = true;
+      try { await this.settleOwned('Cleanup of the stopped route is unconfirmed'); }
+      catch (error) { if (!this.abandoned) this.failure = publicFailure(normalizeError(error)); }
+    })();
+    let timer;
+    const expired = await Promise.race([work.then(() => false, () => false),
+      new Promise(resolve => { timer = setTimeout(() => resolve(true), deadlineMs); timer.unref?.(); })]);
+    clearTimeout(timer);
+    try { if (expired) await this.expireSettle(off); else await work; }  // a record that cannot be read still rejects
+    finally { await this.releaseLease(); }
+    return this.snapshot();
+  }
+
+  /**
+   * settle ran out of time: a provider call it made has not answered. That call is left to finish on its own; this run
+   * makes no further call and no further write (abandoned). The stop is saved as unconfirmed cleanup with the exact
+   * retained references, so the next settle or forward.start retries the removal.
+   */
+  async expireSettle(off) {
+    this.abandoned = true;
+    this.settleExpired = true;
     try {
       const record = await this.readRecord();
-      if (!record) { this.offIntent = true; this.stopped = true; }
-      else {
-        this.runIdentity = { id: record.run.id, generation: record.run.generation };
-        if (STOPPING.has(record.run.phase)) {
-          this.offIntent = true;
-          try { await this.settleOwned('Cleanup of the stopped route is unconfirmed'); }
-          catch (error) { this.failure = publicFailure(normalizeError(error)); }
-        } else this.released = true;  // the app still wants this route: its next start reattaches or replaces it
-      }
-    } finally { await this.releaseLease(); }
-    return this.snapshot();
+      if (!record || !this.owns(record) || !(off || STOPPING.has(record.run.phase)) ||
+          (record.run.phase === 'stopped' && record.cleanup.certainty === 'settled' && !record.run.setup)) return;
+      this.offIntent = true;
+      this.failure = publicFailure(await this.persistDebt('The provider did not answer in time while settling this route', { late: true }));
+    } catch (error) { this.failure = publicFailure(normalizeError(error)); }
+  }
+
+  /** Before each provider call of a settlement: a settle that ran out of time starts nothing more. */
+  checkAbandoned() {
+    if (this.abandoned) throw gozarError('provider_unavailable', 'settle ran out of time; the next settle or start retries this cleanup');
   }
 
   /** Run one effectful section under the close fence: close() waits every tracked section out. */
@@ -823,10 +878,12 @@ class ManagedRun {
     record = this.record;
     let unconfirmed = false;
     if (record.run.setup) {
+      this.checkAbandoned();
       if (await this.settleSetup(record.run.setup) === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
       else unconfirmed = true;
     }
     if (record.run.operationId && !record.run.handle) {
+      this.checkAbandoned();
       try {
         const handle = await this.journaledRoute(record.run.operationId);
         record = await this.save(content => handle ? { ...content, run: { ...content.run, handle } }
@@ -834,6 +891,7 @@ class ManagedRun {
       } catch { unconfirmed = true; }
     }
     if (record.run.handle) {
+      this.checkAbandoned();
       const view = await this.removeRoute(record.run.handle);
       if (view?.cleanup?.state !== 'confirmed' && !await this.fromOtherBoot(record)) unconfirmed = true;
     }
@@ -975,7 +1033,7 @@ class ManagedRun {
       ...(descriptor.href || descriptor.obtainUrl ? { link: descriptor.href ?? descriptor.obtainUrl } : {}),
       ...(meta.blocked ? { blocked: meta.blocked } : {}),
       ...(meta.outcome ? { outcome: meta.outcome } : {}),
-      ...(consent ? { target: descriptor.target } : {}),
+      ...(consent ? { target: descriptor.target, disclosures: descriptor.disclosures ?? null } : {}),
       ...(consent && meta.reach ? { reach: meta.reach, check: { vantage: meta.vantage } } : {}),
     };
     return { id, revision: `rev_${digest24([body, meta.digest ?? null])}`, generation: record?.run.generation ?? null, ...body };
@@ -1819,7 +1877,9 @@ class ManagedRun {
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
           words: 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
-        : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none', next: null },
+        : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none',
+          next: debt && this.settleExpired ? { retrying: false,
+            words: 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
       protection: this.protection,
       operationId: record?.run.operationId ?? null,
       error: this.failure,
@@ -2147,6 +2207,7 @@ class ManagedRun {
       help: `The route reaches ${REACH_CLIENTS[this.needs.reach]} over ${candidate.properties?.transport === 'http' ? 'plain HTTP, which anyone on the path can read,' : 'HTTPS'} and lasts ${kind === 'durable' ? 'as a persistent provider rule' : 'for this managed session'}.`,
       disclosure: { revision: candidate.disclosure.revision, text: candidate.disclosure.text, links: candidate.disclosure.links },
       facts: candidate.consent?.facts ?? [],
+      disclosures: approvalDisclosures(candidate.consent?.disclosures),
       target: this.target,
       answer: { type: 'decision', approve: 'boolean' },
     };
@@ -2167,7 +2228,9 @@ class ManagedRun {
       obtainUrl: action.obtainUrl ?? null,
       ...(action.person && { person: action.person }),
       disclosure: action.disclosure ? { revision: action.disclosure.revision, text: action.disclosure.text, links: action.disclosure.links } : null,
-      facts: action.consent?.facts ?? [],
+      // The provider's facts, then every value the step acts on, from the part its approval covers: the person sees exactly
+      // what runs before approving it.
+      facts: [...(action.consent?.facts ?? []), ...actedOnFacts(action.consent?.disclosures?.action ?? approvedAction(safeSetupAction(action)))],
       answer,
     };
   }

@@ -17,6 +17,8 @@ import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { stopController } from '../../packages/gozar-node/controller-start.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
 import { createForward, exposureOf, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
+import { createGozar } from '../../packages/gozar-node/api.mjs';
+import { consentReview } from '../../packages/gozar-node/consent-facts.mjs';
 import { steppedRegistry, candidate, setupAction, routeView } from './forward-managed-fixture.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -49,9 +51,9 @@ async function killAndWait(child) {
 }
 
 /** A real configured route API over a stepped-setup durable fake, under one scratch home. */
-async function steppedWorld(t, { id = 'fw-stepped' } = {}) {
+async function steppedWorld(t, { id = 'fw-stepped', acts } = {}) {
   const home = await scratch(t);
-  const registry = await steppedRegistry({ id, dir: join(home, 'registry') });
+  const registry = await steppedRegistry({ id, dir: join(home, 'registry'), acts });
   const port = await loopbackApp(t);
   const previous = process.env.GOZAR_HOME;
   process.env.GOZAR_HOME = home;
@@ -586,6 +588,52 @@ test('after a restart the managed route offers the same setup step, runs each st
   assert.ok(seen.some(x => x.status === 'on'));
 });
 
+// What a setup step acts on, as a provider declares it: a command, the programs it needs, a connection, a listener, the
+// permissions and requests it uses, the thing it acts on and what it changes on this computer.
+const ACTS = Object.freeze({
+  command: ['sudo', 'tailscale', 'set', '--operator=<local-user>', "it's two words"],
+  requires: ['ssh', 'ssh-keygen'],
+  connect: { host: 'ssh.fixture.invalid', port: 22, transport: 'tcp', hostKeyTrust: 'accept-new', identity: 'installation-key' },
+  listen: { protocol: 'http', transport: 'tcp', address: '192.168.1.20', port: 8443 },
+  uses: { permissions: ['DNS: Edit (one zone)'], requests: [{ method: 'GET', url: 'https://api.fixture.invalid/tunnels' }] },
+  subject: { hostname: 'app.fixture.invalid' },
+  effects: { writes: ['Service files'], networkOrigins: ['https://login.fixture.invalid'], requiresPrivilege: true, restartRequired: false },
+  href: 'https://fixture.invalid/setup',
+});
+// Words for a person, the fields that only name the action, and the approval it carries: never something it acts on.
+const NOT_ACTED_ON = new Set(['id', 'kind', 'digest', 'disclosure', 'consent', 'review', 'label', 'help', 'instructions', 'person', 'obtainUrl', 'valueLabel', 'secretLabel', 'valuePlaceholder', 'step.permission.label']);
+const leavesOf = (value, path = '') => Array.isArray(value) ? value.flatMap(item => leavesOf(item, path))
+  : value !== null && typeof value === 'object' ? Object.entries(value).flatMap(([key, item]) => NOT_ACTED_ON.has(path ? `${path}.${key}` : key) ? [] : leavesOf(item, path ? `${path}.${key}` : key))
+  : [{ path, value }];
+
+test('a setup step shows every value it acts on before it is approved, and runs exactly those values', async t => {
+  const w = await steppedWorld(t, { id: 'fw-acts', acts: ACTS });
+  const route = createForward(w.api(), { home: w.home }).start({ app: 'faravan', port: w.port });
+  t.after(() => route.stop().catch(() => {}));
+  const shown = [];
+  for (const id of ['stepped-entry', 'stepped-confirm']) {
+    const asked = await until(route, x => x.status === 'needs-you' && x.step.facts.some(fact => fact.id === 'action.step.permission.id' && fact.value === id), 15000);
+    assert.ok(asked, `the step ${id} is offered: ${JSON.stringify(route.snapshot().step)}`);
+    shown.push(asked.step);
+    await route.answer(answerOf(asked.step));
+  }
+  const consent = await until(route, x => x.step?.kind === 'approve' && !x.step.facts.some(fact => fact.source === 'action'), 15000);
+  await route.answer(answerOf(consent.step));
+  assert.ok(await until(route, x => x.status === 'on', 15000), JSON.stringify(route.snapshot()));
+  const ran = await w.registry.actions();
+  assert.deepEqual(ran.map(action => action.id), ['stepped-entry', 'stepped-confirm']);
+  for (const [index, action] of ran.entries()) {
+    const step = shown[index], leaves = leavesOf(action);
+    for (const field of Object.keys(ACTS)) assert.ok(leaves.some(leaf => leaf.path === field || leaf.path.startsWith(`${field}.`)), `the run acted on ${field}`);
+    for (const { path, value } of leaves) {
+      const visible = path === 'href' ? step.link === value
+        : path === 'command' ? step.facts.some(fact => fact.id === 'action.command' && fact.value === "sudo tailscale set '--operator=<local-user>' 'it'\\''s two words'")
+        : step.facts.some(fact => fact.source === 'action' && fact.value === value && fact.id.replace(/\.\d+(?=\.|$)/g, '') === `action.${path}`);
+      assert.ok(visible, `${action.id}: ${path} = ${JSON.stringify(value)} is shown before approval: ${JSON.stringify(step.facts)}`);
+    }
+  }
+});
+
 test('owner passes through: configuration saved through the engine API under that owner is used', async t => {
   const home = await scratch(t);
   const id = 'fw-owner';
@@ -640,6 +688,38 @@ async function durableWorld(t, id) {
   const store = async () => JSON.parse(await readFile(join(home, 'registry', 'providers', id, 'store.json'), 'utf8'));
   return { home, port, registry, api, store, id };
 }
+
+test('a route approval and a way carry typed disclosures: exactly the values the approval digest covers', async t => {
+  const w = await durableWorld(t, 'fw-disclosures');
+  const engine = createForward(w.api, { home: w.home });
+  const [way] = await engine.plan({ app: 'faravan', port: w.port });
+  const route = engine.start({ app: 'faravan', port: w.port });
+  t.after(() => route.stop().catch(() => {}));
+  const asked = await until(route, x => x.status === 'needs-you', 15000);
+  assert.equal(asked.step.kind, 'approve');
+  // The SDK's own consent snapshot for the same candidate: what the approval digest is computed over.
+  const query = { schemaVersion: 1, owner: 'forward:faravan', home: w.home, target: `127.0.0.1:${w.port}`, usage: { kind: 'durable', routeId: 'forward-faravan' },
+    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] } };
+  const consent = (await w.api.catalogRoutes(query)).candidates[0].consent;
+  const d = consent.disclosures;
+  const expected = { reach: d.reach, transport: d.transport, tlsEndsAt: d.traffic.tlsTermination,
+    readers: { provider: d.traffic.providerCanReadPayload, others: d.traffic.readers, metadata: d.traffic.metadataVisibleTo },
+    cost: d.cost, address: { canChange: d.address.stability !== 'stable', stability: d.address.stability, scope: d.address.scope,
+      conditions: d.address.conditions, ports: d.address.ports } };
+  assert.deepEqual(asked.step.disclosures, expected, 'the approval step');
+  assert.deepEqual(way.disclosures, expected, 'the way plan() lists');
+  // The digest covers each of them: the same snapshot gives the same digest, and changing any one value changes it.
+  const digestOf = disclosures => consentReview({ scope: consent.scope, typedDisclosures: disclosures, facts: consent.facts }).consentFactsDigest;
+  assert.equal(digestOf(d), consent.consentFactsDigest);
+  for (const change of [x => { x.reach = 'tailnet'; }, x => { x.transport = 'http'; }, x => { x.traffic.tlsTermination = 'endpoint'; },
+    x => { x.traffic.providerCanReadPayload = !x.traffic.providerCanReadPayload; }, x => { x.traffic.readers = ['someone else']; },
+    x => { x.traffic.metadataVisibleTo = ['someone else']; }, x => { x.cost = { kind: 'unknown', summary: 'Not known.' }; },
+    x => { x.address.stability = x.address.stability === 'stable' ? 'ephemeral' : 'stable'; }, x => { x.address.scope = 'elsewhere'; }]) {
+    const changed = structuredClone(d);
+    change(changed);
+    assert.notEqual(digestOf(changed), consent.consentFactsDigest, `${change} changes the digest`);
+  }
+});
 
 test('adopt: a route the app already holds is taken into the managed record when it qualifies', async t => {
   const w = await durableWorld(t, 'fw-adopt');
@@ -700,15 +780,49 @@ await new Promise(() => {});
   assert.equal(await exposure(), 'none');
 });
 
+test('settle with intent off turns off a route the app left on, without starting it; the next start is a fresh run', async t => {
+  const w = await durableWorld(t, 'fw-settle-off');
+  const owner = 'consumer-owner';
+  const first = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, owner });
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you', 15000)).step));
+  assert.ok(await until(first, x => x.status === 'on', 15000), JSON.stringify(first.snapshot()));
+  await first.release({ deadlineMs: 1000 });
+  assert.equal(Object.keys((await w.store()).entries).length, 1, 'the route stays on after the app exits');
+  // The package's own entry points, over this home: no forward.start before turning the route off.
+  const gozar = createGozar({ forwardHome: w.home, manifest: w.registry.manifest, root: w.registry.root });
+  await rejects(gozar.settle({ app: 'faravan', owner, intent: 'on' }), 'invalid_input');
+  const kept = await gozar.settle({ app: 'faravan', owner });
+  assert.equal(kept.intent, 'on', 'without intent, settle keeps a route the app still wants');
+  assert.equal(Object.keys((await w.store()).entries).length, 1);
+  const off = await gozar.settle({ app: 'faravan', owner, intent: 'off' });
+  assert.deepEqual([off.status, off.intent, off.cleanup.state, off.exposure, off.error], ['off', 'off', 'confirmed', 'none', null]);
+  assert.deepEqual((await w.store()).entries, {}, 'the published route is removed');
+  assert.equal(await gozar.exposure({ app: 'faravan', owner }), 'none');
+  const record = await openForwardState({ home: w.home, app: 'faravan' }).read();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty, record.step], ['stopped', 'settled', null], 'the off intent is saved');
+  const again = await gozar.settle({ app: 'faravan', owner });
+  assert.deepEqual([again.status, again.intent], ['off', 'off'], 'a later settle reads it as off');
+  // Only an explicit start turns it on again, as a fresh run under the unchanged saved approval.
+  const next = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, owner });
+  t.after(() => next.stop().catch(() => {}));
+  assert.ok(await until(next, x => x.status === 'on', 15000), JSON.stringify(next.snapshot()));
+  assert.equal((await openForwardState({ home: w.home, app: 'faravan' }).read()).run.generation, 2);
+});
+
 /** A real detached session controller with fixture transport effects; optionally a host's acknowledgment. */
-async function sessionWorld(t, { acknowledge = false } = {}) {
+async function sessionWorld(t, { acknowledge = false, lineage, facts = [] } = {}) {
   // Registered first, so it runs first: a route still running would write into the scratch home being removed.
   const routes = [];
   t.after(async () => { for (const route of routes) await route.stop().catch(() => {}); });
   const home = await scratch(t);
   const port = await loopbackApp(t);
-  const registry = await fakeRegistry({ id: 'fw-live-session', kinds: ['attached', 'session'], reach: 'internet', transport: 'https', protocols: [] });
-  t.after(() => registry.cleanup());
+  // Another registry of the same provider: other provider files (so another registry id) and, with other facts, another approval.
+  const registryWith = async ({ facts = [] } = {}) => {
+    const made = await fakeRegistry({ id: 'fw-live-session', kinds: ['attached', 'session'], reach: 'internet', transport: 'https', protocols: [], facts });
+    t.after(() => made.cleanup());
+    return made;
+  };
+  const registry = await registryWith({ facts });
   const previous = process.env.GOZAR_HOME;
   process.env.GOZAR_HOME = home;
   t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
@@ -743,13 +857,14 @@ async function sessionWorld(t, { acknowledge = false } = {}) {
     acks.push(structuredClone(request));
     return { acknowledged: true, origin: request.origin, handle: { id: request.handle.id, generation: request.handle.generation }, attemptId: request.attemptId };
   };
-  const api = createRouteApi({ manifest: registry.manifest, root: registry.root, dispatchEffect, readContext: fakeReadContext({ home }),
-    expose: { startTimeoutMs: 30_000 }, ...(acknowledge ? { acknowledgeOrigin } : {}) });
+  const apiFor = (made, { lineage } = {}) => createRouteApi({ manifest: made.manifest, root: made.root, dispatchEffect, readContext: fakeReadContext({ home }),
+    expose: { startTimeoutMs: 30_000 }, ...(acknowledge ? { acknowledgeOrigin } : {}), ...(lineage ? { registryLineage: lineage } : {}) });
+  const api = apiFor(registry, { lineage });
   t.after(async () => {
     const control = JSON.parse(await readFile(join(home, `port-${port}`, 'control.json'), 'utf8').catch(() => 'null'));
     if (control) await stopController(control);
   });
-  return { home, port, api, acks, dropped, stuck, transports, routes };
+  return { home, port, api, acks, dropped, stuck, transports, routes, registryWith, apiFor };
 }
 
 for (const acknowledge of [false, true]) test(`a published route stays on past its proof validity${acknowledge ? ' under a host acknowledgment' : ''}`, async t => {
@@ -1214,6 +1329,32 @@ test('settle finishes a stop cut short by a crash, with the route turned off, an
   await rejects(s.engine().settle({ app: 'faravan', port: 1 }), 'invalid_input');
 });
 
+test('settle answers within its deadline when a provider never answers, and leaves the removal for the next settle', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  await route.release({ deadlineMs: 1000 });
+  await rejects(s.engine().settle({ app: 'faravan', deadlineMs: 0 }), 'invalid_input');
+  const close = s.w.api.closeRoute;
+  s.w.api.closeRoute = request => { s.w.calls.push(['closeRoute', request]); return new Promise(() => {}); };  // never answers
+  const began = Date.now();
+  const owed = await s.engine().settle({ app: 'faravan', intent: 'off', deadlineMs: 300 });
+  assert.ok(Date.now() - began < 5000, 'settle does not wait on the provider');
+  assert.equal(s.count('closeRoute'), 1, 'the removal was asked once');
+  assert.deepEqual([owed.status, owed.intent, owed.cleanup.state, owed.exposure, owed.error?.code],
+    ['cleanup-unconfirmed', 'off', 'unconfirmed', 'unknown', 'cleanup_debt']);
+  assert.equal(owed.cleanup.next?.retrying, false);
+  assert.match(owed.cleanup.next.words, /Settle again/);
+  const record = await s.state();
+  assert.deepEqual([record.run.phase, record.cleanup.certainty, !!record.run.handle], ['stopped', 'unconfirmed', true], 'the debt keeps the exact route');
+  // The app is free at once: the next settle is not refused as busy, and with the provider answering it confirms the removal.
+  s.w.api.closeRoute = close;
+  const done = await s.engine().settle({ app: 'faravan' });
+  assert.deepEqual([done.status, done.intent, done.cleanup.state, done.exposure, done.cleanup.next], ['off', 'off', 'confirmed', 'none', null]);
+  assert.equal(s.w.routes.size, 0);
+});
+
 test('startup finishes a stop cut short before it starts: the earlier route is removed, never reattached', async t => {
   const s = await scripted(t);
   const first = s.start();
@@ -1290,3 +1431,61 @@ test('offline: with no usable network the route is down for the network, nothing
   s.w.statusScript = null;
   assert.ok(await until(route, x => x.status === 'on', 3000), 'on again once the checks pass');
 });
+
+// --- A route left on across an upgrade of the library in the same boot -------------------------------------------
+
+const regionFact = value => ({ id: 'fixture.region', label: 'Region', value, known: true, affectsConsent: true, group: 'provider', source: 'definition', asOf: null });
+const LINEAGE = Object.freeze({ id: 'fixture-lineage', replaces: [] });
+
+/** A session route turned on under registry A, then left on by an app that exits with release(): its controller keeps running. */
+async function leftOn(t, w) {
+  const first = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  const asked = await until(first, x => x.status === 'needs-you' || x.status === 'off', 60000);
+  assert.equal(asked?.status, 'needs-you', JSON.stringify(asked?.error));
+  await first.answer(answerOf(asked.step));
+  assert.ok(await until(first, x => x.status === 'on', 60000), JSON.stringify(first.snapshot()));
+  const record = await openForwardState({ home: w.home, app: 'faravan' }).read();
+  await first.release({ deadlineMs: 5000 });
+  return { handle: record.run.handle, origin: record.origin.url };
+}
+
+const heldUses = async home => Object.values(JSON.parse(await readFile(join(home, 'embedding-state.json'), 'utf8')).configs).flatMap(config => config.uses);
+
+test('after an upgrade in the same boot, a route the earlier release left on is removed under the next registry of its lineage, and its approval is asked again', async t => {
+  const w = await sessionWorld(t, { lineage: LINEAGE, facts: [regionFact('a')] });
+  const old = await leftOn(t, w);
+  assert.equal((await heldUses(w.home)).length, 1, 'the route holds its configuration use');
+  // The next release: other provider files (another registry id) whose consent facts changed, under the same lineage.
+  const next = w.apiFor(await w.registryWith({ facts: [regionFact('b')] }), { lineage: LINEAGE });
+  const second = createForward(next, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(second);
+  const asked = await until(second, x => ['needs-you', 'cleanup-unconfirmed', 'off'].includes(x.status), 60000);
+  assert.equal(asked?.status, 'needs-you', `the earlier route was removed, not kept as debt: ${JSON.stringify(asked?.error)}`);
+  assert.equal(asked.step.reason, 'changed', 'the changed facts are asked once');
+  assert.equal(asked.cleanup.state, 'none');
+  const removed = await next.routeStatus({ home: w.home, handle: old.handle });
+  assert.deepEqual([removed.state, removed.cleanup.state], ['released', 'confirmed'], 'removal of the earlier route is confirmed');
+  assert.ok(![...w.transports.values()].some(resource => resource.url === old.origin), 'the earlier address is gone');
+  assert.deepEqual(await heldUses(w.home), [], 'its configuration use was released, not left held');
+  const record = await openForwardState({ home: w.home, app: 'faravan' }).read();
+  assert.equal(record.cleanup.certainty, 'settled');
+  assert.equal(record.run.generation, 2, 'a fresh run');
+  await second.answer(answerOf(asked.step));
+  assert.ok(await until(second, x => x.status === 'on', 60000), JSON.stringify(second.snapshot()));
+});
+
+for (const [label, foreign] of [['no lineage', undefined], ['another lineage', { id: 'other-lineage', replaces: [] }]])
+  test(`a registry with ${label} cannot remove a route of another lineage: the route is kept as unconfirmed cleanup`, async t => {
+    const w = await sessionWorld(t, { lineage: LINEAGE, facts: [regionFact('a')] });
+    const old = await leftOn(t, w);
+    const other = w.apiFor(await w.registryWith({ facts: [regionFact('b')] }), { lineage: foreign });
+    const second = createForward(other, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+    const ended = await until(second, x => ['needs-you', 'cleanup-unconfirmed', 'off', 'on'].includes(x.status), 60000);
+    assert.deepEqual([ended?.status, ended?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(ended));
+    assert.ok([...w.transports.values()].some(resource => resource.url === old.origin), 'the route was not removed');
+    assert.equal((await heldUses(w.home)).length, 1, 'its configuration use stays held');
+    // Its own lineage still removes it.
+    const settled = await createForward(w.api, { home: w.home }).settle({ app: 'faravan', intent: 'off' });
+    assert.deepEqual([settled.status, settled.cleanup.state, settled.exposure], ['off', 'confirmed', 'none'], JSON.stringify(settled.error));
+    assert.deepEqual(await heldUses(w.home), []);
+  });

@@ -15,9 +15,10 @@ const done = new URL('./setup-done', import.meta.url);
 const steps = new URL('./steps.jsonl', import.meta.url);
 const holdFile = new URL('./hold-step', import.meta.url);
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const acts = JSON.parse(readFileSync(new URL('./acts.json', import.meta.url), 'utf8'));
 const action = (id, label, purpose) => {
   const body = { id, kind: 'gozar-runs', label, help: 'A fixture setup step.', disclosure: definition.disclosure,
-    step: { actor: 'machine', permission: { id, label }, verification: 'host', purpose } };
+    step: { actor: 'machine', permission: { id, label }, verification: 'host', purpose }, ...acts };
   return { ...body, digest: sha(body) };
 };
 const entry = action('stepped-entry', 'Start the fixture setup', 'authorize');
@@ -37,24 +38,30 @@ export default {
     return outcome('complete', null);
   },
   async executeSetup(ctx, { action: approved }) {
-    appendFileSync(steps, JSON.stringify({ step: approved.id }) + '\\n');
+    appendFileSync(steps, JSON.stringify({ step: approved.id, action: approved }) + '\\n');
     if (approved.id === confirm.id) appendFileSync(done, 'done');
     return { state: 'complete' };
   },
 };
 `;
 
-/** One durable fake provider whose catalog needs a two-step setup operation before it is ready. */
-export async function steppedRegistry({ id, dir }) {
+/**
+ * One durable fake provider whose catalog needs a two-step setup operation before it is ready. `acts` are the fields both steps
+ * act on (a command, a connection, a listener), merged into each action; `actions()` gives every approved action that ran.
+ */
+export async function steppedRegistry({ id, dir, acts = {} }) {
   const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', transport: 'https', dir });
   const folder = join(dir, 'providers', id);
   await rename(join(folder, 'plain.mjs'), join(folder, 'plain-base.mjs'));
   await writeFile(join(folder, 'plain.mjs'), steppedSource);
-  const executed = async () => {
-    try { return (await readFile(join(folder, 'steps.jsonl'), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line).step); }
+  await writeFile(join(folder, 'acts.json'), JSON.stringify(acts));
+  const ran = async () => {
+    try { return (await readFile(join(folder, 'steps.jsonl'), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   };
-  return { ...registry, folder, executed };
+  const executed = async () => (await ran()).map(line => line.step);
+  const actions = async () => (await ran()).map(line => line.action);
+  return { ...registry, folder, executed, actions };
 }
 
 // --- A scripted SDK stand-in for the managed-route cases the fakes cannot reach -------------------------------

@@ -488,6 +488,24 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
    scope(r.home,r.providerId,r.owner);
    return transaction(r.home,async(s,h)=>{const c=await config(s,h,r.providerId,r.owner);compare(c,r.revision);if(!c.uses.includes(key))c.uses.push(key);});
   },
+  // Read only: does this custodian's configuration for (home, owner, provider) hold the use registered for exactly this handle?
+  // The proof that a registry of this custodian made that route (registry-lineage.mjs cleanupAdmitted). Never adopts or migrates.
+  holdsConfigurationUse:async r=>{
+   if(!r||typeof r.home!=='string'||!r.home)fail('invalid_input');
+   const handleKey=reservationKey(r.handle);
+   scope(r.home,r.providerId,r.owner);
+   try{
+    const home=await canonicalHome(r.home,false);
+    return await withExclusiveLock(join(home,'.embedding-lock'),async()=>{
+     let file;
+     try{file=await checkedFile(join(home,'embedding-state.json'),constants.O_RDONLY,'embedding state');}
+     catch(error){if(error.code==='ENOENT')return false;throw error;}
+     let state;try{state=JSON.parse(await file.readFile('utf8'));}finally{await file.close();}
+     const c=state?.schemaVersion===1&&state.configs&&typeof state.configs==='object'?state.configs[scope(home,r.providerId,r.owner)]:undefined;
+     return !!c&&!c.migratedTo&&Array.isArray(c.uses)&&c.uses.includes(handleKey);
+    },{waitSeconds:30});
+   }catch(error){if(error?.code==='invalid_input')throw error;throw embeddingError('secret_backend_unavailable');}
+  },
   releaseConfigurationUse:async r=>{
    if(!r||typeof r.home!=='string'||!r.home)fail('invalid_input');
    const handleKey=reservationKey(r.handle);

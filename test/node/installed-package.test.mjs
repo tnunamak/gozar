@@ -685,6 +685,13 @@ void gozar.forward({ app: 'faravan', port, onAction: () => true });
 export const notPublished: string = (await gozar.forward({ app: 'faravan', port, onAction: ui.show })).url;
 // @ts-expect-error forwardHome is a path.
 createGozar({ forwardHome: 5 });
+// Turning off a route the app left on, without starting it.
+export const turnedOff: Promise<gozar.RouteSnapshot> = gozar.settle({ app: 'faravan', owner: 'faravan', intent: 'off', deadlineMs: 5000 });
+// @ts-expect-error settle never turns a route on.
+void gozar.settle({ app: 'faravan', intent: 'on' });
+declare const shownStep: gozar.RouteStep;
+export const tlsEnds: 'endpoint' | 'provider' | 'unknown' | undefined = shownStep.disclosures?.tlsEndsAt;
+export const wayMayChange: boolean | undefined = (await gozar.plan({ app: 'faravan', port }))[0]?.disclosures?.address.canChange;
 
 // Wrong answers.
 declare const pending: gozar.ForwardRoute;

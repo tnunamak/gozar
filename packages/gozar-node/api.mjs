@@ -43,8 +43,9 @@ export const forward = bindForward(routes, undefined);
 /** `plan({ app, port, needs, protection, owner?, policy? })`: the ways to reach this app now, recommended first. Read-only. */
 export const plan = forward.plan;
 /**
- * `settle({ app, owner? })`: finish what a stopped or interrupted route of this app still owes (a stop cut short,
- * an unconfirmed removal), even with the route turned off. Starts nothing; resolves with the snapshot.
+ * `settle({ app, owner?, intent? })`: finish what a stopped or interrupted route of this app still owes (a stop cut
+ * short, an unconfirmed removal), even with the route turned off. `intent: 'off'` also turns off a route the app left
+ * on, without starting it. Starts nothing; resolves with the snapshot.
  */
 export const settle = forward.settle;
 /** May any route of this app be reachable now, from the persisted records of the default Gozar home. */
