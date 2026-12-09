@@ -109,8 +109,9 @@ route.on('snapshot', showSnapshot);
 
 [Run `examples/forward-start.mjs`](examples/forward-start.mjs) for the terminal
 version with values and choices. Use Ctrl-C to stop it and check the cleanup
-state. To turn off a route while your app isn't running, call
-`gozar.settle({ app, intent: 'off' })`.
+state. To turn off a route while your app isn't running, import `settle` from
+`@tnunamak/gozar` and call `settle({ app, intent: 'off' })` with the app name
+the route was started with.
 [The library guide](docs/library-ux.md) covers snapshots, steps, `plan()` and `needs`.
 
 The rest of this page also covers the **lower-level route API** (`catalogRoutes`, `expose`, `ensureRoute`, `routeStatus`, `closeRoute`): use it when your app must run each step of the route contract itself. `await gozar.forward(request)` with an `onAction` callback is the **compatibility API** from 0.5; it shares the managed record with `forward.start`.

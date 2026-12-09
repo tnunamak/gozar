@@ -30,7 +30,7 @@ function render(step) {
 async function question(terminal, step, signal) {
   if (step.kind === 'wait') return null;
   if (step.kind === 'secret') {
-    console.log('This example does not collect secrets. Use an app with a private input to finish this setup.');
+    console.log('This example does not collect secrets, so it stops here. An app with a private input can finish this setup.');
     return null;
   }
   if (step.kind === 'value') {
@@ -46,7 +46,7 @@ async function question(terminal, step, signal) {
     return choice ? { choice: choice.value } : { retry: true };
   }
   if (step.kind === 'open') {
-    console.log('Finish this provider setup in your app, then run the example again. This example does not open sign-in links.');
+    console.log('This example does not open sign-in links, so it stops here. An app can open this link and continue.');
     return null;
   }
   if (step.kind === 'approve') {
