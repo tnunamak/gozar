@@ -72,7 +72,7 @@ test('default verifier binds public-relay receipt to issued permission, gate non
     const answer=dns(options);if(answer)return answer;
     if(options.path==='/owned/identity')return {json:{nonce}};
     assert.equal(options.path,'/owned/stream');
-    async function* chunks(){for(let sequence=0;sequence<3;sequence++){if(sequence)await new Promise(resolve=>setTimeout(resolve,120));yield Buffer.from(`data: ${JSON.stringify({nonce,sequence})}\n\n`);}}
+    async function* chunks(){for(let sequence=0;sequence<3;sequence++){if(sequence)await new Promise(resolve=>setTimeout(resolve,400));yield Buffer.from(`data: ${JSON.stringify({nonce,sequence})}\n\n`);}}
     return {headers:{'content-type':'text/event-stream',server:'public-relay-fixture'},chunks:chunks()};
   });
   const verifier=new PublicRelayVerifier();

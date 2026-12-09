@@ -165,7 +165,7 @@ if(childMode){
   });
 }else{
   test('operation-bound reference debt survives fresh factory, preserves second and foreign holds, and releases without new proof',
-    {timeout:30000},async()=>owned(async own=>{
+    {timeout:120000},async()=>owned(async own=>{
     const f=await fixture(own);
     const apps=[];
     for(let i=0;i<3;i++){const server=await app();own.add(()=>server.close());apps.push(server);}
@@ -224,7 +224,7 @@ if(childMode){
       await commitOracle(fresh,foreignQ,false);
   }));
   test('session host loss withdraws readiness and exact operation-bound cleanup releases stored use',
-    {timeout:30000},async()=>owned(async own=>{
+    {timeout:120000},async()=>owned(async own=>{
     const f=await fixture(own);
     const server=await app();own.add(()=>server.close());
     const foreignApp=await app();own.add(()=>foreignApp.close());

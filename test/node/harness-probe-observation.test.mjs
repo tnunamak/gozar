@@ -26,8 +26,9 @@ test('the harness cancels a still-open stream once it has the timed proof', asyn
   const emit = sequence => controller.enqueue(encoder.encode(
     `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: { nonce, sequence, timestamp: Date.now() } } })}\n\n`,
   ));
-  const first = setImmediate(() => emit(1));
-  const second = setTimeout(() => emit(2), 190);
+  // The second event follows the first by a fixed gap measured from the first emit, so a stalled event loop cannot shrink the gap the probe checks.
+  let second;
+  const first = setImmediate(() => { emit(1); second = setTimeout(() => emit(2), 190); });
   const fallback = setTimeout(() => { if (!cancelled) controller.close(); }, 800);
   t.after(() => { clearImmediate(first); clearTimeout(second); clearTimeout(fallback); });
   const toolEcho = 'fixture-echo';

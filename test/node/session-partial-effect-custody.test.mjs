@@ -16,7 +16,8 @@ const count = (w, at) => w.events.filter(event => event.at === at).length;
 
 async function cutWorld(t, providerId) {
   const refusal = { on: false };
-  const w = await providerWorld(t, providerId, { routeDeps: { expose: { controllerModule } },
+  // The sessions' lifetime is far beyond the test's run time: a loaded machine can take over 60 s here, and an expired sibling would be removed a second time.
+  const w = await providerWorld(t, providerId, { lifetimeMs: 600_000, routeDeps: { expose: { controllerModule } },
     before: async (effect) => { if (refusal.on && effect.operation === 'close') throw new Error('removal refused'); } });
   return { w, refusal };
 }

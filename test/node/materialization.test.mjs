@@ -6,6 +6,7 @@ import { materializePrivateBinding, privateMaterializationScope } from '../../pa
 import { assertTransportMapping, transportEndpoint } from '../../packages/gozar-node/transport.mjs';
 import { PrivateFiles } from '../../packages/gozar-node/private-files.mjs';
 import { fixture } from './helpers.mjs';
+import { processArgv } from './process-fixtures.mjs';
 
 const nowMs = 1000, sessionId = 'test', generation = 1;
 function authority(value) { return { value, sessionId, generation, authorityRef: 'fixture-authority', observedAtMs: 900, expiresAtMs: 2000 }; }
@@ -122,7 +123,7 @@ test('actual WASM persists then spawns a secret-file child; output stays private
   assert.equal(created.result.stdout, ''); assert.equal(created.result.stderr, '');
   await data.controller.apply(created);
   const resource = data.journal.value.owned[created.result.resourceId];
-  const argv = await readFile(`/proc/${resource.pid}/cmdline`, 'utf8');
+  const argv = await processArgv(resource.pid);
   assert.equal(argv.includes(data.path), true); assert.equal(argv.includes(data.secret), false);
   assert.equal(data.observed.length, 0); assert.equal(data.driver.readProcessOutput().length, 0);
   assert.equal((await readFile(data.journal.path, 'utf8')).includes(data.secret), false);

@@ -18,6 +18,7 @@ import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
 import { portHolders, reserveSession } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
+import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { assertShape } from './route-schema-check.mjs';
 import { startFakeLocalApi, forwardTarget } from './fake-localapi.mjs';
 
@@ -531,7 +532,9 @@ test('15. release racing a late create or verification waits for it, then remove
   w.state.createDelayMs = 700;
   const minted = await w.mint();
   const ensuring = w.run('ensure', { ...minted.query, approval: minted.approval });
-  await new Promise(resolve => setTimeout(resolve, 300));
+  // Release only once the create request is in flight; a fixed pause is too short on a loaded runner.
+  for (const deadline = Date.now() + 10_000; !w.state.requests.some(request => request.method === 'POST') && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(w.state.requests.some(request => request.method === 'POST'), 'the create request reached the provider');
   const [created, released] = await Promise.all([ensuring, w.run('release', { routeId: 'coordinator' })]);
   // The release blocked on the reservation lock instead of failing busy, then saw the committed record.
   assert.equal(created.result.route.state, 'usable');
@@ -541,12 +544,15 @@ test('15. release racing a late create or verification waits for it, then remove
   // Late verification: the app answers slowly; a release that arrives during verification waits too.
   const slow = await world(t);
   const verifier = createServiceVerifier();
-  const app = http.createServer((req, res) => setTimeout(() => { if (!verifier(req, res)) res.end('app'); }, 400));
+  let arrived = 0;
+  const app = http.createServer((req, res) => { arrived += 1; setTimeout(() => { if (!verifier(req, res)) res.end('app'); }, 400); });
   await listen(app); t.after(() => close(app));
   const target = `127.0.0.1:${app.address().port}`;
   const lateMint = await slow.mint({ target });
   const late = slow.run('ensure', { ...lateMint.query, approval: lateMint.approval });
-  await new Promise(resolve => setTimeout(resolve, 300));
+  // Release only once verification is under way; a fixed pause is too short on a loaded runner.
+  for (const deadline = Date.now() + 10_000; arrived === 0 && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(arrived > 0, 'verification reached the app');
   const [lateCreated, lateReleased] = await Promise.all([late, slow.run('release', { routeId: 'coordinator' })]);
   assert.ok(lateCreated.result);
   assert.equal(lateReleased.result.removed, true);
@@ -585,7 +591,7 @@ test('16. concurrent ensure, adopt and session for one listener or port with dis
   w.edit(state => { state.config = {}; });
   const port = w.app.address().port;
   await mkdir(join(w.home, `port-${port}`), { mode: 0o700 });
-  const identity = (await readFile(`/proc/${process.pid}/stat`, 'utf8')).split(') ')[1].split(' ')[19];
+  const identity = await processIdentity(process.pid);
   await writeFile(join(w.home, `port-${port}`, 'reservation.json'), JSON.stringify({ pid: process.pid, startIdentity: identity, providerResource: 'tailscale-https-port', providerPorts: [8443] }));
   assert.equal((await w.run('ensure', w.request)).error.code, 'reserved');
   assert.deepEqual(w.state.config, {});
@@ -884,7 +890,7 @@ test('24. a foreign edit between GET and POST gives 412 on create and on remove;
 test('25. a missing socket, a denied request, a 404, a reply without Etag, or an unexpected body each give the named typed error, and no CLI runs', async t => {
   const w = await world(t);
   const cases = [
-    [{ GOZAR_TAILSCALED_SOCKET: join(w.home, 'missing.sock') }, null, 'provider_unavailable', 'start tailscaled'],
+    [{ GOZAR_TAILSCALED_SOCKET: join(w.home, 'missing.sock') }, null, 'provider_unavailable', process.platform === 'darwin' ? 'open the Tailscale app, or start tailscaled' : 'start tailscaled'],
     [{}, 'denied', 'provider_denied', 'sudo tailscale set --operator=$USER'],
     [{}, 'missing-endpoint', 'provider_unsupported', 'upgrade tailscaled'],
     [{}, 'no-etag', 'provider_unsupported', 'upgrade tailscaled'],
