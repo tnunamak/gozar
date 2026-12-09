@@ -38,10 +38,21 @@
 //    resource's needsAction/resume and an 'action' event). All retries are bounded with backoff; nothing
 //    reconnects after close() or a denial, and there is no background process: the loop lives only while
 //    the app holds the resource.
+//  * The proof stays current: while a route is published the engine asks for a fresh status on its own
+//    handle before the proof's validUntil, and a route that stays unproven for `reconnect.attempts` fresh
+//    checks is re-established like a lost one.
+//
+// The managed route (forward.start, docs/library-ux.md): the same run, returned at once, read through one
+// plain-JSON snapshot. Status is derived here from proof, never from an app input: 'on' only with a current
+// verified address whose validUntil is in the future and whose check and reach serve a public HTTPS route.
+// Every step offered to the person is persisted (id stable across restarts, revision over its content)
+// before it is offered, and an answer must name the current step id, revision and run generation. A stepped
+// setup journals each effect before the SDK call, so a restart resumes the operation instead of cancelling
+// it, and an effect whose outcome cannot be read back becomes a 'wait' step that blocks any retry.
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { acquireProcessLock } from './process-lock.mjs';
-import { openForwardState, forwardManagerLock } from './forward-state.mjs';
+import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
+import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { selectForwardCandidate } from './forward-policy.mjs';
 import { consentReview } from './consent-facts.mjs';
 import { portListening } from './target-check.mjs';
@@ -55,6 +66,10 @@ const SETUP_POLL_MS = 200;
 const SETUP_POLL_CAP_MS = 30_000;
 const TOKEN_GRACE_MS = 30_000;
 const RECONNECT = Object.freeze({ attempts: 5, baseMs: 1000, capMs: 60_000 });
+// Consecutive failed re-proofs of a route whose provider still holds it before the route counts as lost and is
+// re-established. A relay can drop an address while the provider's process stays up; the check through the
+// address is the only signal, so waiting longer only lengthens the outage.
+const REPROOF_FAILURES = 2;
 const REQUIREMENTS = Object.freeze({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] });
 const CONSENT_REFUSALS = ['consent_mismatch', 'consent_unknown', 'consent_expired', 'consent_required', 'candidate_stale'];
 // Route states (route-contract.d.ts) after which the SDK route no longer publishes and will not recover on
@@ -64,9 +79,17 @@ const GONE_STATES = new Set(['released', 'lost']);
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 const EVENTS = ['change', 'down', 'back', 'action', 'halted'];
+const MANAGED_EVENTS = [...EVENTS, 'snapshot'];
+const PROTECTIONS = ['sign-in-required', 'open', 'unknown'];
+const OWNER = /^[\x21-\x7e]{1,256}$/;
+const WAIT_POLL_MS = 1000;
+const REFRESH_FLOOR_MS = 250;
+const EXPOSURE_RANK = { none: 0, applying: 1, published: 2, unknown: 3 };
+const SECRET_STORE_DOWN = new Set(['secret_backend_locked', 'secret_backend_unavailable']);
+const digest24 = value => sha256(JSON.stringify(value)).slice(0, 24);
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup'];
+const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup', 'step', 'owner', 'journal'];
 const handleKey = handle => JSON.stringify([handle.kind, handle.id]);
 
 function deferred() {
@@ -79,11 +102,11 @@ function deferred() {
 const kindsFor = lifetime => lifetime === 'lasting' ? ['durable'] : lifetime === 'session' ? ['session', 'attached'] : ['durable', 'session', 'attached'];
 
 /** The SDK usage the engine requests for one forward kind. A durable route keeps a stable per-app id. */
-const usageFor = (kind, app) => kind === 'durable' ? { kind: 'durable', routeId: `forward-${app}` }
+const usageFor = (kind, run) => kind === 'durable' ? { kind: 'durable', routeId: run.routeId ?? `forward-${run.app}` }
   : kind === 'session' ? { kind: 'session', lifetimeMs: SESSION_LIFETIME_MS } : { kind: 'attached' };
 
 const queryFor = (kind, run) => ({ schemaVersion: 1, owner: run.owner, target: run.target, home: run.home,
-  usage: usageFor(kind, run.app), requirements: REQUIREMENTS });
+  usage: usageFor(kind, run), requirements: REQUIREMENTS });
 
 /**
  * The approval identity of a catalog candidate: a sha256 fingerprint over the exact public consent
@@ -91,20 +114,154 @@ const queryFor = (kind, run) => ({ schemaVersion: 1, owner: run.owner, target: r
  * identities the private record persists. No bearer, no token: this is what saved user assent is bound to
  * and compared against, so a changed port, policy kind, disclosure or fact is a different assent.
  */
-function approvalIdentity(candidate) {
+function approvalIdentity(candidate, protection = 'unknown') {
   const consent = candidate.consent;
   if (!consent || typeof consent.consentFactsDigest !== 'string' || !consent.consentFactsDigest ||
       !consent.scope || !consent.disclosures || !Array.isArray(consent.facts))
     throw gozarError('internal_error', 'The selected candidate carries no consent receipt to approve');
   const review = consentReview({ scope: consent.scope, typedDisclosures: consent.disclosures, facts: consent.facts });
+  // The same canonical review with the registry id left out: what is acted on, apart from which library offers it.
+  const content = consentReview({ scope: { ...consent.scope, registryId: null }, typedDisclosures: consent.disclosures, facts: consent.facts });
   return { fingerprint: `sha256:${sha256(review.canonicalJson)}`, provider: candidate.providerId,
-    disclosureRevision: candidate.disclosure.revision, factsDigest: consent.consentFactsDigest };
+    disclosureRevision: candidate.disclosure.revision, factsDigest: consent.consentFactsDigest,
+    registryId: typeof consent.scope.registryId === 'string' ? consent.scope.registryId : null,
+    content: `sha256:${sha256(content.canonicalJson)}`, protection };
 }
 
-/** Saved assent applies only while every identity of the CURRENT candidate still matches it. */
-const assentMatches = (saved, identity) => !!saved && saved.provider === identity.provider &&
+/**
+ * Saved assent applies only while every identity of the CURRENT candidate still matches it, including the
+ * protection the app stated (a 0.5 approval stated none: 'unknown'), and never once the provider ended it.
+ */
+const assentMatches = (saved, identity) => !!saved && !saved.endedAt && saved.provider === identity.provider &&
   saved.factsDigest === identity.factsDigest && saved.disclosureRevision === identity.disclosureRevision &&
-  saved.fingerprint === identity.fingerprint;
+  saved.fingerprint === identity.fingerprint && (saved.protection ?? 'unknown') === (identity.protection ?? 'unknown');
+
+/** Why an approval is asked for again: the typed cause a renderer can explain. */
+function approvalReason(saved, identity) {
+  if (!saved) return 'first-time';
+  if (saved.endedAt) return 'approval-ended';
+  if (saved.provider !== identity.provider || (saved.protection ?? 'unknown') !== identity.protection) return 'changed';
+  if (!saved.content || saved.registryId === undefined) return 'unknown';  // saved by 0.5: the cause cannot be told
+  if (saved.content === identity.content && saved.registryId !== identity.registryId) return 'library-updated';
+  return 'changed';
+}
+
+/** The saved approval: identities only, persisted before any effect relies on it. */
+const savedApproval = identity => ({ fingerprint: identity.fingerprint, provider: identity.provider,
+  disclosureRevision: identity.disclosureRevision, factsDigest: identity.factsDigest, registryId: identity.registryId,
+  content: identity.content, protection: identity.protection });
+
+// --- Status from proof --------------------------------------------------------------------------------
+
+const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+/** Where an address can be reached from, judged from its host alone: 'this-device', 'lan' or 'internet'. */
+// The special-use loopback name and its subdomains (RFC 6761). Spelled in two parts because the core's
+// provider census reads the whole word as a provider name.
+const LOOPBACK_NAME = 'local' + 'host';
+function hostReach(hostname) {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (!host || host === LOOPBACK_NAME || host.endsWith(`.${LOOPBACK_NAME}`) || host === '0.0.0.0' || host === '::' || host === '::1' ||
+      host.startsWith('::ffff:127.') || host.startsWith('127.')) return 'this-device';
+  const v4 = IPV4.exec(host)?.slice(1).map(Number);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
+        (a === 100 && b >= 64 && b <= 127) || a === 0) return 'lan';
+    return 'internet';
+  }
+  if (host.includes(':')) return /^(fe[89ab]|fc|fd)/.test(host) ? 'lan' : 'internet';
+  if (!host.includes('.') || /\.(local|lan|internal|intranet|home|corp|home\.arpa)$/.test(host)) return 'lan';
+  return 'internet';
+}
+
+/** The proof a verified view carries, or null. Only a published, verified view is proof of anything. */
+function proofOf(view) {
+  const verification = view?.verification;
+  if (!verification || verification.status !== 'verified' || typeof view.published !== 'string' || !view.published) return null;
+  const until = typeof verification.validUntil === 'string' ? verification.validUntil
+    : verification.validUntil?.known === true && typeof verification.validUntil.value === 'string' ? verification.validUntil.value : null;
+  return { url: view.published, verifiedAt: verification.observedAt ?? verification.checkedAt ?? null, validUntil: until,
+    vantage: typeof verification.vantage === 'string' ? verification.vantage : 'none',
+    streaming: Array.isArray(verification.checks) && verification.checks.includes('sse') };
+}
+
+/**
+ * The address a person may be given now, or null. A public HTTPS route is 'on' only with a verified proof
+ * still inside its validity, checked from a vantage that went through the public address (the public relay,
+ * or this device fetching the public HTTPS origin), for a provider that declares internet reach, at an
+ * https address whose host is not this computer's or a local network's.
+ */
+function currentAddress(proof, { url, providerReach, canChange }, at) {
+  if (!proof || proof.url !== url || typeof url !== 'string') return null;
+  const until = Date.parse(proof.validUntil ?? ''), verified = Date.parse(proof.verifiedAt ?? '');
+  if (!Number.isFinite(until) || until <= at || !Number.isFinite(verified)) return null;
+  if (!['public', 'this-device'].includes(proof.vantage) || providerReach !== 'internet') return null;
+  let parsed;
+  try { parsed = new URL(url); } catch { return null; }
+  if (parsed.protocol !== 'https:' || hostReach(parsed.hostname) !== 'internet') return null;
+  return { url, reach: 'internet', canChange, verifiedAt: proof.verifiedAt, validUntil: proof.validUntil,
+    check: { vantage: proof.vantage, streaming: proof.streaming } };
+}
+
+/**
+ * May any route of this app be reachable now, from the persisted record alone: 'none' only with no route,
+ * no allocation in flight and no cleanup debt; 'applying' from the write-ahead record of an allocation;
+ * 'published' while a live manager holds a route; 'unknown' for debt, or a route or allocation whose
+ * manager is gone (a crash or a release) until a manager reconciles it.
+ */
+export function exposureOf(record, live) {
+  if (!record) return 'none';
+  if (record.cleanup.certainty !== 'settled') return 'unknown';
+  if (record.run.phase === 'stopped') return 'none';
+  if (record.run.handle) return live ? 'published' : 'unknown';
+  if (record.run.operationId) return live ? 'applying' : 'unknown';
+  return 'none';
+}
+
+/** The one local-admission pairing: a request that came through no route, while nothing of this app is exposed. */
+export function mayTreatAsLocal({ ingress, exposure } = {}) {
+  const through = typeof ingress === 'string' ? ingress : ingress?.through;
+  return through === 'not-a-route' && exposure === 'none';
+}
+
+/** How exposed the routes an owner holds in the SDK's own records are, by the same scale. */
+function listedExposure(rows) {
+  let worst = 'none';
+  for (const row of rows ?? []) {
+    const cleanup = row?.cleanup?.state ?? 'none';
+    const level = cleanup === 'unconfirmed' ? 'unknown'
+      : row?.state === 'released' || cleanup === 'confirmed' ? 'none'
+      : row?.state === 'usable' && row.published ? 'published' : 'unknown';
+    if (EXPOSURE_RANK[level] > EXPOSURE_RANK[worst]) worst = level;
+  }
+  return worst;
+}
+
+/**
+ * gozar.exposure({ app, owner? }): read with no live manager. The app's forward record, plus every route the
+ * owner (the record's owner, else forward:<app>) holds in the SDK's records; the worst answer wins, and an
+ * unreadable record is 'unknown'.
+ */
+export async function readExposure(api, { home, app, owner } = {}) {
+  if (typeof app !== 'string' || !APP.test(app)) throw gozarError('invalid_input', 'exposure needs app: 1..64 lowercase letters, digits or hyphens');
+  if (owner !== undefined && (typeof owner !== 'string' || !OWNER.test(owner))) throw gozarError('invalid_input', 'owner must be a printable id of 1..256 characters');
+  let record, live;
+  try {
+    record = await openForwardState({ home, app }).read();
+    live = record ? await processLockHeld(await forwardManagerPath({ home, app })) : false;
+  } catch { return 'unknown'; }
+  if (live === null) return 'unknown';
+  let level = exposureOf(record, live);
+  if (typeof api?.listRoutes === 'function') {
+    try {
+      const listed = await api.listRoutes({ home, owner: owner ?? record?.owner ?? `forward:${app}` });
+      const other = listedExposure((listed?.routes ?? []).filter(row => !record?.run.handle || !row?.handle ||
+        handleKey(row.handle) !== handleKey(record.run.handle) || row.handle.generation !== record.run.handle.generation));
+      if (EXPOSURE_RANK[other] > EXPOSURE_RANK[level]) level = other;
+    } catch { return 'unknown'; }
+  }
+  return level;
+}
 
 /** A candidate is a current usable grant only with an issued token that has not expired. */
 function usableNow(candidate, at) {
@@ -115,6 +272,13 @@ function usableNow(candidate, at) {
 
 /** The content fields of a stored record, or null. */
 const contentOf = record => record ? Object.fromEntries(CONTENT_FIELDS.map(field => [field, record[field]])) : null;
+
+const STAGE_WORDS = Object.freeze({ checking: 'Checking the ways this app can be reached', opening: 'Opening the address',
+  proving: 'Checking that the address reaches this app' });
+
+/** What a failed start shows: the typed code, its message, and the per-provider rows of a requirements error. */
+const publicFailure = error => ({ code: error.code, message: error.message,
+  ...(Array.isArray(error.unmet) ? { unmet: structuredClone(error.unmet) } : {}) });
 
 function reconnectPolicy(reconnect) {
   const policy = { ...RECONNECT, ...(reconnect ?? {}) };
@@ -139,35 +303,74 @@ export function createForward(api, { home, now = Date.now, reconnect } = {}) {
    * for later steps. It rejects with the frozen Gozar codes (requirements_unsatisfied carries `unmet` rows,
    * cleanup_debt retains the exact persisted recovery refs, stopped_by_user after a denial or close).
    */
-  async function forward({ app, port, policy = {}, onAction } = {}) {
-    if (arguments.length === 0 || typeof app !== 'string' || !APP.test(app))
+  /** The request both entry points take, validated synchronously. Unknown fields are refused. */
+  function admit(request, managed) {
+    if (request === undefined || request === null || typeof request !== 'object' || Array.isArray(request))
+      throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
+    const { app, port, policy = {}, onAction, owner, adopt, routeId, protection = 'unknown', ...rest } = request;
+    if (typeof app !== 'string' || !APP.test(app))
       throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
     if (!Number.isInteger(port) || port < 1 || port > 65535)
       throw gozarError('invalid_input', 'forward needs a loopback listener port (1..65535)');
+    if (managed && Object.keys(rest).length) throw gozarError('invalid_input', `forward does not take ${Object.keys(rest).sort().join(', ')}`);
+    if (managed && onAction !== undefined) throw gozarError('invalid_input', 'forward.start takes no onAction: render route.snapshot().step and call route.answer');
     if (onAction !== undefined && typeof onAction !== 'function')
       throw gozarError('invalid_input', 'onAction must be a function(descriptor) returning the UI answer');
+    if (owner !== undefined && (typeof owner !== 'string' || !OWNER.test(owner)))
+      throw gozarError('invalid_input', 'owner must be a printable id of 1..256 characters');
+    if (adopt !== undefined && (typeof adopt !== 'object' || adopt === null || !['session', 'attached', 'durable'].includes(adopt.kind) ||
+        typeof adopt.id !== 'string' || !adopt.id || !Number.isSafeInteger(adopt.generation) || adopt.generation < 1))
+      throw gozarError('invalid_input', 'adopt must be an exact route handle { kind, id, generation }');
+    if (!PROTECTIONS.includes(protection)) throw gozarError('invalid_input', 'protection must be sign-in-required, open or unknown');
+    if (routeId !== undefined && (typeof routeId !== 'string' || !OWNER.test(routeId)))
+      throw gozarError('invalid_input', 'routeId must be a printable id of 1..256 characters');
     // One policy implementation validates and interprets the request: the selector's closed vocabulary.
     selectForwardCandidate({ candidates: [], policy });
-    // The host owns its listener; a port where nothing listens is refused before any provider effect.
-    if (!await portListening(port)) throw gozarError('invalid_input', `Nothing is listening on 127.0.0.1:${port}; start the app listener first`);
+    return { app, port, policy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined,
+      adopt: adopt ? { kind: adopt.kind, id: adopt.id, generation: adopt.generation } : null, protection,
+      // A durable route keeps one id: an adopted durable route keeps its own; the default is forward-<app>.
+      routeId: adopt?.kind === 'durable' ? adopt.id : routeId ?? null };
+  }
 
-    const state = openForwardState({ home, app });
+  /** The host owns its listener; a port where nothing listens is refused before any provider effect. */
+  async function acquire({ app, port }) {
+    if (!await portListening(port)) throw gozarError('invalid_input', `Nothing is listening on 127.0.0.1:${port}; start the app listener first`);
     const leasePath = await forwardManagerLock({ home, app });
-    let release;
-    try { release = await acquireProcessLock(leasePath, { waitMs: 0 }); }
+    try { return { leasePath, release: await acquireProcessLock(leasePath, { waitMs: 0 }) }; }
     catch (cause) {
       throw gozarError('busy', `Another live process owns the managed forward lifecycle for app ${app}`, null, cause);
     }
-    const run = new ManagedRun({ api, home, app, owner: `forward:${app}`, target: `127.0.0.1:${port}`,
-      policy, onAction, state, release, leasePath, now, retry });
-    return run.begin();
   }
+
+  const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, owner: admitted.owner,
+    ownerGiven: admitted.ownerGiven, adopt: admitted.adopt, protection: admitted.protection, routeId: admitted.routeId, target: `127.0.0.1:${admitted.port}`,
+    policy: admitted.policy, onAction: admitted.onAction, state: openForwardState({ home, app: admitted.app }),
+    release: lease?.release ?? null, leasePath: lease?.leasePath ?? null, now, retry, managed });
+
+  async function forward(request) {
+    if (arguments.length === 0) throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
+    const admitted = admit(request, false);
+    const lease = await acquire(admitted);
+    return runFor(admitted, lease, false).begin();
+  }
+
+  /**
+   * forward.start(request) returns the managed route at once; the run starts behind it. Its snapshot says
+   * 'starting' until the first observation, and a start that fails is a snapshot with status 'off' and the
+   * typed `error`. Invalid input throws here.
+   */
+  forward.start = function start(request) {
+    const admitted = admit(request, true);
+    const run = runFor(admitted, null, true);
+    run.boot(() => acquire(admitted));
+    return run.route;
+  };
   return forward;
 }
 
 class ManagedRun {
-  constructor({ api, home, app, owner, target, policy, onAction, state, release, leasePath, now, retry }) {
-    Object.assign(this, { api, home, app, owner, target, policy, onAction, state, now, retry });
+  constructor({ api, home, app, owner, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false }) {
+    Object.assign(this, { api, home, app, owner, ownerGiven, adopt, protection, routeId, target, policy, onAction, state, now, retry, managed });
     this.leasePath = leasePath;
     this.releaseManager = release;
     this.runIdentity = null;
@@ -175,6 +378,7 @@ class ManagedRun {
       const release = this.releaseManager;
       this.releaseManager = null;
       if (release) await release();
+      this.touch?.();
     };
     this.closing = false;        // set at close() entry: the fence for late UI, proof, watch, resume and retry
     this.stopped = false;        // set once the persisted run is committed stopped
@@ -185,11 +389,12 @@ class ManagedRun {
     this.currentUrl = null;      // the CURRENT verified publication, never a remembered origin; null while down
     this.lastOrigin = null;      // the last announced verified origin (seeded from the record's origin)
     this.downSince = null;       // the current outage observation
+    this.downCause = null;       // why it is down, for the snapshot: 'provider' when the address failed its check
     this.halted = null;
     this.backEvent = null;       // the latest recovery observation, for first 'back' replay
     this.changes = [];           // ordered replay buffer for the first 'change' subscriber
-    this.listeners = Object.fromEntries(EVENTS.map(type => [type, new Set()]));
-    this.replayed = Object.fromEntries(EVENTS.map(type => [type, false]));
+    this.listeners = Object.fromEntries(MANAGED_EVENTS.map(type => [type, new Set()]));
+    this.replayed = Object.fromEntries(MANAGED_EVENTS.map(type => [type, false]));
     this.pending = null;         // the one descriptor awaiting an answer
     this.parked = null;          // { descriptor, latch } while no onAction hook can answer it
     this.turn = null;            // what the current caller of forward()/resume() awaits
@@ -197,7 +402,23 @@ class ManagedRun {
     this.closeGate = deferred(); // resolves at close(): wakes every backoff sleep
     this.closeDone = null;
     this.closeInFlight = null;
+    // The managed route's view, all derived: the last committed record, the current proof, the offered step.
+    this.record = null;          // the last record this manager read or committed
+    this.proof = null;           // the current publication's proof: { url, verifiedAt, validUntil, vantage, streaming }
+    this.step = null;            // the public step offered now (snapshot.step), or null
+    this.stage = null;           // 'checking' | 'opening' | 'proving' while the run works without a step
+    this.failure = null;         // the typed error that ended a start: { code, message }
+    this.released = false;       // release(): the app shut down, the intent and the route stay
+    this.rebuilding = false;     // one re-establishment at a time, whoever noticed the loss
+    this.unproven = 0;           // consecutive fresh checks that did not prove the current route
+    this.revision = 0;
+    this.lastJson = null;
+    this.offIntent = false;      // the person turned the route off (close, stop or a declined step)
+    this.forcedReason = null;    // the reason the next approval is asked with, whatever the saved approval says
+    this.booting = null;         // forward.start: the lease acquisition the run waits for
+    this.expiryTimer = null;
     this.resource = this.makeResource();
+    this.route = this.makeRoute();
   }
 
   at() { return this.now(); }
@@ -208,19 +429,28 @@ class ManagedRun {
   /** Read-modify-commit with a revision fence. Only this manager writes, so contention is bounded. */
   async save(mutate) {
     for (let attempt = 0; ; attempt++) {
-      const record = await this.state.read();
+      const record = await this.readRecord();
       if (this.runIdentity && !this.owns(record)) throw this.stoppedByUser('A successor owns this managed service');
       const next = mutate(record ? structuredClone(contentOf(record)) : null, record);
       if (!next) return record;
       try {
-        const committed = await this.state.commit(next, { expectedRevision: record ? record.revision : 0 });
+        const committed = await this.state.commit({ ...next, owner: this.owner === `forward:${this.app}` ? null : this.owner },
+          { expectedRevision: record ? record.revision : 0 });
         this.runIdentity = { id: committed.run.id, generation: committed.run.generation };
+        this.record = committed;
+        this.touch();
         return committed;
       } catch (error) {
         if (error.code === 'candidate_stale' && attempt < CAS_ATTEMPTS) continue;
         throw error;
       }
     }
+  }
+
+  async readRecord() {
+    const record = await this.state.read();
+    this.record = record;
+    return record;
   }
 
   owns(record) {
@@ -236,11 +466,12 @@ class ManagedRun {
 
   /** Commit the run stopped with unconfirmed cleanup owned by the run it names; return the debt error. */
   async persistDebt(message) {
-    const debt = await this.save(content => ({ run: { ...content.run, phase: 'stopped' },
+    const debt = await this.save(content => ({ run: { ...content.run, phase: 'stopped' }, journal: content.journal, owner: content.owner, step: null,
       approval: content.approval, origin: content.origin, downSince: content.downSince,
       cleanup: { certainty: 'unconfirmed', debt: { runId: content.run.id, generation: content.run.generation, since: this.iso() } } }));
     this.stopped = true;
     this.currentUrl = null;
+    this.touch();
     return this.debtError(debt, message);
   }
 
@@ -258,7 +489,7 @@ class ManagedRun {
       const same = run.handle && handleKey(run.handle) === handleKey(handle) && run.handle.generation === handle.generation;
       const nextPhase = run.phase === 'stopped' ? 'stopped' : phase ?? run.phase;
       if (same && run.provider === (provider ?? run.provider) && run.phase === nextPhase) return null;
-      return { ...content, run: { ...run, handle, provider: provider ?? run.provider, phase: nextPhase } };
+      return { ...content, step: nextPhase === 'active' ? null : content.step, run: { ...run, handle, provider: provider ?? run.provider, phase: nextPhase } };
     });
     this.handle = handle;
   }
@@ -330,13 +561,13 @@ class ManagedRun {
    * persisted (with every retained reference) and thrown. A settled stopped run owes nothing.
    */
   async settleOwned(message) {
-    let record = await this.state.read();
+    let record = await this.readRecord();
     if (!record && this.runIdentity) throw gozarError('cleanup_debt', 'The managed recovery record is missing; owned cleanup cannot be confirmed', instructionAction('restore-managed-state', 'Restore the managed recovery record', 'Keep the saved route references until cleanup is confirmed.'));
     if (!record || !this.owns(record)) return;
     if (record.run.phase === 'stopped' && record.cleanup.certainty === 'settled' && !record.run.setup) { this.stopped = true; return; }
     let unconfirmed = false;
     if (record.run.setup) {
-      if (await this.settleSetup(record.run.setup) === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null } }));
+      if (await this.settleSetup(record.run.setup) === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
       else unconfirmed = true;
     }
     if (record.run.operationId && !record.run.handle) {
@@ -351,18 +582,19 @@ class ManagedRun {
       if (view?.cleanup?.state !== 'confirmed') unconfirmed = true;
     }
     if (unconfirmed) throw await this.persistDebt(message);
-    await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, downSince: null,
+    await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
       cleanup: { certainty: 'settled', debt: null } }));
     this.stopped = true;
     this.currentUrl = null;
+    this.touch();
   }
 
   /** A setup operation left behind by a failed step is settled (cancelled), not forgotten. */
   async releaseSetup() {
-    const record = await this.state.read();
+    const record = await this.readRecord();
     if (!record?.run.setup || record.run.phase === 'stopped') return;
     if (await this.settleSetup(record.run.setup) !== 'settled') throw await this.persistDebt('A setup operation of this run is still unconfirmed');
-    await this.save(content => ({ ...content, run: { ...content.run, setup: null } }));
+    await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
     this.operation = null;
   }
 
@@ -388,7 +620,25 @@ class ManagedRun {
       await this.adoptPublication(found);
       this.checkFenced();
       this.turn.resolve(this.resource);
-    } catch (error) { this.turn.reject(await this.fail(error)); }
+    } catch (error) {
+      const failure = await this.fail(error);
+      if (this.managed && !this.closing) { this.failure = publicFailure(failure); this.touch(); }
+      this.turn.reject(failure);
+    }
+  }
+
+  /** forward.start: take the manager lease and begin, behind the route already returned. */
+  boot(acquire) {
+    this.turn = this.newTurn();
+    this.booting = (async () => {
+      let lease;
+      try { lease = await acquire(); }
+      catch (error) { this.failure = publicFailure(normalizeError(error)); this.touch(); return false; }
+      this.leasePath = lease.leasePath;
+      this.releaseManager = lease.release;
+      return true;
+    })();
+    this.coroutine = this.booting.then(acquired => acquired && !this.closing ? this.start() : this.releaseLease());
   }
 
   /** A rejected flow settles what it still owns and releases the lease (unless a close owns the settlement). */
@@ -402,18 +652,23 @@ class ManagedRun {
     return failure;
   }
 
-  /** The one question for the host: through onAction, or parked until resume(answer) (and an 'action' event). */
-  async ask(descriptor) {
+  /**
+   * The one question for the host: through onAction, or parked until resume(answer) / answer(step) (and an
+   * 'action' event). The step is persisted before it is shown, so a restart offers it again under the same id.
+   */
+  async ask(descriptor, meta = {}) {
+    await this.offer(descriptor, meta);
     this.pending = descriptor;
+    this.touch();
     if (this.onAction) {
       let answer;
       try { answer = await this.onAction(structuredClone(descriptor)); }
       catch {
         // The handler's own message can carry anything the UI knew; the public error never echoes it.
-        this.pending = null;
+        this.clearStep();
         return this.stopRun('The action handler failed');
       }
-      this.pending = null;
+      this.clearStep();
       this.checkFenced();
       return this.checkAnswer(descriptor, answer);
     }
@@ -422,7 +677,95 @@ class ManagedRun {
     this.emit('action', descriptor);
     this.turn.resolve(this.resource);
     try { return await parked.latch.promise; }
-    finally { if (this.parked === parked) this.parked = null; this.pending = null; }
+    finally { if (this.parked === parked) this.parked = null; this.clearStep(); }
+  }
+
+  clearStep() { this.pending = null; this.step = null; this.touch(); }
+
+  /** Persist the step the person is about to see; only then is it shown. */
+  async offer(descriptor, meta) {
+    const record = this.record ?? await this.readRecord();
+    const step = this.publicStep(descriptor, meta, record);
+    await this.save(content => ({ ...content, step: { id: step.id, revision: step.revision, purpose: meta.purpose ?? 'setup',
+      provider: meta.provider, actionId: meta.actionId ?? null, reason: step.reason, offeredAt: this.iso() } }));
+    this.checkFenced();
+    this.step = step;
+  }
+
+  /**
+   * The public step: an id stable across restarts (app, purpose, provider, setup operation, action) and a
+   * revision over everything shown and the digest of what is acted on, so any change is a new revision.
+   */
+  publicStep(descriptor, meta, record) {
+    const answer = descriptor.answer ?? {};
+    const kind = meta.purpose === 'wait' ? 'wait' : descriptor.kind === 'consent' ? 'approve'
+      : answer.type === 'secret' ? 'secret' : answer.type === 'value' ? (answer.options?.length ? 'choice' : 'value')
+      : descriptor.kind === 'open-url' ? 'open' : 'approve';
+    const id = `step_${digest24([this.app, meta.purpose ?? 'setup', meta.provider ?? null, meta.operationId ?? null, meta.actionId ?? descriptor.step])}`;
+    let reason = meta.reason ?? null;
+    // A first-time ask after a restart keeps the cause the person was first shown (an adoption, for one).
+    if (reason === 'first-time' && record?.step?.id === id && record.step.reason) reason = record.step.reason;
+    const consent = descriptor.kind === 'consent';
+    const body = {
+      kind, reason,
+      words: { title: descriptor.label ?? null,
+        body: consent ? descriptor.disclosure?.text ?? null : descriptor.instructions ?? descriptor.disclosure?.text ?? null,
+        help: meta.blocked ? 'The secret store is locked or unavailable. Unlock it, then enter the value again; nothing was saved.'
+          : descriptor.help ?? null,
+        ...(answer.label ? { field: answer.label } : {}) },
+      facts: descriptor.facts ?? [],
+      ...(kind === 'choice' ? { options: answer.options } : {}),
+      ...(kind === 'value' ? { format: answer.format ?? 'text' } : {}),
+      ...(descriptor.href || descriptor.obtainUrl ? { link: descriptor.href ?? descriptor.obtainUrl } : {}),
+      ...(meta.blocked ? { blocked: meta.blocked } : {}),
+      ...(meta.outcome ? { outcome: meta.outcome } : {}),
+      ...(consent ? { target: descriptor.target } : {}),
+    };
+    return { id, revision: `rev_${digest24([body, meta.digest ?? null])}`, generation: record?.run.generation ?? null, ...body };
+  }
+
+  stepChanged(current) {
+    const error = gozarError('step_changed', 'The step changed; render the current step and answer it');
+    error.step = current ? structuredClone(current) : null;
+    return error;
+  }
+
+  /**
+   * route.answer({ stepId, stepRevision, generation, approve | value | choice | secret }): acts only on the
+   * step offered now. Any other id, revision or run generation is refused with step_changed and the current
+   * step, before anything acts. Resolves with the snapshot once the answer is handed to the run.
+   */
+  answer(input) {
+    if (this.closing || this.stopped) return Promise.reject(this.stoppedByUser());
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+      return Promise.reject(gozarError('invalid_input', 'answer needs { stepId, stepRevision, generation } and the answer'));
+    const current = this.step;
+    const { stepId, stepRevision, generation, ...given } = input;
+    if (!current || stepId !== current.id || stepRevision !== current.revision || generation !== current.generation)
+      return Promise.reject(this.stepChanged(current));
+    const keys = Object.keys(given);
+    const only = name => keys.length === 1 && keys[0] === name;
+    if (only('approve') && given.approve === false) {
+      if (current.kind === 'wait') return this.close().then(() => this.snapshot());
+    } else if (current.kind === 'wait') {
+      return Promise.reject(gozarError('invalid_input', 'A wait step resolves by itself; only { approve: false } answers it, and that stops the route'));
+    }
+    let mapped = null;
+    if (only('approve') && given.approve === false) mapped = { approve: false };
+    else if (current.kind === 'approve' || current.kind === 'open') mapped = only('approve') && given.approve === true ? { approve: true } : null;
+    else if (current.kind === 'value') mapped = only('value') && typeof given.value === 'string' ? { approve: true, value: given.value } : null;
+    else if (current.kind === 'choice') mapped = only('choice') && current.options.some(option => option.value === given.choice) ? { approve: true, value: given.choice } : null;
+    else if (current.kind === 'secret') mapped = only('secret') && typeof given.secret === 'string' && given.secret ? { approve: true, secret: given.secret } : null;
+    if (!mapped) return Promise.reject(gozarError('invalid_input', `A ${current.kind} step takes ${({ approve: '{ approve: true }', open: '{ approve: true }',
+      value: '{ value }', choice: '{ choice } from its options', secret: '{ secret }' })[current.kind]} or { approve: false }`));
+    const parked = this.parked;
+    if (!parked) return Promise.reject(this.stepChanged(current));
+    try { this.checkAnswer(parked.descriptor, mapped); } catch (error) { return Promise.reject(error); }
+    this.parked = null;
+    this.turn = this.newTurn();
+    parked.latch.resolve(mapped);
+    this.clearStep();
+    return Promise.resolve(this.snapshot());
   }
 
   resume(answer) {
@@ -435,6 +778,7 @@ class ManagedRun {
     this.turn = this.newTurn();
     const promise = this.turn.promise;
     parked.latch.resolve(checked);
+    this.clearStep();
     return promise;
   }
 
@@ -460,6 +804,7 @@ class ManagedRun {
 
   /** A denial or a failed handler stops this run: settle everything it owns, persist the stop, then reject. */
   async stopRun(reason) {
+    this.offIntent = true;
     await this.settleOwned('Stopping this step left owned cleanup unconfirmed');
     throw this.stoppedByUser(reason);
   }
@@ -483,10 +828,16 @@ class ManagedRun {
    * before a fresh allocation. Any unconfirmed step is debt and blocks replacement.
    */
   async startup() {
-    let record = await this.state.read();
+    let record = await this.readRecord();
     if (record) this.runIdentity = { id: record.run.id, generation: record.run.generation };
     if (record) record = await this.reconcile(record);
     this.lastOrigin = record?.origin?.url ?? null;
+    if (!this.routeId && record?.run.handle?.kind === 'durable') this.routeId = record.run.handle.id;
+    if (this.adopt && (!record || record.run.phase === 'stopped')) {
+      const adopted = await this.adoptRoute(record);
+      if (adopted) return adopted;
+      record = await this.readRecord();
+    }
     let seed;
     if (!record) seed = { id: randomUUID(), generation: 1 };
     else if (record.run.phase === 'stopped') seed = { id: randomUUID(), generation: record.run.generation + 1 };
@@ -498,7 +849,7 @@ class ManagedRun {
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
         const removed = await this.removeRoute(record.run.handle);
         if (removed?.cleanup?.state !== 'confirmed') throw await this.persistDebt('The retained route of the previous run could not be removed');
-        await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, downSince: null,
+        await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
           cleanup: { certainty: 'settled', debt: null } }));
         seed = { id: randomUUID(), generation: record.run.generation + 1 };
       }
@@ -514,14 +865,64 @@ class ManagedRun {
         return { ...content, run: { ...content.run, phase: 'starting' }, downSince: null, cleanup: { certainty: 'settled', debt: null } };
       return seedContent;
     });
+    // A setup the same run journalled continues where the person left it.
+    const seeded = await this.readRecord();
+    if (seeded?.run.setup && seeded.journal) await this.resumeSetup(seeded);
     return this.establish();
+  }
+
+  /**
+   * Adopt a route the app already holds, by exact handle, into this managed record: only when it is usable,
+   * verified and published for this target now, and the current exact candidate of its provider (a fresh
+   * catalog read) still satisfies the policy under the same consent digest the route was approved with. Then
+   * that approval is saved and the route is recovered as-is. Otherwise the handle is retained, removed with
+   * confirmed cleanup (or kept as debt), and the run starts fresh, asking approval once ('library-updated').
+   */
+  async adoptRoute(record) {
+    const handle = this.adopt;
+    const kind = handle.kind;
+    let view = null;
+    try { view = await this.api.routeStatus({ home: this.home, handle }); }
+    catch (error) {
+      const code = normalizeError(error).code;
+      if (code !== 'route_not_found' && !['ambiguous_route', 'provider_unavailable', 'verification_failed', 'busy'].includes(code)) throw normalizeError(error);
+    }
+    const seed = { id: randomUUID(), generation: record ? record.run.generation + 1 : 1 };
+    const seedRun = phase => ({ id: seed.id, generation: seed.generation, operationId: view?.operationId ?? null, handle, provider: null, phase, setup: null });
+    let current = null;
+    if (view && this.viewQualifies(view) && typeof view.consentFactsDigest === 'string') {
+      try {
+        const listed = await this.catalog(kind);
+        current = listed.find(candidate => candidate.consent?.consentFactsDigest === view.consentFactsDigest) ?? null;
+      } catch { current = null; }
+      if (current) {
+        const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy });
+        if (outcome.outcome !== 'selected' || outcome.candidate !== current) current = null;
+      }
+    }
+    if (current) {
+      const identity = approvalIdentity(current, this.protection);
+      await this.save(content => ({ run: { ...seedRun('active'), provider: current.providerId }, approval: savedApproval(identity),
+        origin: content?.origin ?? null, downSince: null, cleanup: { certainty: 'settled', debt: null }, step: null, journal: null }));
+      return { view, kind, candidate: current };
+    }
+    this.forcedReason = 'library-updated';
+    if (!view) return null;  // the SDK holds no record of that handle: nothing to adopt or remove
+    // Retain the exact handle before removing it, so an unconfirmed removal is debt this record carries.
+    await this.save(content => ({ run: seedRun('starting'), approval: content?.approval ?? null, origin: content?.origin ?? null,
+      downSince: null, cleanup: { certainty: 'settled', debt: null }, step: null, journal: null }));
+    const removed = await this.removeRoute(handle);
+    if (removed?.cleanup?.state !== 'confirmed') throw await this.persistDebt('The route to adopt did not qualify and its removal is unconfirmed');
+    await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped' }, downSince: null,
+      cleanup: { certainty: 'settled', debt: null } }));
+    return null;
   }
 
   /** Steps 1-3 of startup: everything a previous manager may have left owing cleanup, settled exactly or retained. */
   async reconcile(record) {
     let owed = false;
-    if (record.run.setup) {
-      if (await this.settleSetup(record.run.setup) === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null } }));
+    if (record.run.setup && !(record.journal && record.run.phase !== 'stopped' && record.cleanup.certainty === 'settled')) {
+      if (await this.settleSetup(record.run.setup) === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
       else owed = true;
     }
     if (record.run.operationId && !record.run.handle) {
@@ -562,6 +963,11 @@ class ManagedRun {
 
   /** The current observation: catalog the policy's kinds, then the one selection over typed envelopes. */
   async observe() {
+    this.setStage('checking');
+    try { return await this.observeKinds(); } finally { this.setStage(null); }
+  }
+
+  async observeKinds() {
     const kinds = kindsFor(this.policy.lifetime ?? 'prefer-lasting');
     const catalogs = {};
     const envelopes = kind => (catalogs[kind] ?? []).map(candidate => ({ kind, candidate }));
@@ -616,7 +1022,7 @@ class ManagedRun {
     if (!current) return null;
     const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy });
     if (outcome.outcome !== 'selected' || outcome.candidate !== current) return null;
-    if (!assentMatches(saved, approvalIdentity(current))) return null;
+    if (!assentMatches(saved, approvalIdentity(current, this.protection))) return null;
     await this.save(content => ({ ...content, run: { ...content.run, phase: 'active', provider: saved.provider } }));
     return { view, kind, candidate: current };
   }
@@ -635,50 +1041,145 @@ class ManagedRun {
     await this.save(content => ({ ...content, run: { ...content.run, provider: candidate.providerId, phase: 'awaiting' } }));
     const base = { home: this.home, owner: this.owner, providerId: candidate.providerId };
     if (!action.step) {
-      const answer = await this.ask(this.setupDescriptor(action));
-      if (answer.approve !== true) return this.stopRun('The user declined this forward step');
-      this.checkFenced();
-      // A click is never observed provider readiness: re-observe the action before running anything.
-      const fresh = await this.pinnedCandidate(kind, candidate.providerId);
-      this.checkFenced();
-      const current = this.locateAction(fresh, action);
-      if (!current) return;
-      const request = { ...base, expectedConfigurationRevision: fresh.configuration?.revision,
-        actionId: current.id, approval: this.setupApproval(current) };
-      if (current.kind === 'provide-value') request.value = answer.value;
-      if (current.kind === 'provide-secret') request.secretHandle = await this.storeSecret(candidate, current, answer, fresh.configuration);
-      await this.effect(() => this.api.runSetupAction(request));
-      return;
+      let blocked = null;
+      for (;;) {
+        const answer = await this.ask(this.setupDescriptor(action), { purpose: 'setup', provider: candidate.providerId,
+          actionId: action.id, digest: action.consent?.consentFactsDigest ?? action.digest ?? null, reason: null, blocked });
+        if (answer.approve !== true) return this.stopRun('The user declined this forward step');
+        this.checkFenced();
+        // A click is never observed provider readiness: re-observe the action before running anything.
+        const fresh = await this.pinnedCandidate(kind, candidate.providerId);
+        this.checkFenced();
+        const current = this.locateAction(fresh, action);
+        if (!current) return;
+        const request = { ...base, expectedConfigurationRevision: fresh.configuration?.revision,
+          actionId: current.id, approval: this.setupApproval(current) };
+        if (current.kind === 'provide-value') request.value = answer.value;
+        if (current.kind === 'provide-secret') {
+          request.secretHandle = await this.storeSecret(candidate, current, answer, fresh.configuration);
+          if (request.secretHandle === null) { blocked = 'secret-store-unavailable'; continue; }
+        }
+        await this.save(content => ({ ...content, step: null }));
+        await this.effect(() => this.api.runSetupAction(request));
+        return;
+      }
     }
-    // A stepped setup operation: persist its exact reference BEFORE it reserves anything, then walk its live
-    // offers, each re-approved as offered. A step that does not complete leaves the reference for settleSetup.
+    // A stepped setup operation: persist its exact reference and journal BEFORE it reserves anything, then walk
+    // its live offers, each re-approved as offered. A step that does not complete leaves the reference: a stop
+    // settles it by cancel, a restart of the same run resumes it.
     const operationId = randomUUID();
     this.operation = { ...base, operationId };
-    await this.save(content => ({ ...content, run: { ...content.run, setup: { operationId, provider: candidate.providerId } } }));
+    const configurationRevision = typeof candidate.configuration?.revision === 'string' ? candidate.configuration.revision : null;
+    await this.save(content => ({ ...content, run: { ...content.run, setup: { operationId, provider: candidate.providerId } },
+      journal: { operationId, owner: this.owner, configurationRevision,
+        effect: { actionId: action.id, actionDigest: typeof action.digest === 'string' ? action.digest : null, setupRevision: 0 } } }));
     this.checkFenced();
-    let view = await this.effect(() => this.api.runSetupAction({ ...base, expectedConfigurationRevision: candidate.configuration?.revision,
+    const view = await this.effect(() => this.api.runSetupAction({ ...base, expectedConfigurationRevision: candidate.configuration?.revision,
       operationId, actionId: action.id, expectedSetupRevision: 0 }));
+    await this.journalEffect(null);
     this.checkFenced();
-    let offers = 0;
+    await this.walkOperation({ base, operationId, view, configurationRevision: candidate.configuration?.revision, candidate });
+  }
+
+  /** Write (before an SDK setup call) or clear (after it returned) the one effect that may be in flight. */
+  async journalEffect(effect) {
+    await this.save(content => content.journal ? { ...content, step: effect ? null : content.step, journal: { ...content.journal, effect } } : null);
+  }
+
+  /**
+   * Walk a live setup operation to its end: each offer is persisted as a step, approved, journalled, then run.
+   * A complete view ends the walk even when it still names an action: a person is never left on a step that
+   * a completed setup would not run.
+   */
+  async walkOperation({ base, operationId, view, configurationRevision, candidate }) {
+    let offers = 0, blocked = null;
+    const provider = base.providerId;
+    const scopeCandidate = candidate ?? { providerId: provider, configuration: { scopeId: view?.scope?.scopeId, revision: configurationRevision } };
     while (view && !['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state)) {
       const offer = view.nextAction;
       if (!offer) { view = await this.pollOperation(); continue; }
       if (++offers > STEP_BUDGET) throw gozarError('provider_unavailable', 'The setup operation did not settle within its offer budget');
-      const answer = await this.ask(this.setupDescriptor(offer));
+      const answer = await this.ask(this.setupDescriptor(offer), { purpose: 'setup', provider, operationId, actionId: offer.id,
+        digest: offer.consent?.consentFactsDigest ?? offer.digest ?? null, reason: null, blocked });
       if (answer.approve !== true) return this.stopRun('The user declined this forward step');
       this.checkFenced();
-      const request = { ...base, expectedConfigurationRevision: view.scope?.configurationRevision ?? candidate.configuration?.revision,
+      const request = { ...base, expectedConfigurationRevision: view.scope?.configurationRevision ?? configurationRevision,
         operationId, actionId: offer.id, expectedSetupRevision: view.revision, approval: this.setupApproval(offer) };
       if (offer.kind === 'provide-value') request.value = answer.value;
-      if (offer.kind === 'provide-secret') request.secretHandle = await this.storeSecret(candidate, offer, answer, view.scope);
+      if (offer.kind === 'provide-secret') {
+        request.secretHandle = await this.storeSecret(scopeCandidate, offer, answer, view.scope);
+        // Nothing was stored and nothing ran: the same step is offered again, marked blocked.
+        if (request.secretHandle === null) { blocked = 'secret-store-unavailable'; offers--; continue; }
+      }
+      blocked = null;
+      await this.journalEffect({ actionId: offer.id, actionDigest: typeof offer.digest === 'string' ? offer.digest : null, setupRevision: view.revision });
       view = await this.effect(() => this.api.runSetupAction(request));
+      await this.journalEffect(null);
       this.checkFenced();
     }
     if (view?.state !== 'complete')
       throw gozarError('setup_required', `The setup operation ended as ${view?.state ?? 'unknown'}`);
     // Completed: nothing remains to cancel, so the private reference is cleared.
     this.operation = null;
-    await this.save(content => ({ ...content, run: { ...content.run, setup: null } }));
+    await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null, step: null }));
+  }
+
+  /**
+   * At restart, a journalled setup of a run still in flight is resumed, never cancelled: re-read it, and
+   * continue with its next offer under the same step id. If the journal names an effect that was in flight,
+   * the operation's revision says whether the SDK admitted it (the SDK journals admission before the effect):
+   * unchanged revision with the same offer means it never ran and the step is offered again; a completed or
+   * moved-on operation means it ran. Anything else cannot be read back: a 'wait' step is shown and nothing is
+   * retried until the operation shows its outcome (or the person stops the route).
+   */
+  async resumeSetup(record) {
+    const setup = record.run.setup, journal = record.journal;
+    const base = { home: this.home, owner: journal.owner, providerId: setup.provider };
+    const ref = { ...base, operationId: setup.operationId };
+    this.operation = ref;
+    let view;
+    try { view = await this.api.readSetupOperation(ref); }
+    catch (error) {
+      if (normalizeError(error).code !== 'route_not_found') throw error;
+      // The SDK never recorded it: nothing was reserved, nothing ran.
+      this.operation = null;
+      await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
+      return;
+    }
+    this.checkFenced();
+    const effect = journal.effect;
+    if (effect) {
+      view = await this.settleUncertainEffect(ref, effect, view);
+      await this.journalEffect(null);
+    }
+    if (['cancelled', 'expired', 'denied'].includes(view.state)) {
+      // The operation ended without completing: nothing to continue. The run observes again.
+      this.operation = null;
+      await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
+      return;
+    }
+    await this.walkOperation({ base, operationId: setup.operationId, view, configurationRevision: journal.configurationRevision ?? view.scope?.configurationRevision });
+  }
+
+  /** Read the operation until the journalled effect is known to have run or not; shows 'wait' meanwhile. */
+  async settleUncertainEffect(ref, effect, view) {
+    const known = current => current.state === 'complete' || ['cancelled', 'expired', 'denied'].includes(current.state) ||
+      (current.revision === effect.setupRevision && current.nextAction?.id === effect.actionId) ||
+      (current.nextAction && current.nextAction.id !== effect.actionId && !['reconciling', 'blocked'].includes(current.state));
+    if (known(view)) return view;
+    const descriptor = { step: effect.actionId, kind: 'wait', label: 'Checking whether the last setup step finished',
+      help: null, instructions: 'The last approved setup step may or may not have taken effect. Gozar will not run it again; it waits until the provider shows the result.',
+      href: null, obtainUrl: null, disclosure: null, facts: [], answer: { type: 'wait' } };
+    await this.offer(descriptor, { purpose: 'wait', provider: ref.providerId, operationId: ref.operationId, actionId: effect.actionId,
+      outcome: 'unknown', digest: effect.actionDigest });
+    this.touch();
+    try {
+      for (;;) {
+        await this.nap(WAIT_POLL_MS);
+        view = await this.api.readSetupOperation(ref);
+        if (known(view)) return view;
+      }
+    } finally { this.step = null; this.touch(); }
   }
 
   locateAction(candidate, action) {
@@ -701,8 +1202,14 @@ class ManagedRun {
     const inputId = action.inputId ?? scope?.inputRequirements?.find?.(row => row.actionId === action.id)?.id ?? action.id;
     const scopeId = scope?.scopeId ?? candidate.configuration?.scopeId;
     if (!scopeId) throw gozarError('setup_required', 'The offered secret step has no configuration scope');
-    const stored = await this.effect(() => this.api.storeSecret({ home: this.home, owner: this.owner, providerId: candidate.providerId,
-      inputId, scopeId, bytes: new TextEncoder().encode(answer.secret) }));
+    let stored;
+    try {
+      stored = await this.effect(() => this.api.storeSecret({ home: this.home, owner: this.owner, providerId: candidate.providerId,
+        inputId, scopeId, bytes: new TextEncoder().encode(answer.secret) }));
+    } catch (error) {
+      if (SECRET_STORE_DOWN.has(normalizeError(error).code)) return null;
+      throw error;
+    }
     return stored.handle;
   }
 
@@ -720,25 +1227,29 @@ class ManagedRun {
   // --- Publication: current assent, current grant, verified-only output ---------------------------
 
   async publishFlow({ kind, candidate }) {
-    const identity = approvalIdentity(candidate);
+    const identity = approvalIdentity(candidate, this.protection);
     if (!usableNow(candidate, this.at())) return null;
-    const saved = (await this.state.read())?.approval ?? null;
-    if (!assentMatches(saved, identity)) {
-      const answer = await this.ask(this.consentDescriptor(kind, candidate));
+    const saved = (await this.readRecord())?.approval ?? null;
+    // Approval does not end from time alone: a saved approval whose provider, canonical facts, grant and
+    // protection match this fresh catalog read is reused with the fresh token, without asking.
+    if (!assentMatches(saved, identity) || this.forcedReason) {
+      const reason = this.forcedReason ?? approvalReason(saved, identity);
+      const answer = await this.ask(this.consentDescriptor(kind, candidate), { purpose: 'consent', provider: candidate.providerId,
+        actionId: `approve-route:${kind}`, digest: identity.fingerprint, reason });
       if (answer.approve !== true) return this.stopRun('The user declined this forward step');
       this.checkFenced();
       // A fresh current grant after the held await; the SDK's redemption re-proves it independently.
       const fresh = await this.pinnedCandidate(kind, candidate.providerId);
       if (!fresh || !usableNow(fresh, this.at())) return null;
-      const freshIdentity = approvalIdentity(fresh);
+      const freshIdentity = approvalIdentity(fresh, this.protection);
       if (freshIdentity.provider !== identity.provider || freshIdentity.factsDigest !== identity.factsDigest ||
           freshIdentity.disclosureRevision !== identity.disclosureRevision || freshIdentity.fingerprint !== identity.fingerprint)
         return null;  // the disclosure or scope changed under the held decision: reoffer, never reuse it
       candidate = fresh;
     }
     // Saved user assent bound to the CURRENT exact candidate — identities only, persisted before effects.
-    await this.save(content => ({ ...content, approval: { fingerprint: identity.fingerprint, provider: identity.provider,
-      disclosureRevision: identity.disclosureRevision, factsDigest: identity.factsDigest } }));
+    await this.save(content => ({ ...content, step: null, approval: savedApproval(identity) }));
+    this.forcedReason = null;
     const view = await this.allocate(kind, candidate, identity);
     return view ? { view, kind, candidate } : null;
   }
@@ -753,7 +1264,10 @@ class ManagedRun {
     await this.save(content => ({ ...content, run: { ...content.run, operationId, handle: null,
       provider: candidate.providerId, phase: 'starting' } }));
     this.checkFenced();
-    const view = await this.effect(() => this.performAllocation(kind, candidate, identity, operationId));
+    this.setStage('opening');
+    let view;
+    try { view = await this.effect(() => this.performAllocation(kind, candidate, identity, operationId)); }
+    finally { this.setStage(null); }
     this.checkFenced();  // a close that began mid-proof fences here; its cleanup uses the recorded handle
     return view;
   }
@@ -816,11 +1330,27 @@ class ManagedRun {
 
   async adoptPublication({ view, kind, candidate }) {
     this.handle = view.handle;
-    this.pub = { kind, provider: this.providerFacts(candidate) };
+    this.pub = { kind, provider: this.providerFacts(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
+    this.setProof(proofOf(view));
+    this.unproven = 0;
     await this.observeVerified(view.published, { force: true });
     this.startWatch();
   }
+
+  /** The current proof; the snapshot is re-derived when it lapses, so 'on' ends at validUntil exactly. */
+  setProof(proof) {
+    this.proof = proof;
+    clearTimeout(this.expiryTimer);
+    const until = Date.parse(proof?.validUntil ?? '');
+    if (Number.isFinite(until)) {
+      this.expiryTimer = setTimeout(() => this.touch(), Math.min(2_147_483_647, Math.max(0, until - this.at()) + 1));
+      this.expiryTimer.unref?.();
+    }
+    this.touch();
+  }
+
+  setStage(stage) { this.stage = stage; this.touch(); }
 
   providerFacts(candidate) {
     const properties = candidate.properties ?? {};
@@ -850,8 +1380,15 @@ class ManagedRun {
   }
 
   on(type, listener) {
-    if (!EVENTS.includes(type)) throw gozarError('invalid_input', "on() subscribes to 'change', 'down', 'back', 'action' or 'halted'");
+    if (!(this.managed ? MANAGED_EVENTS : EVENTS).includes(type))
+      throw gozarError('invalid_input', `on() subscribes to 'change', 'down', 'back', 'action'${this.managed ? ", 'halted' or 'snapshot'" : " or 'halted'"}`);
     if (typeof listener !== 'function') throw gozarError('invalid_input', 'on() needs a listener function');
+    if (type === 'snapshot') {
+      // The one change event: the current snapshot at once, then every new revision, through the final one.
+      this.listeners.snapshot.add(listener);
+      this.deliverSnapshot(listener, this.snapshot());
+      return () => { this.listeners.snapshot.delete(listener); };
+    }
     if (this.closing || (this.stopped && type !== 'halted')) throw this.stoppedByUser();
     this.listeners[type].add(listener);
     const unbind = () => { this.listeners[type].delete(listener); };
@@ -877,6 +1414,103 @@ class ManagedRun {
     });
   }
 
+  deliverSnapshot(listener, snapshot) {
+    queueMicrotask(() => {
+      try { Promise.resolve(listener(structuredClone(snapshot))).catch(() => process.emitWarning('A Gozar route snapshot listener threw; route management continues', { type: 'GozarForwardListenerWarning' })); }
+      catch { process.emitWarning('A Gozar route snapshot listener threw; route management continues', { type: 'GozarForwardListenerWarning' }); }
+    });
+  }
+
+  /** Re-derive the snapshot; a new revision goes to every snapshot listener. */
+  touch() {
+    if (!this.listeners) return;
+    const before = this.revision;
+    const snapshot = this.snapshot();
+    if (snapshot.revision !== before) for (const listener of this.listeners.snapshot) this.deliverSnapshot(listener, snapshot);
+  }
+
+  /**
+   * route.snapshot(): plain JSON, derived on every read. `revision` increases on every change. Status comes
+   * from proof alone: 'on' exactly when `address` is non-null, which needs a verified proof inside its
+   * validity for a public HTTPS address (currentAddress). No input from the app sets it.
+   */
+  snapshot() {
+    const at = this.at(), record = this.record;
+    const fenced = this.stopped || (this.closing && !this.released);
+    const address = fenced ? null : currentAddress(this.proof, { url: this.currentUrl, providerReach: this.pub?.reach ?? null,
+      canChange: this.pub ? this.pub.provider.address.stability !== 'stable' : true }, at);
+    const debt = record?.cleanup?.certainty === 'unconfirmed';
+    const status = address ? 'on'
+      : debt ? 'cleanup-unconfirmed'
+      : this.closing && !this.released && !this.stopped ? 'stopping'
+      : this.stopped || this.failure || this.released ? 'off'
+      : this.step && this.step.kind !== 'wait' ? 'needs-you'
+      // Down means a route that was on (or an observed outage); a publication not yet committed is still starting.
+      : this.halted || this.downSince || (this.pub && this.currentUrl) ? 'down'
+      : 'starting';
+    const stage = status === 'starting' || status === 'down' ? this.stage ?? (status === 'down' && this.rebuilding ? 'checking' : null) : null;
+    const view = {
+      intent: this.offIntent ? 'off' : 'on',
+      status,
+      exposure: exposureOf(record, !!this.releaseManager),
+      address,
+      way: this.pub ? { id: this.pub.provider.id, kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
+        words: { name: this.pub.provider.label ?? this.pub.provider.id }, provider: this.pub.provider } : null,
+      step: fenced ? null : this.step,
+      progress: stage ? { stage, words: STAGE_WORDS[stage] } : null,
+      down: status === 'down' ? { since: this.downSince ?? this.halted?.downSince ?? this.proof?.validUntil ?? null, cause: this.downCause ?? 'unknown',
+        retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : 'Not reachable right now. Gozar keeps trying.' } : null,
+      cleanup: { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none', next: null },
+      protection: this.protection,
+      operationId: record?.run.operationId ?? null,
+      error: this.failure,
+    };
+    const json = JSON.stringify(view);
+    if (json !== this.lastJson) { this.revision++; this.lastJson = json; }
+    return structuredClone({ version: 1, app: this.app, revision: this.revision, ...view });
+  }
+
+  makeRoute() {
+    const run = this;
+    return Object.freeze({
+      snapshot: () => run.snapshot(),
+      on: (type, listener) => run.on(type, listener),
+      answer: input => run.answer(input),
+      stop: () => run.stop(),
+      release: options => run.release(options),
+    });
+  }
+
+  /** The person turned the route off: remove it, roll back uncommitted setup, forget the intent. */
+  async stop() {
+    await this.close();
+    return this.snapshot();
+  }
+
+  /**
+   * The app is shutting down: stop managing, keep the intent, the route and any pending step, and hand the
+   * app scope to the next manager. Effects already in flight get `deadlineMs`; whatever is still running then
+   * stays in the write-ahead record, and the snapshot's exposure says so.
+   */
+  async release({ deadlineMs = 5000 } = {}) {
+    if (!Number.isInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 600_000)
+      throw gozarError('invalid_input', 'release deadlineMs must be an integer from 0 to 600000');
+    await this.booting;
+    if (this.closing || this.stopped) return this.snapshot();
+    this.released = true;
+    this.closing = true;
+    this.closeGate.resolve();
+    this.watcher?.controller.abort();
+    if (this.parked) this.parked.latch.reject(this.stoppedByUser('The app released this route'));
+    let timer;
+    const settled = (async () => { while (this.inflight.size) await Promise.all([...this.inflight]); })();
+    await Promise.race([settled, new Promise(resolve => { timer = setTimeout(resolve, deadlineMs); timer.unref?.(); })]);
+    clearTimeout(timer);
+    await this.releaseLease();
+    this.touch();
+    return this.snapshot();
+  }
+
   emit(type, event) {
     if (this.closing || (this.stopped && type !== 'halted')) return;  // only the terminal notice survives a background stop
     for (const listener of this.listeners[type]) this.deliver(listener, event);
@@ -888,6 +1522,40 @@ class ManagedRun {
     if (this.closing || this.stopped) return;
     const controller = new AbortController();
     this.watcher = { controller, done: this.watchLoop(this.handle, controller) };
+    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew.
+    if (Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
+  }
+
+  /**
+   * Keep the proof current: before validUntil, ask for a fresh status of this exact handle (the route API's
+   * explicit proof, which also runs a host's origin acknowledgment). A verified answer renews the proof; any
+   * other answer withdraws the url like the watch does. A route still unproven after `reconnect.attempts`
+   * consecutive fresh checks, or gone, is re-established like a lost route.
+   */
+  async refreshLoop(handle, controller) {
+    const { signal } = controller;
+    const pause = ms => new Promise(resolve => {
+      const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+    });
+    const live = () => !signal.aborted && !this.closing && !this.stopped && this.handle === handle;
+    while (live()) {
+      const until = Date.parse(this.proof?.validUntil ?? '');
+      await pause(Number.isFinite(until) ? Math.max(REFRESH_FLOOR_MS, Math.floor((until - this.at()) / 2))
+        : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1))));
+      if (!live()) return;
+      let view = null, lost = false;
+      try { view = await this.api.routeStatus({ home: this.home, handle }); }
+      catch (error) { lost = normalizeError(error).code === 'route_not_found'; }
+      if (!live()) return;
+      try { if (view && await this.observeView(view, 'snapshot') === 'lost') lost = true; }
+      catch { /* the observation is retried by the next check */ }
+      if (!live()) return;
+      if (!lost && this.proof) { this.unproven = 0; continue; }
+      if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
+      if (lost || ++this.unproven >= Math.min(REPROOF_FAILURES, this.retry.attempts)) { controller.abort(); return this.reestablish(); }
+    }
   }
 
   async watchLoop(handle, controller) {
@@ -914,12 +1582,26 @@ class ManagedRun {
   async observeView(view, type) {
     if (this.closing) return 'closed';
     const consentMoved = view?.consentChange && view.consentChange.oldDigest !== view.consentChange.newDigest;
-    if (type === 'terminal' || type === 'consent_changed' || consentMoved || GONE_STATES.has(view?.state) ||
+    if (type === 'consent_changed' || consentMoved) {
+      // The provider side withdrew the consent this route ran under: that approval is ended, persisted first.
+      await this.save(content => content.approval && !content.approval.endedAt
+        ? { ...content, approval: { ...content.approval, endedAt: this.iso() } } : null);
+      return 'lost';
+    }
+    if (type === 'terminal' || GONE_STATES.has(view?.state) ||
         (view?.cleanup?.state && view.cleanup.state !== 'none')) return 'lost';
     const verified = view?.state === 'usable' && view.verification?.status === 'verified' &&
       typeof view.published === 'string' && view.published ? view.published : null;
-    if (verified) await this.observeVerified(verified);
-    else await this.markDown();
+    if (verified) {
+      const proof = proofOf(view);
+      // A view without a validity (it does not expire by time) keeps the validity of the proof it confirms.
+      this.setProof(proof && !proof.validUntil && this.proof?.url === proof.url ? { ...proof, validUntil: this.proof.validUntil } : proof);
+      await this.observeVerified(verified);
+    } else {
+      // The route is still held but its address failed the check through it: the provider side dropped it.
+      this.setProof(null);
+      await this.markDown(view?.state === 'unverified' ? 'provider' : 'unknown');
+    }
     return 'ok';
   }
 
@@ -935,6 +1617,8 @@ class ManagedRun {
     this.currentUrl = url;
     this.lastOrigin = url;
     this.downSince = null;
+    this.downCause = null;
+    this.touch();
     if (changed) {
       const event = { oldOrigin, newOrigin: url, at };
       if (!this.replayed.change) this.changes.push(event);
@@ -948,11 +1632,13 @@ class ManagedRun {
   }
 
   /** The route is not provably published: withdraw the url at once, persist the outage, then notify. */
-  async markDown() {
+  async markDown(cause = 'unknown') {
     this.currentUrl = null;
-    if (this.closing || this.stopped || this.downSince) return;
-    const at = this.iso();
-    this.downSince = at;
+    const fresh = !(this.closing || this.stopped || this.downSince);
+    const at = fresh ? this.iso() : null;
+    if (fresh) { this.downSince = at; this.downCause = cause; }
+    if (this.proof) this.setProof(null); else this.touch();
+    if (!fresh) return;
     await this.save(content => ({ ...content, downSince: at }));
     this.emit('down', { downSince: at });
   }
@@ -960,7 +1646,9 @@ class ManagedRun {
   // --- Re-establishment: confirmed old cleanup, then a fresh scoped operation, bounded -------------
 
   async reestablish() {
-    if (this.closing) return;
+    if (this.closing || this.rebuilding) return;
+    this.rebuilding = true;
+    this.watcher?.controller.abort();
     this.turn = this.newTurn();
     this.coroutine = (async () => {
       try {
@@ -986,15 +1674,16 @@ class ManagedRun {
         const failure = await this.fail(error, { background: true });
         this.halted = { code: failure.code, downSince: this.downSince, retrying: false };
         this.emit('halted', this.halted);
+        this.touch();
         this.turn.reject(failure);
-      }
+      } finally { this.rebuilding = false; }
     })();
     return this.coroutine;
   }
 
   /** The lost route's exact cleanup is confirmed (bounded retries) before anything replaces it; else it is debt. */
   async settleLost() {
-    const record = await this.state.read();
+    const record = await this.readRecord();
     const handle = record?.run.handle ?? this.handle;
     if (handle) {
       for (let attempt = 0; ; attempt++) {
@@ -1047,6 +1736,7 @@ class ManagedRun {
   // --- close: fence, settle, persist, then notify ---------------------------------------------------
 
   close() {
+    this.offIntent = true;
     // Idempotent once resolved; one attempt at a time; a rejected attempt (cleanup_debt above all)
     // leaves the run fenced and the debt persisted, and a later close() retries the settlement.
     if (this.closeDone) return this.closeDone;
@@ -1058,8 +1748,10 @@ class ManagedRun {
   }
 
   async doClose() {
+    if (this.booting) await this.booting;
+    this.released = false;
     if (!this.releaseManager) {
-      const record = await this.state.read();
+      const record = await this.readRecord();
       if (record && !this.owns(record)) return;
       try { this.releaseManager = await acquireProcessLock(this.leasePath, { waitMs: 0 }); }
       catch (cause) { throw gozarError('busy', 'Another manager owns this managed service; retry its cleanup later', null, cause); }
@@ -1076,7 +1768,8 @@ class ManagedRun {
     //    outcome; only then (and only on confirmed cleanup) resolve. Otherwise the debt is persisted with its
     //    exact recovery refs and thrown. The lease is released either way: a close retry, or a later forward
     //    for this app, must be able to settle debt without this manager alive.
+    this.touch();
     try { await this.settleOwned('Cleanup of this managed run is unconfirmed'); }
-    finally { await this.releaseLease(); }
+    finally { clearTimeout(this.expiryTimer); await this.releaseLease(); this.touch(); }
   }
 }

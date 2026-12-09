@@ -173,3 +173,15 @@ export async function withProcessLock(path, action, options) {
   const release = await acquireProcessLock(path, options);
   try { return await action(); } finally { await release(); }
 }
+
+/**
+ * Whether a live process holds the lock at `path`, read without taking it: true (a live holder), false (no
+ * record, or its holder is dead), or null (the record is unreadable, so nothing can be concluded).
+ */
+export async function processLockHeld(path, { identity = processIdentity } = {}) {
+  let holder;
+  try { holder = await readRecord(`${path}.owner`); } catch { return null; }
+  if (holder === null) return false;
+  if (holder.invalid) return null;
+  return (await identity(holder.pid)) === holder.identity;
+}

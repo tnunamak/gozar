@@ -183,7 +183,7 @@ test('corrupt, empty, foreign and tampered records fail closed, never rewritten'
     '{ not json',
     '',
     JSON.stringify({ hello: 'world' }),
-    JSON.stringify({ ...good, schemaVersion: 2 }),
+    JSON.stringify({ ...good, schemaVersion: 3 }),
     JSON.stringify({ ...good, kind: 'some-other-module' }),
     JSON.stringify({ ...good, app: 'somebody-else' }),
     JSON.stringify({ ...good, bearerToken: 'tok_1' }),

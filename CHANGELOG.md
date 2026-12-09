@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **An app can start a route and show its state at once.** `forward.start(request)` returns the managed route before anything is published. `route.snapshot()` and `route.on('snapshot')` give one plain-JSON status object: whether the route is on, its address, the step waiting for the person, progress, outage and cleanup state, and the operation id of the current start or rebuild. The route is shown as on only while a check of its public HTTPS address is valid; an address that only this computer can open never counts. While the app holds the route, Gozar keeps that proof current by checking through the public address; when a provider drops the address while its process keeps running, the route is down from the first failed check (`down.cause: 'provider'`) and is replaced under the same approval after two failed checks. `await forward(request)` is unchanged.
+- **Steps are answered by id and survive a restart.** `route.answer({ stepId, stepRevision, generation, ... })` acts only on the step shown now; an answer to a changed step rejects with the new code `step_changed` and the current step. A step keeps its id across restarts, and a setup step that was approved before the app stopped continues where it was instead of starting over. When Gozar cannot read back whether an approved setup step took effect, it shows a wait step and retries nothing. A locked secret store gives a step that says so; no secret value is saved.
+- **Approval asks say why.** An approval step carries `reason` (`first-time`, `changed`, `library-updated`, `approval-ended` or `unknown`). Time alone never ends an approval; a change to the provider, its disclosed facts, the account, the library or the stated `protection` asks again.
+- **`owner`, `adopt` and `protection` on the forward request.** `owner` uses the provider settings saved under that owner; `adopt: handle` takes an existing route into the managed record when it still qualifies, and otherwise removes it and asks once; `protection` states what guards the app and is part of the approval.
+- **`stop()` and `release()`.** `stop()` turns the route off and confirms removal; `release({ deadlineMs })` lets the app exit while keeping the route and any waiting step for the next start.
+- **`exposure({ app, owner })` and `mayTreatAsLocal({ ingress, exposure })`.** An app can ask, from saved records alone, whether any of its routes may be reachable, and treat a request as local only when it did not come through a route and nothing is exposed.
+
 ### Changed
 
 - **A Tailscale Funnel session publishes on 443 when nothing on the node serves it.** Its address then has no port number, which some clients require. When something already serves 443, for the tailnet or the public, the session uses 8443, or 10000 when 8443 is in use too, as before. It never takes 443 from an existing listener. When tailscaled refuses 443 because another listener took it after the check, the session removes its exited watcher, proves it gone and starts once more on the next free port instead of failing. The consent text names both outcomes.
@@ -10,6 +19,7 @@
 - **A Funnel session uses only ports the node's Funnel policy allows.** It reads the ports listed in the node's `funnel-ports` capability, chooses the first free candidate among them, and checks that one chosen port again just before it starts. Before, it required a policy that listed all of 443, 8443 and 10000, so a node allowing only one of them could not start. Plans gain a `capability-ports` capture, an optional `permitted` list on `unused-port`, and a `port-in-set` requirement.
 - Funnel cleanup confirms that the session's owned watcher exited and that no foreground session still proxies the port to this route's own target. Another owner's listener on the same port, foreground or persistent, is not this route's cleanup debt and stays untouched. When another app's foreground Funnel takes 443 just before the session starts, the session now moves to 8443 instead of stopping with cleanup pending.
 - The Funnel disclosure no longer says a route moves to another port when 443 is taken while it starts; a durable route keeps its approved address.
+- The managed forward record is now version 2. This release reads version 1 records; an earlier release refuses a version 2 record instead of misreading it.
 
 ### Fixed
 

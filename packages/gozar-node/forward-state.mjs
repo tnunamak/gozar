@@ -12,8 +12,9 @@
 // oversize, unparseable or of the wrong shape fails as internal_error 'not a valid record' with the
 // original error kept on `cause`.
 //
-// commit(nextRecord, { expectedRevision }) -> ForwardRecord. nextRecord carries exactly the five
-// content fields { run, approval, origin, downSince, cleanup }; the store owns schemaVersion,
+// commit(nextRecord, { expectedRevision }) -> ForwardRecord. nextRecord carries the five content
+// fields { run, approval, origin, downSince, cleanup } and, optionally, { step, owner } (absent means
+// null, so a 0.5 caller's five-field commit stays valid); the store owns schemaVersion,
 // kind, app and revision, so no caller input can forge them. The next record is validated before
 // any filesystem effect, then one exclusive process lock is taken, the current record is re-read
 // and compared: a stale expectedRevision rejects (candidate_stale) without writing. The transition
@@ -22,19 +23,35 @@
 // competing commits can never overwrite.
 //
 // ForwardRecord = {
-//   schemaVersion: 1, kind: 'gozar-forward-state', app, revision,
+//   schemaVersion: 2, kind: 'gozar-forward-state', app, revision,
 //   run: { id: uuid, generation: positive integer, operationId: uuid|null, handle: Handle|null,
 //          provider: provider id|null, phase: 'starting'|'awaiting'|'active'|'stopped',
-//          setup?: null | { operationId: uuid, provider } },  // a live SDK setup operation this run owns
+//          setup?: null | { operationId: uuid, provider } },     // a live SDK setup operation this run owns
 //   (operationId with a null handle is an allocation whose result was never recorded: its effects are
 //    uncertain and are resolved through the SDK operation journal, never assumed absent.)
 //   approval: null | { fingerprint: 'sha256:<64 hex>', provider, disclosureRevision,
-//                      factsDigest: 'consent-v1:<64 hex>' }, // saved identities, never authority bearers
+//                      factsDigest: 'consent-v1:<64 hex>',      // saved identities, never authority bearers
+//                      registryId?, content?: 'sha256:<64 hex>', protection?, endedAt? },
 //   origin: null | { url: https origin, observedAt: UTC ISO-8601 },  // last verified origin
 //   downSince: null | UTC ISO-8601,                                  // retained outage start
 //   cleanup: { certainty: 'settled'|'unconfirmed',
 //              debt: null | { runId: uuid, generation, since: UTC ISO-8601 } },
+//   step: null | { id, revision, purpose: 'consent'|'setup'|'wait', provider, actionId|null,
+//                  reason|null, offeredAt },                  // the step offered to the person, persisted first
+//   owner: null | string,                                      // the configuration owner; null is forward:<app>
+//   journal: null | { operationId, owner, configurationRevision|null,
+//                     effect: null | { actionId, actionDigest|null, setupRevision } },
 // }
+// `journal` belongs to run.setup (same operationId) and is cleared with it. A setup with a journal is resumed
+// by the next manager of a run still in flight; a setup without one (written by 0.5) is settled by cancel.
+// `approval.content` is the fingerprint with the registry id left out, so a changed library and a changed
+// acted-on value are told apart; `endedAt` marks an approval the provider withdrew, which never matches again.
+// The journal's `effect` is written before the SDK call it names and cleared after it returns, so a
+// restart knows which action may have run. No field holds a secret value: a secret answer is stored by the
+// configured secret backend and only its SDK reference crosses into setup.
+//
+// Reading: a schemaVersion 1 record (written by 0.5) is read as version 2 with step and owner null. Every
+// write is version 2, so a 0.5 library refuses a record this version wrote (fail closed, never rewritten).
 //
 // Transition invariants, enforced under the lock with existing typed error codes:
 //  * a run becomes stopped only in place: an initial or replacement record cannot arrive stopped
@@ -56,11 +73,23 @@ import { canonicalHome, trustedDirectory, privateDirectory, readRecord, uuid, wi
 import { gozarError } from './error-normalizer.mjs';
 
 const KIND = 'gozar-forward-state';
-const RECORD_FIELDS = ['schemaVersion', 'kind', 'app', 'revision', 'run', 'approval', 'origin', 'downSince', 'cleanup'];
+const SCHEMA = 2;
+const V1_RECORD_FIELDS = ['schemaVersion', 'kind', 'app', 'revision', 'run', 'approval', 'origin', 'downSince', 'cleanup'];
+const RECORD_FIELDS = [...V1_RECORD_FIELDS, 'step', 'owner', 'journal'];
 const CONTENT_FIELDS = ['run', 'approval', 'origin', 'downSince', 'cleanup'];
+const OPTIONAL_CONTENT = ['step', 'owner', 'journal'];
 const RUN_FIELDS = ['id', 'generation', 'operationId', 'handle', 'provider', 'phase'];
 const SETUP_FIELDS = ['operationId', 'provider'];
+const JOURNAL_FIELDS = ['operationId', 'owner', 'configurationRevision', 'effect'];
+const EFFECT_FIELDS = ['actionId', 'actionDigest', 'setupRevision'];
 const APPROVAL_FIELDS = ['fingerprint', 'provider', 'disclosureRevision', 'factsDigest'];
+const APPROVAL_OPTIONAL = ['registryId', 'content', 'protection', 'endedAt'];
+const STEP_FIELDS = ['id', 'revision', 'purpose', 'provider', 'actionId', 'reason', 'offeredAt'];
+const PURPOSES = new Set(['consent', 'setup', 'wait']);
+const REASONS = new Set(['first-time', 'changed', 'library-updated', 'approval-ended', 'unknown']);
+const PROTECTIONS = new Set(['sign-in-required', 'open', 'unknown']);
+const STEP_ID = /^[a-z]+_[0-9a-f]{24}$/;
+const OWNER = /^[\x21-\x7e]{1,256}$/;
 const ORIGIN_FIELDS = ['url', 'observedAt'];
 const CLEANUP_FIELDS = ['certainty', 'debt'];
 const DEBT_FIELDS = ['runId', 'generation', 'since'];
@@ -102,6 +131,12 @@ export async function forwardManagerLock({ home, app } = {}) {
   return join(await forwardDirectory(home, true), `${scopeKeyOf(app)}.manager`);
 }
 
+/** The same lease path for a reader: it creates nothing, and a missing scope is ENOENT. */
+export async function forwardManagerPath({ home, app } = {}) {
+  validateScope({ home, app });
+  return join(await forwardDirectory(home, false), `${scopeKeyOf(app)}.manager`);
+}
+
 function validateHandle(handle) {
   if (handle === null) return null;
   requireFields(handle, ['kind', 'id', 'generation'], 'run.handle');
@@ -138,6 +173,11 @@ function originValue(value) {
   return url.origin;
 }
 
+const opaqueOrNull = (value, where) => {
+  if (value !== null && (typeof value !== 'string' || !OPAQUE.test(value))) throw gozarError('invalid_input', `${where} must be an opaque string or null`);
+  return value;
+};
+
 // The private setup-operation reference: an SDK setup operation this run reserved and must settle.
 function validateSetup(setup) {
   if (setup === undefined || setup === null) return null;
@@ -147,6 +187,38 @@ function validateSetup(setup) {
   if (typeof setup.provider !== 'string' || !PROVIDER.test(setup.provider))
     throw gozarError('invalid_input', 'run.setup.provider must be a provider id');
   return { operationId: setup.operationId, provider: setup.provider };
+}
+
+// The setup journal: the owner and configuration revision the operation runs under, and the one effect that may
+// be in flight (written before its SDK call, cleared after the call returns).
+function validateJournal(journal, setup) {
+  if (journal === undefined || journal === null) return null;
+  requireFields(journal, JOURNAL_FIELDS, 'journal');
+  if (!setup || journal.operationId !== setup.operationId) throw gozarError('invalid_input', 'journal must belong to the run setup operation');
+  if (typeof journal.owner !== 'string' || !OWNER.test(journal.owner)) throw gozarError('invalid_input', 'journal.owner must be an owner id');
+  let effect = null;
+  if (journal.effect !== null) {
+    requireFields(journal.effect, EFFECT_FIELDS, 'journal.effect');
+    if (!Number.isSafeInteger(journal.effect.setupRevision) || journal.effect.setupRevision < 0)
+      throw gozarError('invalid_input', 'journal.effect.setupRevision must be a non-negative integer');
+    if (typeof journal.effect.actionId !== 'string' || !OPAQUE.test(journal.effect.actionId)) throw gozarError('invalid_input', 'journal.effect.actionId is required');
+    effect = { actionId: journal.effect.actionId, actionDigest: opaqueOrNull(journal.effect.actionDigest, 'journal.effect.actionDigest'),
+      setupRevision: journal.effect.setupRevision };
+  }
+  return { operationId: journal.operationId, owner: journal.owner,
+    configurationRevision: opaqueOrNull(journal.configurationRevision, 'journal.configurationRevision'), effect };
+}
+
+function validateStep(step) {
+  if (step === undefined || step === null) return null;
+  requireFields(step, STEP_FIELDS, 'step');
+  if (typeof step.id !== 'string' || !STEP_ID.test(step.id) || typeof step.revision !== 'string' || !STEP_ID.test(step.revision))
+    throw gozarError('invalid_input', 'step.id and step.revision must be step digests');
+  if (!PURPOSES.has(step.purpose)) throw gozarError('invalid_input', 'step.purpose must be consent, setup or wait');
+  if (step.reason !== null && !REASONS.has(step.reason)) throw gozarError('invalid_input', 'step.reason is not a known reason');
+  if (typeof step.provider !== 'string' || !PROVIDER.test(step.provider)) throw gozarError('invalid_input', 'step.provider must be a provider id');
+  return { id: step.id, revision: step.revision, purpose: step.purpose, provider: step.provider,
+    actionId: opaqueOrNull(step.actionId, 'step.actionId'), reason: step.reason, offeredAt: isoString(step.offeredAt, 'step.offeredAt') };
 }
 
 function validateRun(run) {
@@ -171,7 +243,8 @@ function validateRun(run) {
 
 function validateApproval(approval) {
   if (approval === null) return null;
-  requireFields(approval, APPROVAL_FIELDS, 'approval');
+  const present = typeof approval === 'object' && approval !== null ? APPROVAL_OPTIONAL.filter(name => Object.hasOwn(approval, name)) : [];
+  requireFields(approval, [...APPROVAL_FIELDS, ...present], 'approval');
   if (typeof approval.fingerprint !== 'string' || !DIGEST.test(approval.fingerprint))
     throw gozarError('invalid_input', 'approval.fingerprint must be a sha256 digest of the bound scope, provider, disclosure and facts');
   if (typeof approval.provider !== 'string' || !PROVIDER.test(approval.provider))
@@ -180,12 +253,26 @@ function validateApproval(approval) {
     throw gozarError('invalid_input', 'approval.disclosureRevision must be a disclosure revision');
   if (typeof approval.factsDigest !== 'string' || !CONSENT_DIGEST.test(approval.factsDigest))
     throw gozarError('invalid_input', 'approval.factsDigest must be an SDK consent-v1 digest');
+  const extra = {};
+  if (present.includes('registryId')) extra.registryId = opaqueOrNull(approval.registryId, 'approval.registryId');
+  if (present.includes('content')) {
+    if (typeof approval.content !== 'string' || !DIGEST.test(approval.content)) throw gozarError('invalid_input', 'approval.content must be a sha256 digest');
+    extra.content = approval.content;
+  }
+  if (present.includes('protection')) {
+    if (!PROTECTIONS.has(approval.protection)) throw gozarError('invalid_input', 'approval.protection must be sign-in-required, open or unknown');
+    extra.protection = approval.protection;
+  }
+  if (present.includes('endedAt')) extra.endedAt = isoString(approval.endedAt, 'approval.endedAt');
   return { fingerprint: approval.fingerprint, provider: approval.provider,
-    disclosureRevision: approval.disclosureRevision, factsDigest: approval.factsDigest };
+    disclosureRevision: approval.disclosureRevision, factsDigest: approval.factsDigest, ...extra };
 }
 
 function validateContent(value) {
-  requireFields(value, CONTENT_FIELDS, 'the next forward record');
+  const present = typeof value === 'object' && value !== null ? OPTIONAL_CONTENT.filter(name => Object.hasOwn(value, name)) : [];
+  requireFields(value, [...CONTENT_FIELDS, ...present], 'the next forward record');
+  if (value.owner !== undefined && value.owner !== null && (typeof value.owner !== 'string' || !OWNER.test(value.owner)))
+    throw gozarError('invalid_input', 'owner must be an owner id or null');
   const origin = value.origin === null ? null : (requireFields(value.origin, ORIGIN_FIELDS, 'origin'),
     { url: originValue(value.origin.url), observedAt: isoString(value.origin.observedAt, 'origin.observedAt') });
   const cleanup = (() => {
@@ -204,7 +291,9 @@ function validateContent(value) {
       generation: value.cleanup.debt.generation, since: isoString(value.cleanup.debt.since, 'cleanup.debt.since') } };
   })();
   const content = { run: validateRun(value.run), approval: validateApproval(value.approval),
-    origin, downSince: value.downSince === null ? null : isoString(value.downSince, 'downSince'), cleanup };
+    origin, downSince: value.downSince === null ? null : isoString(value.downSince, 'downSince'), cleanup,
+    step: validateStep(value.step), owner: value.owner ?? null };
+  content.journal = validateJournal(value.journal, content.run.setup);
   // Unconfirmed cleanup is owned by the stopped run it names; the debt cannot describe another run.
   if (content.cleanup.certainty === 'unconfirmed' &&
       (content.run.phase !== 'stopped' || content.cleanup.debt.runId !== content.run.id ||
@@ -240,15 +329,18 @@ function checkTransition(current, content) {
     throw gozarError('invalid_input', 'A fresh run record cannot arrive stopped; a run becomes stopped only in place');
 }
 
-// Only the store composes the full record; a stored file must be exactly what the store writes.
+// Only the store composes the full record; a stored file must be exactly what the store writes. A version 1
+// record (0.5) has no step or owner and reads as version 2 with both null.
 function checkStoredRecord(app, value) {
   try {
-    requireFields(value, RECORD_FIELDS, 'the stored forward record');
-    if (value.schemaVersion !== 1 || value.kind !== KIND || value.app !== app ||
+    const version = value?.schemaVersion;
+    if (version !== 1 && version !== SCHEMA) throw new Error('version');
+    requireFields(value, version === 1 ? V1_RECORD_FIELDS : RECORD_FIELDS, 'the stored forward record');
+    if (value.kind !== KIND || value.app !== app ||
         !Number.isSafeInteger(value.revision) || value.revision < 1) throw new Error('envelope');
     const content = validateContent({ run: value.run, approval: value.approval, origin: value.origin,
-      downSince: value.downSince, cleanup: value.cleanup });
-    return { schemaVersion: 1, kind: KIND, app, revision: value.revision, ...content };
+      downSince: value.downSince, cleanup: value.cleanup, ...(version === 1 ? {} : { step: value.step, owner: value.owner, journal: value.journal }) });
+    return { schemaVersion: SCHEMA, kind: KIND, app, revision: value.revision, ...content };
   } catch (error) {
     throw gozarError('internal_error', `The stored forward state for app ${app} is not a valid record`, null, error);
   }
@@ -289,7 +381,7 @@ export function openForwardState({ home, app } = {}) {
           throw gozarError('candidate_stale',
             `The forward state for app ${app} is at revision ${revision}, not ${expectedRevision}; read it again and retry`);
         checkTransition(current, content);
-        const record = { schemaVersion: 1, kind: KIND, app, revision: revision + 1, ...content };
+        const record = { schemaVersion: SCHEMA, kind: KIND, app, revision: revision + 1, ...content };
         if (Buffer.byteLength(JSON.stringify(record)) > 65536)
           throw gozarError('invalid_input', 'Forward state record exceeds size limit');
         await atomicWrite(join(dir, fileName), record);

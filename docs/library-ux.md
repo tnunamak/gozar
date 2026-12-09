@@ -157,6 +157,85 @@ Assessment: 2026-11-26. The first consumer is an application exposing an existin
 loopback HTTP listener to public HTTPS clients. The application owns its listener;
 Gozar owns reachability, provider selection and the route lifecycle.
 
+## The managed route: `forward.start`
+
+`forward.start` takes the same request as `forward` (without `onAction`) and returns
+the managed route at once, before anything is selected or published. The app renders
+one plain-JSON status object and answers steps by id:
+
+```js
+import * as gozar from '@tnunamak/gozar';
+const route = gozar.forward.start({ app: 'faravan', port, owner: 'faravan', protection: 'sign-in-required' });
+route.on('snapshot', snapshot => ui.render(snapshot));
+ui.onAnswer(answer => route.answer(answer));   // { stepId, stepRevision, generation, approve | value | choice | secret }
+ui.onTurnOff(() => route.stop());
+process.on('SIGTERM', () => route.release({ deadlineMs: 5000 }));
+```
+
+`await gozar.forward(request)` keeps its 0.5 behaviour; both share the same managed record.
+
+The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`) has:
+
+| Field | Meaning |
+|---|---|
+| `version`, `app`, `revision` | The format (1), the app and a number that increases on every change |
+| `intent` | `'on'` while the app wants the route; `'off'` after `stop()` |
+| `status` | `'off'`, `'starting'`, `'needs-you'`, `'on'`, `'down'`, `'stopping'` or `'cleanup-unconfirmed'` |
+| `exposure` | Whether any route of this app may be reachable now: `'none'`, `'applying'`, `'published'` or `'unknown'` |
+| `address` | The only address to give other programs, or `null` |
+| `way` | The provider and route kind in use, or `null` |
+| `step` | The one step waiting for the person, or `null` |
+| `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |
+| `down` | Since when the route is down, whether Gozar is still retrying, and words to show |
+| `cleanup` | `'none'`, `'unconfirmed'` or `'confirmed'` |
+| `protection` | What guards the target, as the app stated it |
+| `operationId` | The operation id of the current start or rebuild, as the host's own origin acknowledgment receives it |
+| `error` | Why a start ended, with its typed code, or `null` |
+
+`status` is `'on'` exactly when `address` is set, and `address` is set only from a proof:
+a verified check of a public HTTPS address, taken from a public vantage or through the
+public address from this device, whose validity has not run out. An address that only
+this computer or its LAN can open never turns the route on. While the app holds the route,
+Gozar keeps that proof current: before the proof runs out it checks the route again through
+its public address. A provider can drop an address without warning while its own process
+keeps running; the address then fails that check. The route is `down` from the first failed
+check, with `down.cause: 'provider'`; after two failed checks Gozar removes it, confirms the
+removal, opens a new one under the same approval, and turns `on` again only once the new
+address is proven (with a `change` event). Nothing can bridge that gap: the outage lasts from
+the drop until the new address is proven.
+
+A step has `kind` (`approve`, `value`, `secret`, `choice`, `open` or `wait`), `words`,
+`facts` and, for an approval, `reason`: `'first-time'`, `'changed'`, `'library-updated'`,
+`'approval-ended'` or `'unknown'`. Its `id` stays the same across restarts of the app, and
+its `revision` changes whenever its content changes. `answer` acts only on the step shown
+now; any other id, revision or generation rejects with `step_changed`, and `error.step` is
+the current step to render. A `wait` step means Gozar cannot yet read back whether an
+approved setup step took effect; it retries nothing meanwhile and clears by itself. When
+the secret store is locked, a secret step comes back with `blocked: 'secret-store-unavailable'`
+and nothing is saved. Gozar saves a step before it shows it, and saves what a setup step will
+do before it runs, so a restarted app continues the same setup step instead of starting over,
+and never repeats a setup step it cannot prove did not run.
+
+An approval stays valid until something it covered changes: the provider, its disclosed facts,
+the account or grant, the library version or the stated `protection`. Time alone never ends it.
+
+`stop()` is the person turning the route off: it removes the route and resolves once removal
+is confirmed (or rejects with `cleanup_debt`). `release()` is the app shutting down: it keeps
+the intent, the route and any waiting step for the next start.
+
+`owner` makes the route use the provider settings and credentials the app saved under that
+owner (through the configuration calls), so the host does not admit a second owner for `forward`.
+`adopt: handle` takes an existing route of that owner into the managed record when it still
+qualifies; otherwise Gozar removes it, confirms the removal and asks for approval once with
+reason `'library-updated'`.
+
+Two calls need no running route:
+
+```js
+const exposure = await gozar.exposure({ app: 'faravan' });        // from the saved records alone
+const local = gozar.mayTreatAsLocal({ ingress, exposure });        // true only for 'not-a-route' with 'none'
+```
+
 ## The same task without `forward`
 
 With the application's port and state directory already known, the first ten
