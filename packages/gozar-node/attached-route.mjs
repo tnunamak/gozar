@@ -20,7 +20,7 @@ import { canonicalHome, trustedDirectory, privateDirectory, withExclusiveLock } 
 import { gozarError, instructionAction, normalizeError } from './error-normalizer.mjs';
 import { cleanupRecovery } from './embedding-projections.mjs';
 import { cliCommand } from './cli-command.mjs';
-import { createGate } from './gate.mjs';
+import { createGate, isGatePortConflict } from './gate.mjs';
 import { projectAttached, projectSession, releasedView, recoveryHistory, checkRef, projectControllerObservation, unknownProperties } from './route-view.mjs';
 import { validateQuery, adapterRequest, readContextFor, loadRuntime, consentDisclosureRevision,inspectAdapter } from './route-catalog.mjs';
 import { supportedPlatform } from './platform.mjs';
@@ -911,9 +911,8 @@ export async function runAttachedController(directory, runtime = {}) {
   let receipt = null, lastBeat = now(), releasing = null, releasingAt = 0, failure = null, gate = null, proofSession = null,initialSettled=false;
   let ownerLost = false, gateClosing = null, proofClosing = null, localCloseUnconfirmed = false;
   const visibleLease = () => {
-    if (!ownerLost) return lease;
     if (localCloseUnconfirmed) return { ...lease, state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' } };
-    return lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
+    return ownerLost && lease.state === 'usable' ? { ...lease, state: 'unverified' } : lease;
   };
   const nonce = randomBytes(32).toString('hex');
   const lastView = () => ({...projectAttached(expired()&&visibleLease().state==='usable'?{...visibleLease(),state:'unverified'}:visibleLease(), { handle, now: now() }),operationId:bootstrap.operationId??null,...(lease.consentChange?{consentChange:lease.consentChange}:{}),consentFactsDigest:lease.approvedReview?.consentFactsDigest??bootstrap.consentReview?.consentFactsDigest??null});
@@ -1121,6 +1120,7 @@ export async function runAttachedController(directory, runtime = {}) {
   // effect, so a caller can always reach, observe and close the controller that holds the allocation custody.
   let controlPublished; const controlReady = new Promise(resolve => { controlPublished = resolve; });
   const creation = (async () => {
+    let providerCreateStarted = false;
     try {
       if(!await controlReady)throw gozarError('internal_error','The controller could not publish its control channel');
       if(session)await save();
@@ -1139,6 +1139,7 @@ export async function runAttachedController(directory, runtime = {}) {
       }
       if(expired())throw gozarError('verification_failed','The session lifetime has expired');
       if(ownerLost){await closeForwarding();throw gozarError('verification_failed','The owner released the lease before the route was created');}
+      providerCreateStarted = true;
       receipt = await adapter.create(context, plan);
       if(receipt?.adapterId!==adapter.id||receipt.resourceKey!==plan.resourceKey||receipt.generation!==context.generation||
         receipt.operationId!==undefined&&receipt.operationId!==(bootstrap.operationId??null))throw gozarError('provider_unavailable','The adapter returned a receipt for another allocation');
@@ -1169,7 +1170,11 @@ export async function runAttachedController(directory, runtime = {}) {
       const error = normalizeError(cause);
       failure = { code: error.code, message: error.message,nextAction:error.nextAction??null };
       lease.state = 'lost';
-      if (receipt) {
+      if (!providerCreateStarted && isGatePortConflict(cause)) {
+        // The local bind never opened and provider creation never began. Only the exact scoped reference remains.
+        try { await recordRemoval(); await releaseUse(); lease.state = 'released'; lease.cleanup = { state: 'confirmed' }; }
+        catch { lease.state = 'uncertain'; lease.cleanup = { state: 'unconfirmed', message: 'Configuration reference release remains unconfirmed after a failed local bind' }; }
+      } else if (receipt) {
         try { const removal = await removeRoute(); if (!removal.removed || removal.debt) Object.assign(lease, { state: 'uncertain', cleanup: debtOf(removal) }); else {lease.cleanup = {state:'confirmed'};await recordRemoval();await releaseUse();lease.cleanup={state:'confirmed'};} }
         catch { Object.assign(lease, { state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'The route could not be withdrawn; close it again' } }); }
       } else { lease.state = 'uncertain'; lease.cleanup = {state:'unconfirmed',message:'Startup failed before an owned runtime receipt was returned'}; }
@@ -1227,10 +1232,11 @@ export async function runAttachedController(directory, runtime = {}) {
   async function closeForwarding(){
     proofAbort.abort();
     const bound = runtime.ownerLossLocalCloseMs ?? LOCAL_CLOSE_MS;
-    if(gate)gateClosing ??= within(bound, () => gate.close());
-    if(proofSession)proofClosing ??= within(bound, () => proofSession.close());
-    const confirmed = (await Promise.all([gateClosing ?? true, proofClosing ?? true])).every(Boolean);
-    if(!confirmed)localCloseUnconfirmed=true;
+    if(gate)gateClosing ??= Promise.resolve().then(() => gate.close());
+    if(proofSession)proofClosing ??= Promise.resolve().then(() => proofSession.close());
+    // The deadline bounds the wait. The same close can still settle before the controller exits or on retry.
+    const confirmed = await within(bound, () => Promise.all([gateClosing, proofClosing]));
+    localCloseUnconfirmed = !confirmed;
     return confirmed;
   }
   // Owner loss ends forwarding even when remote removal or reference reconciliation remains uncertain.
@@ -1241,11 +1247,12 @@ export async function runAttachedController(directory, runtime = {}) {
     try {
       const localClosed = await closeForwarding();
       const removed = await within(runtime.ownerLossTeardownMs ?? OWNER_LOSS_TEARDOWN_MS, () => release());
-      if(!removed || !localClosed){
+      if(!removed && lease.cleanup.state !== 'confirmed' && lease.cleanup.state !== 'unconfirmed'){
         lease.state='uncertain';
-        lease.cleanup={state:'unconfirmed',message:!localClosed?'Local forwarding closure remains unconfirmed; retain this recovery handle'
-          :resourceRemoval?'Resource removed; configuration reference release remains unconfirmed'
+        lease.cleanup={state:'unconfirmed',message:resourceRemoval?'Resource removed; configuration reference release remains unconfirmed'
           :receipt?'The owner was lost and removal or its journal did not complete; retain this recovery handle':'Startup outcome remains unknown; retain this recovery handle'};
+      }
+      if(!removed || !localClosed){
         if(!await within(LOCAL_CLOSE_MS, save))throw new Error('Owner-loss journal unavailable');
       }
     } catch {
@@ -1349,12 +1356,12 @@ export async function runAttachedController(directory, runtime = {}) {
           if (joined && lease.cleanup.state === 'unconfirmed' && !ownerLost) await release();
           // A removal confirmed to the caller means the local forwarding (the gate, the proof session) no longer accepts either: close it before
           // answering, not after the reply has left. A closure that cannot be confirmed keeps the recovery handle instead of a false confirmation.
-          if (lease.cleanup.state === 'confirmed' && !await closeForwarding()) {
-            lease.state = 'uncertain';
-            lease.cleanup = { state: 'unconfirmed', message: 'Local forwarding closure remains unconfirmed; retain this recovery handle' };
-            await within(LOCAL_CLOSE_MS, save);
+          if (lease.cleanup.state === 'confirmed') {
+            const reportedLocalDebt = localCloseUnconfirmed;
+            const localClosed = await closeForwarding();
+            if (reportedLocalDebt || !localClosed) await within(LOCAL_CLOSE_MS, save);
+            if (localClosed) { await retireControl(socket); reply({ view: lastView() }); finish(); return; }
           }
-          if (lease.cleanup.state === 'confirmed') { await retireControl(socket); reply({ view: lastView() }); finish(); return; }
           reply({ view: lastView() }); return;
         }
         throw gozarError('invalid_input', 'Unsupported controller command');
@@ -1391,8 +1398,9 @@ export async function runAttachedController(directory, runtime = {}) {
   clearInterval(monitor);
   // Let the reply to the last command leave before the socket goes away.
   await new Promise(resolve => setTimeout(resolve, 50));
+  const reportedLocalDebt = localCloseUnconfirmed;
   await closeForwarding();
-  if(ownerLost && localCloseUnconfirmed)await within(LOCAL_CLOSE_MS, save);
+  if(reportedLocalDebt || (ownerLost && localCloseUnconfirmed))await within(LOCAL_CLOSE_MS, save);
   resolver?.close();
   await retireControl();
   return lastView();

@@ -249,6 +249,8 @@ test('a public text draft commit displaces an admitted refresh without serving o
   const displaced = await held;
   assert.deepEqual(displaced.detection, COLD);
   assert.equal(f.fact(displaced)?.known, false);
+  assert.equal(displaced.configuration.revision, committed.revision);
+  assert.equal(displaced.configuration.values[requirement.id], value);
   const next = await publicCommitWithin(poll(), 'poll after public commit');
   assert.equal(next.configuration.revision, committed.revision);
   assert.equal(next.configuration.values[requirement.id], value);
