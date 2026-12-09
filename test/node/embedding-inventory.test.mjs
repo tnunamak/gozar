@@ -219,6 +219,70 @@ test('admitted wrapper gates each supported kind without changing inventory pres
  }
 });
 
+// The approved ways table from the R28 wording review.
+const approvedWayCopy = {
+ "localhost-run": {
+  "title": "Temporary address",
+  "line": "Free. No account. For a quick test only: the address can stop working within minutes.",
+  "sentenceName": "the temporary address",
+  "reader": "The service that provides the temporary address"
+ },
+ "tailscale-funnel": {
+  "title": "Tailscale · public address",
+  "line": "Free account. Keeps the same address.",
+  "sentenceName": "Tailscale",
+  "reader": "Tailscale"
+ },
+ "own-address": {
+  "title": "Your own address",
+  "line": "Needs a web address you already use.",
+  "sentenceName": "your own address",
+  "reader": "The server behind your address"
+ },
+ "cloudflare-named": {
+  "title": "Cloudflare",
+  "line": "Needs a domain you own, set up with Cloudflare.",
+  "sentenceName": "Cloudflare",
+  "reader": "Cloudflare"
+ },
+ "ngrok-https-edge": {
+  "title": "ngrok",
+  "line": "Free. Needs an ngrok account. ngrok shows its own warning page before your sign-in page.",
+  "sentenceName": "ngrok",
+  "reader": "ngrok"
+ },
+ "tunnl-gg": {
+  "title": "tunnl.gg",
+  "line": "Free. Needs a free tunnl.gg account. Keeps the same address.",
+  "sentenceName": "tunnl.gg",
+  "reader": "tunnl.gg"
+ },
+ "tailscale-private": {
+  "title": "Tailscale · my devices only",
+  "line": "Free. Needs the Tailscale app on your phone and computer.",
+  "sentenceName": "Tailscale",
+  "reader": "Tailscale"
+ },
+ "lan": {
+  "title": "Same Wi-Fi only",
+  "line": "Free. Your phone and computer need the same Wi-Fi.",
+  "sentenceName": "your Wi-Fi",
+  "reader": "Anyone on your Wi-Fi"
+ },
+ "ngrok-tls-passthrough": {
+  "title": "ngrok encrypted web address",
+  "line": "Needs an ngrok account. Check your plan for cost. The connection stays encrypted until it reaches this computer.",
+  "sentenceName": "ngrok",
+  "reader": "ngrok"
+ },
+ "ngrok-tcp-passthrough": {
+  "title": "ngrok network address",
+  "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. The connection stays encrypted until it reaches this computer.",
+  "sentenceName": "ngrok",
+  "reader": "ngrok"
+ }
+};
+
 test('built-in provider inventory and setup actions carry person-facing copy', async t => {
  const home=await mkdtemp(join(tmpdir(),'person-inventory-'));
  t.after(()=>rm(home,{recursive:true,force:true}));
@@ -232,8 +296,9 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
   for(const value of Object.values(person)) if(value!==null) assert.doesNotMatch(value,forbidden,where);
  };
  const {providers}=await listProviders({home},{adapters,embeddingServices:createEmbeddingServices({registryId:'person-inventory'}),readContext:{configuration:async()=>null}});
- assert.equal(providers.length,10);
- const unavailable=[];
+ assert.deepEqual(Object.fromEntries(providers.map(row => [row.providerId,
+  Object.fromEntries(Object.entries(row.person).map(([field, observation]) => [field, observation.value]))])), approvedWayCopy);
+ const unavailable={};
  for(const row of providers) {
   for(const field of ['title','line','sentenceName','reader']) {
    assert.equal(row.person?.[field]?.known,true,row.providerId+' '+field);
@@ -243,7 +308,7 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
   assert.equal(row.offered.known,true,row.providerId);
   if(!row.offered.value) {
    assert.ok(row.offered.reason);
-   unavailable.push(row.providerId);
+   unavailable[row.providerId] = row.offered.reason;
   }
   for(const action of [...row.configuration.actions,...row.prerequisites.flatMap(item=>item.remedy?[item.remedy]:[])]) {
    checkPerson(action.person,row.providerId+' '+action.id);
@@ -253,7 +318,11 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
    assert.deepEqual(field.person,row.configuration.actions.find(action=>action.id===field.actionId)?.person);
   }
  }
- assert.deepEqual(unavailable.sort(),['ngrok-tcp-passthrough','ngrok-tls-passthrough','tunnl-gg']);
+ assert.deepEqual(unavailable,{
+  'ngrok-tcp-passthrough': 'Starting this type of address is unavailable in this release.',
+  'ngrok-tls-passthrough': 'Starting this type of address is unavailable in this release.',
+  'tunnl-gg': 'This app cannot guide tunnl.gg key registration yet.',
+ });
  for(const adapter of adapters) {
   for(const [id,{person}] of Object.entries(adapter.definition.setupCopy)) checkPerson(person,adapter.id+' '+id);
   const actions=[...adapter.setupActions({setupNeeded:true,detected:false,runtimeInstall:true,proofTool:false}),

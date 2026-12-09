@@ -6,10 +6,10 @@
     "label": "localhost.run trial",
     "needs": "Needs the ssh command on this computer and outbound internet access. No account is needed.",
     "person": {
-      "title": "verify-trial",
-      "line": "label \"Verify the public HTTPS trial\" / instructions \"From the intended client network, open the exact address <origin> and check the actual app through the route. … A TLS connection, warning-page dismissal or browser return does not complete verification. …\"",
-      "sentenceName": "Check the temporary address",
-      "reader": "The address is shown on this page. Open it from another network, such as your phone on mobile data."
+      "title": "Temporary address",
+      "line": "Free. No account. For a quick test only: the address can stop working within minutes.",
+      "sentenceName": "the temporary address",
+      "reader": "The service that provides the temporary address"
     },
     "setupCopy": {
       "ssh-install": {

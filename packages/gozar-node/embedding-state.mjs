@@ -17,8 +17,7 @@ export function offeredFor(definition) {
   if (definition.notOfferedReason) return { ...known(false), reason: definition.notOfferedReason };
   const availability = Object.values(availabilityFor(definition));
   if (availability.some(usage => usage.state === 'available')) return known(true);
-  const reason = availability.find(usage => usage.state === 'detect-only')?.reason ?? 'usage-not-supported';
-  return { ...known(false), reason };
+  return { ...known(false), reason: 'Starting this type of address is unavailable in this release.' };
 }
 
 export function prerequisitesFor(inspection, observedAt) {

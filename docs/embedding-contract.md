@@ -34,10 +34,13 @@ requires the host executor, current approval and a matching SHA-256 before any
 execution. Detection never installs software.
 
 Filter choices on `offered.known && offered.value`. A false value includes a
-reason. This describes what the current release offers. Use `availability` to
-show setup and device readiness. The four `person` observations supply the
-title, short description, sentence name and reader. Built-in setup actions and
-input requirements carry `person.title`, `person.obtainHelp` and
+reason written for the person choosing a way. The adapter's declared usage
+availability determines which ways this release offers. An adapter can set
+`notOfferedReason` to withhold the way from the chooser and explain why. For
+tunnl.gg, this declaration covers the missing key registration step. Use
+`availability` to show setup and device readiness. The four `person`
+observations supply the title, short description, sentence name and reader.
+Built-in setup actions and input requirements carry `person.title`, `person.obtainHelp` and
 `person.fieldLabel`. Use `obtainUrl` for the link when present. A custom adapter
 can omit its person-facing copy.
 

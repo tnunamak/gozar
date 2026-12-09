@@ -6,10 +6,10 @@
     "label": "tunnl.gg trial",
     "needs": "Needs OpenSSH, outbound internet access, and an SSH key registered to a free tunnl.gg account for new installations.",
     "person": {
-      "title": "**(not declared today)** register the key",
-      "line": "— (the way's own `needs`: \"an SSH key registered to a free tunnl.gg account for new installations\"; no step says so)",
-      "sentenceName": "Register with tunnl.gg",
-      "reader": "tunnl.gg's own page explains it: https://tunnl.gg/stable-urls.md . Its steps: run `ssh -t link@proxy.tunnl.gg`, open the link it prints, sign in with your email (no password), then connect again."
+      "title": "tunnl.gg",
+      "line": "Free. Needs a free tunnl.gg account. Keeps the same address.",
+      "sentenceName": "tunnl.gg",
+      "reader": "tunnl.gg"
     },
     "setupCopy": {
       "ssh-install": {

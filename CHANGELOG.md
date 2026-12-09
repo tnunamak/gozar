@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Apps can show the name, summary and traffic reader for each remote access option with the `person` fields from `listProviders`. Use `offered` to show options available in this release. An adapter can declare `notOfferedReason` to explain why a way is unavailable.
+- Setup actions and input requirements can show a title, directions for where to find the value, and a field label through `person`. Built-in adapters declare these strings in `setupCopy`.
+
 ### Changed
 
+- People can paste a domain or a full HTTP(S) address into a domain field. Setup keeps the domain name and discards the scheme, path, query and fragment.
 - **A Tailscale Funnel session publishes on 443 when nothing on the node serves it.** Its address then has no port number, which some assistants require. When something already serves 443, for the tailnet or the public, the session uses 8443, or 10000 when 8443 is in use too, as before. It never takes 443 from an existing listener. When tailscaled refuses 443 because another listener took it after the check, the session removes its exited watcher, proves it gone and starts once more on the next free port instead of failing. The consent text names both outcomes.
 - **Ways and routes say whether their address carries a port number, and whether their account is free.** Each provider row from `listProviders` carries `portInAddress`, `portNote` and `accountFree`; each route view's `properties.address` carries `portInAddress` and `portNote`, and `properties.accountFree`. `portNote` is "Some assistants do not accept an address with a port number." whenever the address has or may have a port, for an app to show as written.
 - An origin on its scheme's default port (`https://host:443`) is written without the port.
