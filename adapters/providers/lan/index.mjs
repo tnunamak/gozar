@@ -1,7 +1,7 @@
 // The two persisted inputs select an observed address and approve its HTTP listener scope.
 // The session engine owns the forwarder, and the intended LAN client provides independent proof.
 import { createHash } from 'node:crypto';
-import { setupCopyFor, recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { selectedInterfaceAddress } from '../../../packages/gozar-node/interfaces.mjs';
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -23,9 +23,9 @@ export default recipeAdapter({
     const action = (id, kind, label, actor, verification, purpose, fields, options) => {
       const body = { id, kind, label, disclosure: definition.disclosure, ...fields,
         step: { actor, permission: { id, label }, verification, purpose, ...(options ? { options } : {}) } };
-      return { ...body, digest: sha(body), ...setupCopyFor(definition, id) };
+      return { ...body, digest: actionDigest(body), ...setupCopyFor(definition, id) };
     };
-    const textInput = (valueLabel, help) => ({ valueLabel, valueFormat: 'text', required: true, ...(help ? { help } : {}) });
+    const textInput = (valueLabel, help, extra = {}) => ({ valueLabel, valueFormat: 'text', required: true, ...(help ? { help } : {}), ...extra });
     const interfaceAction = (seen, help) => action('interface', 'provide-value', 'Choose a local network interface',
       'owner', 'host', 'configure', textInput('Interface address', help),
       seen && [...new Map(seen.map(({ name, address }) => [address, { value: address, label: `${name} (${address})` }])).values()]);
@@ -34,12 +34,14 @@ export default recipeAdapter({
     const scopeText = (address, port) => `Inbound HTTP over TCP on ${address ?? 'the selected interface'}${validPort(port) ? `, TCP port ${port}` : ', restricted to the single TCP port assigned to this route at start'}`;
     const firewallAction = (address, port) => action('firewall', 'provide-value', 'Approve the firewall scope for that interface',
       'owner', 'host', 'authorize', textInput('Listener scope to approve',
-        `${scopeText(address, port)}. This approves the listener scope. If network policy requires a rule, ask the administrator to allow the intended LAN client or its local subnet on that exact address and port. Gozar applies no firewall changes.`),
+        `${scopeText(address, port)}. This approves the listener scope. If network policy requires a rule, ask the administrator to allow the intended LAN client or its local subnet on that exact address and port. Gozar applies no firewall changes.`,
+        // The scope the approval covers, declared: the address and the one TCP port the listener takes (null until it is assigned at start).
+        { listen: { protocol: 'http', transport: 'tcp', address: address ?? null, port: validPort(port) ? port : null } }),
       address ? [{ value: approvalValue(address, port), label: `Approve HTTP on ${address}${validPort(port) ? ` port ${port}` : ''}` }] : undefined);
     const guidance = (id, label, actor, verification, purpose, instructions) =>
       action(id, 'instructions', label, actor, verification, purpose, { instructions });
     const entry = action('lan-setup', 'gozar-runs', 'Set up a LAN listener', 'machine', 'host', 'configure');
-    const localInput = ({ step, digest, ...body }) => ({ ...body, digest: sha(body) });
+    const localInput = ({ step, digest, ...body }) => ({ ...body, digest: actionDigest(body) });
     const unknown = reason => ({ known: false, reason });
 
     const configUnavailable = 'Saved LAN settings could not be read. Restore access to the saved settings, then recheck the LAN route.';

@@ -1,7 +1,8 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {loadAdapters} from '../../packages/gozar-node/adapter-runtime.mjs';
 import {completeProperties,PORT_NOTE} from '../../packages/gozar-node/route-view.mjs';
-import {routeConsentReview} from '../../packages/gozar-node/consent-facts.mjs';
+import {routeConsentReview,setupConsentReview} from '../../packages/gozar-node/consent-facts.mjs';
+import {WORD_FIELDS,actionDigest} from '../../packages/gozar-node/setup-approval.mjs';
 
 const review=(adapter,kind,properties)=>routeConsentReview({registryId:'registry',providerId:adapter.id,usage:{kind},
  configuration:{revision:'r1',scopeId:'scope'},target:'http://127.0.0.1:3000',origin:null,ownership:'gozar-owned',properties,disclosure:{...adapter.definition.disclosure},facts:[]});
@@ -68,22 +69,93 @@ test('rewording a way or a setup step leaves an approved route verified',async t
  assert.deepEqual(current.canonicalInput,approved.canonicalInput);
 });
 
-test('rewording a setup step\'s person words or lookup page leaves its approval digest alone, and rewording what it does does not',async()=>{
- const {setupConsentReview}=await import('../../packages/gozar-node/consent-facts.mjs');
- const adapters=await loadAdapters();
- let compared=0;
- for(const adapter of adapters){
-  const actions=[...adapter.setupActions({setupNeeded:true,detected:false,runtimeInstall:true,proofTool:false}),...adapter.setupActions({setupNeeded:true,detected:true}),
-   ...(adapter.configurationActions?.()??[]),...(adapter.configurationInputActions?.()??[])];
-  for(const action of actions){
-   const digest=value=>setupConsentReview({registryId:'registry',providerId:adapter.id,configuration:{revision:'r1',scopeId:'scope'},action:value,facts:[]}).consentFactsDigest;
-   const base=digest(action);
-   assert.equal(digest({...action,person:rewordedPerson(action.person),obtainUrl:'https://reworded.example.test/'}),base,adapter.id+' '+action.id);
-   const {person,obtainUrl,...bare}=action;
-   assert.equal(digest(bare),base,adapter.id+' '+action.id+' without them');
-   assert.notEqual(digest({...action,label:action.label+' (changed)'}),base,adapter.id+' '+action.id+' label is still approved');
-   compared++;
+const everyAction = async () => {
+ const rows = [];
+ for (const adapter of await loadAdapters()) {
+  const actions = [...adapter.setupActions({ setupNeeded: true, detected: false, runtimeInstall: true, proofTool: false }), ...adapter.setupActions({ setupNeeded: true, detected: true }),
+   ...(adapter.configurationActions?.() ?? []), ...(adapter.configurationInputActions?.() ?? [])];
+  const seen = new Set();
+  for (const action of actions) { const key = action.id + JSON.stringify(action.step?.options ?? null); if (!seen.has(key)) { seen.add(key); rows.push({ adapter, action }); } }
+ }
+ return rows;
+};
+const setupDigest = (adapter, action) => setupConsentReview({ registryId: 'registry', providerId: adapter.id, configuration: { revision: 'r1', scopeId: 'scope' }, action, facts: [] }).consentFactsDigest;
+
+// Every word a person reads, changed: the top-level words, the step's permission label and the labels of the values on offer.
+const rewordedAction = action => {
+ const out = structuredClone(action);
+ for (const key of WORD_FIELDS) if (typeof out[key] === 'string') out[key] = 'Reworded: ' + out[key];
+ if (out.person) out.person = rewordedPerson(out.person);
+ if (out.step?.permission) out.step.permission.label = 'Reworded: ' + out.step.permission.label;
+ if (out.step?.options) out.step.options = out.step.options.map(option => ({ ...option, label: 'Reworded: ' + option.label }));
+ return out;
+};
+
+test('rewording any word of a built-in setup action leaves its approval and its digest alone', async () => {
+ const rows = await everyAction();
+ assert.ok(rows.length > 30);
+ let reworded = 0;
+ for (const { adapter, action } of rows) {
+  const where = adapter.id + ' ' + action.id;
+  const copy = rewordedAction(action);
+  if (JSON.stringify(copy) !== JSON.stringify(action)) reworded++;
+  assert.equal(setupDigest(adapter, copy), setupDigest(adapter, action), where + ' consent digest');
+  // The action's own digest is the one an app passes back when approving: it is computed from the approved part alone.
+  const { digest, ...bare } = action;
+  if (!action.step?.browser) assert.equal(digest, actionDigest(bare), where + ' own digest');
+  assert.equal(actionDigest(rewordedAction(bare)), digest, where + ' own digest without words');
+ }
+ assert.equal(reworded, rows.length, 'each action has some words to change');
+});
+
+const changed = value => Array.isArray(value) ? [...value, 'changed'] : value && typeof value === 'object' ? { ...value, changed: true }
+ : typeof value === 'number' ? value + 1 : typeof value === 'boolean' ? !value : String(value) + '-changed';
+
+test('changing anything a built-in setup action acts on asks again', async () => {
+ const rows = await everyAction();
+ const ACTED = ['id', 'kind', 'href', 'command', 'requires', 'connect', 'listen', 'uses', 'subject', 'record', 'valueRange', 'valueFormat', 'required', 'artifact', 'effects', 'inputId', 'disclosure'];
+ const seenFields = new Set();
+ for (const { adapter, action } of rows) {
+  const where = adapter.id + ' ' + action.id;
+  const base = setupDigest(adapter, action), baseOwn = actionDigest((({ digest, ...rest }) => rest)(action));
+  const tries = [];
+  for (const key of ACTED) if (key in action) tries.push([key, copy => { copy[key] = changed(copy[key]); }]);
+  for (const key of ['actor', 'purpose', 'verification']) if (action.step?.[key]) tries.push(['step.' + key, copy => { copy.step[key] = changed(copy.step[key]); }]);
+  if (action.step?.permission) tries.push(['step.permission.id', copy => { copy.step.permission.id = 'changed'; }]);
+  if (action.step?.options?.length) tries.push(['step.options.value', copy => { copy.step.options[0].value = 'changed'; }]);
+  for (const [field, change] of tries) {
+   const copy = structuredClone(action); change(copy);
+   assert.notEqual(setupDigest(adapter, copy), base, where + ' ' + field + ' consent digest');
+   assert.notEqual(actionDigest((({ digest, ...rest }) => rest)(copy)), baseOwn, where + ' ' + field + ' own digest');
+   seenFields.add(field);
   }
  }
- assert.ok(compared>0);
+ // Every field this release lifts out of a sentence is on at least one real action.
+ for (const field of ['href', 'command', 'requires', 'connect', 'listen', 'uses', 'subject', 'record', 'valueRange'])
+  assert.ok(seenFields.has(field) || ['subject', 'record'].includes(field), 'a built-in action declares ' + field);
+});
+
+test('a command, a program, a connection or a scope named in a sentence is also a declared field', async () => {
+ const rows = new Map((await everyAction()).map(({ adapter, action }) => [adapter.id + '/' + action.id, action]));
+ const get = key => { const action = rows.get(key); assert.ok(action, key); return action; };
+ assert.deepEqual(get('tailscale-funnel/login').command, ['tailscale', 'up']);
+ assert.deepEqual(get('tailscale-private/tailscale-client-proof').command ?? null, null);
+ assert.deepEqual(get('ngrok-https-edge/install-sdk').command, ['npm', 'install', '@ngrok/ngrok@1.7.0']);
+ assert.deepEqual(get('ngrok-tls-passthrough/install-proof-tool').requires, ['openssl']);
+ assert.deepEqual(get('localhost-run/ssh-install').requires, ['ssh']);
+ assert.deepEqual(get('tunnl-gg/ssh-install').requires, ['ssh', 'ssh-keygen']);
+ assert.deepEqual(get('localhost-run/trial-consent').connect, { host: 'localhost.run', port: 22, transport: 'tcp', hostKeyTrust: 'accept-new', identity: 'anonymous' });
+ assert.deepEqual(get('tunnl-gg/trial-consent').connect, { host: 'proxy.tunnl.gg', port: 22, transport: 'tcp', hostKeyTrust: 'accept-new', identity: 'installation-key' });
+ assert.equal(get('lan/firewall').listen.protocol, 'http');
+ assert.deepEqual(get('cloudflare-named/install-connector').requires, ['cloudflared']);
+ assert.deepEqual(get('cloudflare-named/managed-api-token').uses.permissions.length, 3);
+ assert.deepEqual(get('cloudflare-named/managed-port').valueRange, { min: 1024, max: 65535 });
+ // The sentence and the field agree: any command a sentence tells a person to run is the declared one.
+ for (const [key, action] of rows) {
+  for (const text of [action.instructions, action.help].filter(Boolean)) {
+   for (const match of text.matchAll(/\bRun: ([^.]+?)(?:\.|$)/g)) assert.equal(action.command?.join(' '), match[1], key);
+   for (const match of text.matchAll(/\b(npm install \S+?)(?:,| in )/g)) assert.equal(action.command?.join(' '), match[1], key);
+   for (const match of text.matchAll(/\b(sudo [a-z-]+(?: [^\s.]+)*)/g)) assert.ok(action.command?.join(' ').startsWith(match[1].split(' ').slice(0, 3).join(' ')) || /administrator|local-user/.test(text), key);
+  }
+ }
 });

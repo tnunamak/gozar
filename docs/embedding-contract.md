@@ -44,9 +44,13 @@ Built-in setup actions and input requirements carry `person.title`, `person.obta
 `person.fieldLabel`. Use `obtainUrl` for the link when present. A custom adapter
 can omit its person-facing copy.
 
-`person` words, `portInAddress`, `portNote` and a setup step's `obtainUrl` are for
-display. They are not part of an approval digest: rewording them never asks for approval
-again, and a route approved before they existed stays verified.
+Words are not part of an approval. `person`, `portInAddress`, `portNote` and a setup
+action's `label`, `help`, `instructions`, placeholders and `obtainUrl` are for display;
+rewording them never asks for approval again, and a route approved before they existed
+stays verified. What an action acts on is a declared field and stays covered: `href`,
+`command`, `requires`, `connect`, `listen`, `uses`, `subject`, `record` and `valueRange`
+(see the CHANGELOG for the whole list). Show the words; do not parse them for the
+command, address or port. Read the fields.
 
 `binding.target` is the observed forwarding target. A requested target cannot
 supply missing observation. Unknown mappings remain unknown. Unconfirmed cleanup

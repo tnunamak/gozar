@@ -119,8 +119,9 @@ async function refresh(request, deps, storage, adapter, context, record, { inclu
 
   const candidate = raw ? safeSetupAction(raw) : null;
   if (candidate && ['provide-secret', 'provide-value'].includes(candidate.kind)) candidate.inputId = inputIdOf(adapter, candidate);
+  // The intent's `label` is a sentence for a person; its kind and subject say what is created.
   if (candidate && (intent || resource)) candidate.digest = hash([
-    candidate.digest, intent, resource ? { id: resource.id, subject: resource.subject, identity: resource.identity ?? null } : null,
+    candidate.digest, intent && (({ label, ...approved }) => approved)(intent), resource ? { id: resource.id, subject: resource.subject, identity: resource.identity ?? null } : null,
   ]);
   const facts = catalogFactsFor(inspection);
   const review = action => setupConsentReview({ registryId: deps.registryId, providerId: adapter.id, configuration,

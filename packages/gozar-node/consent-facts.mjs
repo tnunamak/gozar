@@ -1,6 +1,7 @@
 // consent-v1 is an encoding contract. Changing its meaning requires a new version.
 import { createHash } from 'node:crypto';
 import { validateShape } from './adapter-runtime.mjs';
+import { approvedAction } from './setup-approval.mjs';
 const invalid = () => { throw Object.assign(new Error('Consent data must be unambiguous JSON'), { code: 'invalid_input' }); };
 
 export function canonicalConsentValue(value, ancestors = new Set()) {
@@ -74,9 +75,9 @@ export function safeSetupAction(action) {
 export const needsSetupOperation = action => !!action?.step;
 
 export function setupConsentReview({ registryId, providerId, configuration, draftId = null, action, facts, operation }) {
-  // `person` is the wording an app shows beside the action, and `obtainUrl` is the page it points to for a value. Neither grants
-  // anything, so rewording them never asks anyone to approve the action again.
-  const { person, obtainUrl, ...approved } = safeSetupAction(action);
+  // Words (label, help, instructions, placeholders, `person`, `obtainUrl`) are not part of an approval, so rewording them never asks
+  // anyone to approve the action again. See setup-approval.mjs for what stays.
+  const approved = approvedAction(safeSetupAction(action));
   return consentReview({ scope: { kind: 'setup', registryId, scopeId: configuration.scopeId, providerId,
     configurationRevision: configuration.revision, draftId, actionId: action.id,
     disclosureRevision: action.disclosure.revision, actionDigest: action.digest, ...(operation && {operation}) },

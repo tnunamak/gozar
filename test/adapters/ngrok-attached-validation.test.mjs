@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { createNgrokAdapter } from '../../adapters/providers/ngrok-https-edge/index.mjs';
 import { runAttachedController, controlAttached } from '../../packages/gozar-node/attached-route.mjs';
-import { createAttachedEffectContext } from '../../packages/gozar-node/adapter-runtime.mjs';
+import { createAttachedEffectContext, loadAdapters, actionDigest } from '../../packages/gozar-node/adapter-runtime.mjs';
 import { storeSecret } from '../../packages/gozar-node/secret-store.mjs';
 import { bindSetupValue, bindSetupText } from '../../packages/gozar-node/adapter-configuration.mjs';
 
@@ -135,16 +135,19 @@ test('ngrok edge metadata distinguishes domain choices and conditional app OAuth
   }
 });
 
-test('ngrok domain setup help is specific and remains part of its action digest', async () => {
-  const source = await readFile(new URL('../../adapters/providers/ngrok-https-edge/index.mjs', import.meta.url), 'utf8');
-  const domainAction = source.slice(source.indexOf('const domainAction ='), source.indexOf('const installAction ='));
-  assert.match(domainAction, /assigned development domain/);
-  assert.match(domainAction, /Free/);
-  assert.match(domainAction, /reserved ngrok-branded/);
-  assert.match(domainAction, /bring-your-own/);
-  assert.doesNotMatch(domainAction, /reserved\/custom/);
-  assert.match(domainAction, /digest: sha\(body\)/);
-  assert.match(domainAction, /disclosure: definition\.disclosure/);
+test('ngrok domain setup help is specific, and rewording it leaves the action digest alone', async () => {
+  const adapter = (await loadAdapters()).find(item => item.id === 'ngrok-https-edge');
+  const action = [...adapter.setupActions({ setupNeeded: true, detected: true }), ...(adapter.configurationActions?.() ?? [])].find(item => item.id === 'reserved-domain');
+  assert.match(action.help, /assigned development domain/);
+  assert.match(action.help, /Free/);
+  assert.match(action.help, /reserved ngrok-branded/);
+  assert.match(action.help, /bring-your-own/);
+  assert.doesNotMatch(action.help, /reserved\/custom/);
+  const { digest, ...bare } = action;
+  assert.equal(digest, actionDigest(bare));
+  assert.equal(actionDigest({ ...bare, help: 'Reworded.', label: 'Reworded', valuePlaceholder: 'x.example' }), digest);
+  assert.notEqual(actionDigest({ ...bare, valueFormat: 'text' }), digest);
+  assert.equal(action.disclosure.revision, adapter.definition.disclosure.revision);
 });
 
 test('generated ngrok provider row exactly matches the scoped generator format', async () => {

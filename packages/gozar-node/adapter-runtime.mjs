@@ -22,6 +22,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { supportedPlatform } from './platform.mjs';
 import { bindConfiguration } from './adapter-configuration.mjs';
 import { accountFreeOf, addressFacts } from './address-facts.mjs';
+import { actionDigest } from './setup-approval.mjs';
+export { actionDigest };
 
 // Only declared provider copy and effective inspected properties belong on this surface.
 export function providerPresentation(adapter, properties) {
@@ -298,10 +300,12 @@ export function setupCopyFor(definition, id, address) {
   return { ...copy, person };
 }
 
+// A command the action asks for is a declared field (`command`), not only a sentence in `instructions`.
 const toAction = (action, definition) => {
-  const body = { id: action.id, kind: action.url ? 'open-url' : 'instructions', label: action.label, disclosure: definition.disclosure,
-    ...(action.url ? { href: action.url } : { instructions: action.command ? `${action.reason} Run: ${action.command.join(' ')}` : action.reason }) };
-  return { ...body, digest: sha(body), ...setupCopyFor(definition, body.id) };
+  const approved = { id: action.id, kind: action.url ? 'open-url' : 'instructions', disclosure: definition.disclosure,
+    ...(action.url ? { href: action.url } : action.command ? { command: [...action.command] } : {}) };
+  return { ...approved, label: action.label, ...(action.url ? {} : { instructions: action.command ? `${action.reason} Run: ${action.command.join(' ')}` : action.reason }),
+    digest: actionDigest(approved), ...setupCopyFor(definition, approved.id) };
 };
 
 /** Reads `<definition file>`: `{ wraps?, adapter }`. `wraps` names the existing recipe definition it wraps. */

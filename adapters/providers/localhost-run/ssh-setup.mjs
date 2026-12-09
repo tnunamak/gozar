@@ -1,7 +1,6 @@
 // The two SSH trial recipes use the same OpenSSH prerequisite and trust policy.
 // The route controller owns the SSH process and its private session files.
-import { createHash } from 'node:crypto';
-import { setupCopyFor, effectError, recipeAdapter } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, effectError, recipeAdapter } from '../../../packages/gozar-node/adapter-runtime.mjs';
 
 const keygenProbe = {
   kind: 'spawn', program: 'ssh-keygen', args: ['-?'], timeoutMs: 5000, maxOutputBytes: 16384,
@@ -21,19 +20,22 @@ export function sshTrialAdapter({ definition: location, relay, warning = '', key
           return url.protocol === 'https:' && url.origin === value && !url.port && validHost.test(url.hostname) ? value : null;
         } catch { return null; }
       };
-      const action = (id, label, actor, verification, purpose, instructions) => {
-        const body = { id, kind: 'instructions', label, instructions, disclosure: definition.disclosure,
+      // `fields` are what the action asks for, declared: the programs it needs, or the connection the approval allows.
+      const action = (id, label, actor, verification, purpose, instructions, fields) => {
+        const body = { id, kind: 'instructions', label, instructions, disclosure: definition.disclosure, ...fields,
           step: { actor, verification, purpose, permission: { id, label } } };
-        return { ...body, digest: createHash('sha256').update(JSON.stringify(body)).digest('hex'), ...setupCopyFor(definition, id) };
+        return { ...body, digest: actionDigest(body), ...setupCopyFor(definition, id) };
       };
       const install = action('ssh-install', 'Install the OpenSSH client', 'administrator', 'host', 'configure',
         'Approve installation of the OpenSSH client with your operating system’s trusted software manager. On Linux, select the client package or ask the system administrator to install it. On macOS, restore the system OpenSSH tools if they are missing. ' +
-        `Gozar checks ssh -V again${keyBound ? ' and requires ssh-keygen for the installation key' : ''}. Gozar needs no SSH server or account on this computer.`);
+        `Gozar checks ssh -V again${keyBound ? ' and requires ssh-keygen for the installation key' : ''}. Gozar needs no SSH server or account on this computer.`,
+        { requires: keyBound ? ['ssh', 'ssh-keygen'] : ['ssh'] });
       const start = action('trial-consent', 'Review the public HTTPS trial', 'owner', 'host', 'authorize',
         `Allow this computer to connect to ${endpoint} on outbound TCP port 22 for the approved trial lifetime. ${relay} terminates HTTPS and can read application payloads. No provider account is needed. ` +
         `${keyBound ? 'The route uses a Gozar installation key for its stable address.' : 'The anonymous connection uses no user SSH key and receives a temporary address.'} ` +
         'OpenSSH uses accept-new with a private session known-hosts file. Route approval includes first-use trust for that connection. A changed known key is refused. If you cannot trust a first-seen key, decline the trial. If SSH reports a changed key, stop and investigate with the provider before approving a new session. ' +
-        'Gozar does not use your SSH agent or your personal known-hosts file. Start the route through the Gozar route approval to open the connection.');
+        'Gozar does not use your SSH agent or your personal known-hosts file. Start the route through the Gozar route approval to open the connection.',
+        { connect: { host: endpoint, port: 22, transport: 'tcp', hostKeyTrust: 'accept-new', identity: keyBound ? 'installation-key' : 'anonymous' } });
       const stopText = 'Stop the route in Gozar to withdraw the address and close its exact SSH process. Gozar removes the session’s private known-hosts file and any session key copy after confirming exit.';
       const retained = keyBound
         ? ' The shared Gozar installation key is retained for a later approved reconnect. Remote key or hostname revocation is unverified.'

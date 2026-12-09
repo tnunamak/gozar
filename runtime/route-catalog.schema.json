@@ -338,6 +338,14 @@
           "type": "boolean"
         },
         "person": { "$ref": "#/$defs/SetupPersonCopy" },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "connect": { "type": "object" },
+        "listen": { "type": "object" },
+        "uses": { "type": "object" },
+        "subject": { "type": "object" },
+        "record": { "type": "object" },
+        "valueRange": { "type": "object", "required": ["min", "max"], "properties": { "min": { "type": "integer" }, "max": { "type": "integer" } }, "additionalProperties": false },
         "obtainUrl": {
           "type": "string"
         },
@@ -426,7 +434,7 @@
         "actor": { "enum": ["machine", "owner", "administrator", "trusted-client"] },
         "permission": {
           "type": "object",
-          "required": ["id", "label"],
+          "required": ["id"],
           "properties": { "id": { "type": "string" }, "label": { "type": "string" } },
           "additionalProperties": false
         },
@@ -439,7 +447,7 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["value", "label"],
+            "required": ["value"],
             "properties": { "value": { "type": "string" }, "label": { "type": "string" } },
             "additionalProperties": false
           }
@@ -2922,6 +2930,14 @@
           "type": "boolean"
         },
         "person": { "$ref": "#/$defs/SetupPersonCopy" },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "connect": { "type": "object" },
+        "listen": { "type": "object" },
+        "uses": { "type": "object" },
+        "subject": { "type": "object" },
+        "record": { "type": "object" },
+        "valueRange": { "type": "object", "required": ["min", "max"], "properties": { "min": { "type": "integer" }, "max": { "type": "integer" } }, "additionalProperties": false },
         "obtainUrl": {
           "type": [
             "string",
@@ -3370,7 +3386,6 @@
       "required": [
         "id",
         "kind",
-        "label",
         "digest",
         "disclosure"
       ],
@@ -3427,6 +3442,14 @@
           "type": "boolean"
         },
         "person": { "$ref": "#/$defs/SetupPersonCopy" },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "connect": { "type": "object" },
+        "listen": { "type": "object" },
+        "uses": { "type": "object" },
+        "subject": { "type": "object" },
+        "record": { "type": "object" },
+        "valueRange": { "type": "object", "required": ["min", "max"], "properties": { "min": { "type": "integer" }, "max": { "type": "integer" } }, "additionalProperties": false },
         "obtainUrl": {
           "type": "string"
         },
