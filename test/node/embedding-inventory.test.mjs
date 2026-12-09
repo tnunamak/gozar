@@ -1,6 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';import {dirname,join} from 'node:path';import {tmpdir} from 'node:os';
 import {listProviders} from '../../packages/gozar-node/embedding-inventory.mjs';import {createEmbeddingServices} from '../../packages/gozar-node/embedding-services.mjs';
-import {recipeAdapter} from '../../packages/gozar-node/adapter-runtime.mjs';
+import {loadAdapters,recipeAdapter} from '../../packages/gozar-node/adapter-runtime.mjs';
 import {fakeRegistry} from '../../packages/gozar-node/testing.mjs';
 
 const latch=()=>{let release;const promise=new Promise(resolve=>{release=resolve;});return {promise,release};};
@@ -217,4 +217,125 @@ test('admitted wrapper gates each supported kind without changing inventory pres
   await writeFile(definition,JSON.stringify({...outer,adapter:{...outer.adapter,...extra}}));
   assert.throws(()=>recipeAdapter({definition,externalOwned:true}),/invalid definition/i);
  }
+});
+
+// The approved ways table from the R28 wording review.
+const approvedWayCopy = {
+ "localhost-run": {
+  "title": "Temporary address",
+  "line": "Free. No account. For a quick test only: the address can stop working within minutes.",
+  "sentenceName": "the temporary address",
+  "reader": "The service that provides the temporary address"
+ },
+ "tailscale-funnel": {
+  "title": "Tailscale · public address",
+  "line": "Free account. Keeps the same address.",
+  "sentenceName": "Tailscale",
+  "reader": "Only this computer"
+ },
+ "own-address": {
+  "title": "Your own address",
+  "line": "Needs a web address you already use.",
+  "sentenceName": "your own address",
+  "reader": "The server behind your address"
+ },
+ "cloudflare-named": {
+  "title": "Cloudflare",
+  "line": "Needs a domain you own, set up with Cloudflare.",
+  "sentenceName": "Cloudflare",
+  "reader": "Cloudflare"
+ },
+ "ngrok-https-edge": {
+  "title": "ngrok",
+  "line": "Needs an ngrok account. Check your plan for cost. ngrok shows its own warning page before your sign-in page.",
+  "sentenceName": "ngrok",
+  "reader": "ngrok"
+ },
+ "tunnl-gg": {
+  "title": "tunnl.gg",
+  "line": "Free. Needs a free tunnl.gg account. Keeps the same address.",
+  "sentenceName": "tunnl.gg",
+  "reader": "tunnl.gg"
+ },
+ "tailscale-private": {
+  "title": "Tailscale · your Tailscale network",
+  "line": "Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
+  "sentenceName": "Tailscale",
+  "reader": "Only this computer"
+ },
+ "lan": {
+  "title": "Your local network only",
+  "line": "Free. Your phone and computer need the same local network.",
+  "sentenceName": "your local network",
+  "reader": "Anyone on your local network"
+ },
+ "ngrok-tls-passthrough": {
+  "title": "ngrok encrypted web address",
+  "line": "Needs an ngrok account. Check your plan for cost. The connection stays encrypted until it reaches this computer.",
+  "sentenceName": "ngrok",
+  "reader": "ngrok"
+ },
+ "ngrok-tcp-passthrough": {
+  "title": "ngrok network address",
+  "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. Whether the connection stays encrypted on the way is not known.",
+  "sentenceName": "ngrok",
+  "reader": "ngrok, if the connection is not encrypted"
+ }
+};
+
+test('built-in provider inventory and setup actions carry person-facing copy', async t => {
+ const home=await mkdtemp(join(tmpdir(),'person-inventory-'));
+ t.after(()=>rm(home,{recursive:true,force:true}));
+ const adapters=await loadAdapters();
+ const forbidden=/\b(?:gozar|hosts?|listeners?|digests?|nodes?|tailnets?|agent credentials?)\b/i;
+ const checkPerson = (person, where) => {
+  assert.ok(person?.title?.trim(), where);
+  for(const field of ['obtainHelp','fieldLabel']) {
+   assert.ok(person[field]===null || typeof person[field]==='string', where+' '+field);
+  }
+  for(const value of Object.values(person)) if(value!==null) assert.doesNotMatch(value,forbidden,where);
+ };
+ const {providers}=await listProviders({home},{adapters,embeddingServices:createEmbeddingServices({registryId:'person-inventory'}),readContext:{configuration:async()=>null}});
+ assert.deepEqual(Object.fromEntries(providers.map(row => [row.providerId,
+  Object.fromEntries(Object.entries(row.person).map(([field, observation]) => [field, observation.value]))])), approvedWayCopy);
+ const unavailable={};
+ for(const row of providers) {
+  // "Free" is a claim about cost, so it needs a cost the way declares as free; an unknown cost says so.
+  const cost=adapters.find(adapter=>adapter.id===row.providerId).definition.capabilities.cost.kind;
+  if(/\bfree\b/i.test(row.person.line.value)) assert.equal(cost,'free',row.providerId+' says free');
+  for(const field of ['title','line','sentenceName','reader']) {
+   assert.equal(row.person?.[field]?.known,true,row.providerId+' '+field);
+   assert.ok(row.person[field].value.trim());
+   assert.doesNotMatch(row.person[field].value,forbidden,row.providerId+' '+field);
+  }
+  assert.equal(row.offered.known,true,row.providerId);
+  if(!row.offered.value) {
+   assert.ok(row.offered.reason);
+   unavailable[row.providerId] = row.offered.reason;
+  }
+  for(const action of [...row.configuration.actions,...row.prerequisites.flatMap(item=>item.remedy?[item.remedy]:[])]) {
+   checkPerson(action.person,row.providerId+' '+action.id);
+  }
+  for(const field of row.configuration.inputRequirements) {
+   checkPerson(field.person,row.providerId+' '+field.id);
+   assert.deepEqual(field.person,row.configuration.actions.find(action=>action.id===field.actionId)?.person);
+  }
+ }
+ assert.deepEqual(unavailable,{
+  'ngrok-tcp-passthrough': 'Starting this type of address is unavailable in this release.',
+  'ngrok-tls-passthrough': 'Starting this type of address is unavailable in this release.',
+  'tunnl-gg': 'This app cannot guide tunnl.gg key registration yet.',
+ });
+ for(const adapter of adapters) {
+  for(const [id,{person}] of Object.entries(adapter.definition.setupCopy)) checkPerson(person,adapter.id+' '+id);
+  const actions=[...adapter.setupActions({setupNeeded:true,detected:false,runtimeInstall:true,proofTool:false}),
+   ...adapter.setupActions({setupNeeded:true,detected:true}),
+   ...(adapter.configurationActions?.()??[]),...(adapter.configurationInputActions?.()??[])];
+  for(const action of actions) checkPerson(action.person,adapter.id+' '+action.id);
+ }
+ const ngrok=providers.find(row=>row.providerId==='ngrok-https-edge');
+ const domain=ngrok.configuration.actions.find(action=>action.id==='reserved-domain');
+ assert.equal(domain.valuePlaceholder,'your-name.ngrok-free.dev');
+ assert.equal(domain.obtainUrl,'https://dashboard.ngrok.com/domains');
+ assert.match(domain.person.obtainHelp,/claim your free address/);
 });

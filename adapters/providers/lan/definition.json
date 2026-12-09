@@ -2,9 +2,102 @@
   "wraps": "../../lan.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "lan",
     "label": "Local network",
     "needs": "Needs a network address on this computer that other devices on the same network can reach. Traffic is not encrypted.",
+    "person": {
+      "title": "Your local network only",
+      "line": "Free. Your phone and computer need the same local network.",
+      "sentenceName": "your local network",
+      "reader": "Anyone on your local network"
+    },
+    "setupCopy": {
+      "lan-setup": {
+        "person": {
+          "title": "Set up your local network address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "interface": {
+        "person": {
+          "title": "Choose your network connection",
+          "obtainHelp": null,
+          "fieldLabel": "Network connection"
+        }
+      },
+      "firewall": {
+        "person": {
+          "title": "Allow devices on your local network to connect",
+          "obtainHelp": null,
+          "fieldLabel": "Connection to allow"
+        }
+      },
+      "allow-lan": {
+        "person": {
+          "title": "Check your computer lets other devices connect",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "observe-interface": {
+        "person": {
+          "title": "Connect this computer to your local network",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "read-lan-settings": {
+        "person": {
+          "title": "Check the saved network settings",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "review-lan": {
+        "person": {
+          "title": "Your local network address changed",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "verify-lan": {
+        "person": {
+          "title": "Check from another device on your local network",
+          "obtainHelp": "Open the address from a phone on the same local network.",
+          "fieldLabel": null
+        }
+      },
+      "reconcile-lan": {
+        "person": {
+          "title": "Finish stopping the local network address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "stop-lan": {
+        "person": {
+          "title": "Stop the local network address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "local-name": {
+        "person": {
+          "title": "Choose an address for your local network",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "lan-tls": {
+        "person": {
+          "title": "Set up a trusted certificate for HTTPS",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      }
+    },
     "capabilities": {
       "reach": "lan",
       "transport": "http",

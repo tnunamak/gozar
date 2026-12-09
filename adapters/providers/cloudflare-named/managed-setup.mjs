@@ -103,15 +103,18 @@ async function zonesFor(call) {
 }
 
 export function managedCloudflareSetup(action, dependencies) {
-  const step = (id, kind, label, purpose, extra = {}, detail = {}) => action(id, kind, label, {
+  const step = (id, kind, label, purpose, extra = {}, detail = {}, address) => action(id, kind, label, {
     ...extra, step: { actor: kind === 'gozar-runs' ? 'machine' : 'owner', purpose, verification: 'provider',
       permission: { id, label }, ...detail },
-  });
+  }, address);
   const instruct = (id, label, purpose, instructions, extra = {}) => step(id, 'instructions', label, purpose, { instructions, ...extra });
   const source = (id, label, format, options) => step(id, 'provide-value', label, 'configure',
     { valueLabel: label, valueFormat: format, required: true }, options ? { options } : {});
   const access = (purpose = 'authorize') => step('managed-api-token', 'provide-secret', 'Authorize managed Cloudflare setup', purpose, {
     secretLabel: 'Scoped Cloudflare API token', obtainUrl: tokensUrl, required: true,
+    // What the token is used for, declared: the permissions it must carry and what Gozar does with it.
+    uses: { permissions: ['Cloudflare Tunnel: Edit (one account)', 'Zone: Read (one zone)', 'DNS: Edit (one zone)'],
+      actions: ['manage the tunnel', 'create the DNS record', 'verify DNS removal'] },
     instructions: 'Create a Custom API token in My Profile → API Tokens. Grant Cloudflare Tunnel Edit for one account, Zone Read and DNS Edit for one existing Cloudflare zone, and set an expiry long enough for cleanup. Enter that API token in the private input. Gozar uses it to manage the tunnel, create the DNS record and verify DNS removal. Keep its dashboard entry until cleanup. Browser-only management authorization is unavailable here.',
   });
   const initial = () => access();
@@ -119,7 +122,7 @@ export function managedCloudflareSetup(action, dependencies) {
   const zoneInput = options => source('managed-zone', 'Cloudflare DNS zone', 'text', options);
   const hostnameInput = (label = 'Unused hostname') => source('managed-hostname', label, 'domain');
   const portInput = () => step('managed-port', 'provide-value',
-    'Local connector gate port', 'configure', { valueFormat: 'text', required: true,
+    'Local connector gate port', 'configure', { valueFormat: 'text', required: true, valueRange: { min: 1024, max: 65535 },
       help: 'Choose an unused local port between 1024 and 65535, distinct from the port your app listens on.' });
   const configurationInputActions = () => [accountInput(), zoneInput(), hostnameInput(), portInput()];
   const next = (state, nextAction = null, extra = {}) => ({ state, nextAction, ...extra });
@@ -181,6 +184,7 @@ export function managedCloudflareSetup(action, dependencies) {
           const account = operation.resources.find(row => row.kind === 'tunnel')?.subject.account;
           return reply('pending', step('managed-owner-remove-dns', 'instructions', 'Remove the exact owned DNS record in Cloudflare', 'remove-resource', {
             href: 'https://dash.cloudflare.com/' + account,
+            record: { account, zone, name, content, id, modifiedAt },
             instructions: `As the Cloudflare zone owner, open account ${account} and go to DNS → Records for zone ${zone}. ` +
               `Confirm the proxied CNAME ${name} points to ${content}, has record ID ${id} and was last modified at ${modifiedAt}. ` +
               'Use the zone’s DNS record details or API inventory to confirm the ID and timestamp. If any detail changed, leave the record in place and reconcile it with the zone owner. ' +
@@ -188,7 +192,7 @@ export function managedCloudflareSetup(action, dependencies) {
           }, { resourceHandle: dns.id }));
         }
         if (credential) return reply('pending', step('managed-revoke-run-token', 'instructions', 'Rotate the owned tunnel run token', 'revoke-credential', {
-          href: tokenDocs, instructions: 'Close the attached route in Gozar. In Cloudflare Networking → Tunnels, select ' +
+          href: tokenDocs, subject: credential.subject, instructions: 'Close the attached route in Gozar. In Cloudflare Networking → Tunnels, select ' +
             credential.subject.name + ' (' + credential.subject.tunnelId + '), choose Rotate token, then refresh here. Gozar checks that the exact previous token is no longer current. Rotation affects new connections. Existing connectors need to be stopped.',
         }, { resourceHandle: credential.id }));
         if (tunnel) return reply('pending', step('managed-remove-tunnel', 'gozar-runs', 'Remove the exact owned tunnel', 'remove-resource',
@@ -225,7 +229,7 @@ export function managedCloudflareSetup(action, dependencies) {
         if (records.length) return reply('blocked', hostnameInput('Choose a hostname with no existing DNS record under ' + zone.name));
         const subject = { kind: 'tunnel', account, zone: zone.id, hostname, port, name: 'gozar-' + digest(operation.id).slice(0, 24) };
         return reply('pending', step('managed-create-tunnel', 'gozar-runs', 'Create a Cloudflare tunnel for ' + hostname, 'provision',
-          { help: 'The owned tunnel will use a loopback gate on port ' + port + '. Cloudflare terminates HTTPS.' }),
+          { subject, help: 'The owned tunnel will use a loopback gate on port ' + port + '. Cloudflare terminates HTTPS.' }, {}, hostname),
         { intent: { kind: 'tunnel', label: 'Cloudflare tunnel for ' + hostname, subject } });
       }
 
@@ -234,7 +238,7 @@ export function managedCloudflareSetup(action, dependencies) {
       const wantedIngress = ingress(tunnel.subject);
       if (!sameIngress(result(await call('GET', path + '/configurations'))?.config?.ingress, wantedIngress)) {
         return reply('pending', step('managed-configure-tunnel', 'gozar-runs', 'Map ' + tunnel.subject.hostname + ' to loopback gate port ' + tunnel.subject.port,
-          'configure', {}, { resourceHandle: tunnel.id }));
+          'configure', { subject: tunnel.subject }, { resourceHandle: tunnel.id }, tunnel.subject.hostname));
       }
       if (!dns) {
         if (operation.resources.some(row => row.kind === 'dns' && row.identity)) return reply('blocked', instruct('missing-dns',
@@ -245,14 +249,14 @@ export function managedCloudflareSetup(action, dependencies) {
           'Resolve the conflicting Cloudflare DNS record', 'reconcile',
           'An existing DNS record occupies the exact hostname. Gozar leaves it in place. Cancel managed setup or ask the zone owner to resolve the conflict.'));
         return reply('pending', step('managed-create-dns', 'gozar-runs', 'Create the proxied CNAME for ' + subject.name,
-          'provision', { help: 'CNAME target ' + subject.content }), { intent: { kind: 'dns', label: 'Cloudflare DNS for ' + subject.name, subject } });
+          'provision', { subject, help: 'CNAME target ' + subject.content }), { intent: { kind: 'dns', label: 'Cloudflare DNS for ' + subject.name, subject } });
       }
       if (!credential) {
         if (operation.resources.some(row => row.kind === 'credential' && row.identity)) return reply('blocked', instruct('rotated-credential',
           'Review the changed tunnel credential', 'reconcile', 'The recorded run token changed. Cancel this operation to clean up its tunnel.'));
         const subject = { kind: 'credential', account: tunnel.subject.account, name: tunnel.subject.name, tunnelId: identity.id,
           hostname: tunnel.subject.hostname, port: tunnel.subject.port };
-        return reply('pending', step('managed-capture-run-token', 'gozar-runs', 'Save the exact tunnel run token', 'provision'),
+        return reply('pending', step('managed-capture-run-token', 'gozar-runs', 'Save the exact tunnel run token', 'provision', { subject }),
           { intent: { kind: 'credential', label: 'Cloudflare run token for ' + subject.hostname, subject } });
       }
       if (!configuration?.credentials?.token?.value) return reply('blocked', instruct('connector-token-unavailable',

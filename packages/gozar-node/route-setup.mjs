@@ -18,7 +18,13 @@ const domainPattern = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+
 export function checkValue(format, value) {
   if (typeof value !== 'string') return null;
   const text = value.trim();
-  if (format === 'domain') return domainPattern.test(text) ? text : null;
+  if (format === 'domain') {
+    // Validate the authority itself so URL parsing cannot hide a port or credentials. A pasted address (with a scheme) may
+    // carry a path, query or fragment, which is dropped; a bare name is the domain and nothing else.
+    const scheme = /^https?:\/\//i.test(text);
+    const domain = (scheme ? text.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0] : text).toLowerCase();
+    return domainPattern.test(domain) ? domain : null;
+  }
   if (format === 'text') return text.length > 0 && text.length <= 1024 && !text.includes('\0') ? text : null;
   if (format === 'https-origin') {
     let url;

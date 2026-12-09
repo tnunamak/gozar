@@ -1,6 +1,6 @@
 // Attached connector lifecycle and Cloudflare-managed setup share only the run token and gate mapping.
 import { managedCloudflareSetup } from './managed-setup.mjs';
-import { recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
 import { createGate } from '../../../packages/gozar-node/gate.mjs';
 import { findOnPath } from '../../../packages/gozar-node/program-resolution.mjs';
@@ -42,19 +42,19 @@ const startConnector=({token})=>startTokenProcess({program:'cloudflared',args:['
 export function createNamedAdapter({ detectBinary = async () => findOnPath('cloudflared', process.env.PATH) !== null, startConnector: start = startConnector } = {}) {
   const runtimes=new Map(),handles=new Map();let lifecycle;
   return recipeAdapter({ definition: new URL('./definition.json', import.meta.url), extend: ({ definition, base }) => {
-    lifecycle=createListenerLifecycle({adapterId:definition.id});
-    const action = (id, kind, label, extra = {}) => {
+    lifecycle=createListenerLifecycle({adapterId:definition.id,definition});
+    const action = (id, kind, label, extra = {}, address) => {
       const body = { id, kind, label, disclosure: definition.disclosure, ...extra };
-      return { ...body, digest: sha(body) };
+      return { ...body, digest: actionDigest(body), ...setupCopyFor(definition, id, address) };
     };
     const inputs = [
-      action('token', 'provide-secret', 'Tunnel token', { secretLabel: 'Tunnel token', obtainUrl: 'https://one.dash.cloudflare.com/' }),
+      action('token', 'provide-secret', 'Tunnel token', { secretLabel: 'Tunnel token' }),
       action('origin', 'provide-value', 'Published HTTPS origin', { valueLabel: 'Published HTTPS origin', valueFormat: 'https-origin' }),
-      action('gate-port', 'provide-value', 'Local connector port', { valueLabel: 'Local connector port', valueFormat: 'text',
+      action('gate-port', 'provide-value', 'Local connector port', { valueLabel: 'Local connector port', valueFormat: 'text', valueRange: { min: 1024, max: 65535 },
         help: 'Set the dashboard service target to http://127.0.0.1:PORT using this port (1024–65535). Keep it distinct from your app port.' }),
     ];
-    const install = action('install-connector', 'instructions', 'Install the connector', { instructions: 'Open the Cloudflare downloads page, select this host’s operating system and architecture, and install cloudflared on PATH. Package installation may require a host administrator. Refresh to check the executable.' });
-    const supervisorAction=action('install-supervisor','instructions','Install the process supervisor',{instructions:'Install the bash package with the host package manager and ensure bash is on PATH. Ask the host administrator if installation requires privileges. Refresh to check the executable. Bash supervises the connector and passes its token through an anonymous pipe.'});
+    const install = action('install-connector', 'instructions', 'Install the connector', { requires: ['cloudflared'], instructions: 'Open the Cloudflare downloads page, select this host’s operating system and architecture, and install cloudflared on PATH. Package installation may require a host administrator. Refresh to check the executable.' });
+    const supervisorAction=action('install-supervisor','instructions','Install the process supervisor',{requires:['bash'],instructions:'Install the bash package with the host package manager and ensure bash is on PATH. Ask the host administrator if installation requires privileges. Refresh to check the executable. Bash supervises the connector and passes its token through an anonymous pipe.'});
     const observeProgram = async (ctx, program, fallback) => {
       if (!ctx.dispatchEffect) return fallback();
       const result = await ctx.dispatchEffect({ kind: 'process-runtime', operation: 'detect', input: { program } });
@@ -67,8 +67,10 @@ export function createNamedAdapter({ detectBinary = async () => findOnPath('clou
       const bash = await observeSupervisor(ctx);
       const dependency = binary === false ? install : bash === false ? supervisorAction : null;
       if (!dependency) return null;
-      return { ...dependency, ...(dependency === install && { href: 'https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/' }),
+      const offered = { ...dependency, ...(dependency === install && { href: 'https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/' }),
         step: { actor: 'owner', purpose: 'configure', verification: 'host', permission: { id: dependency.id, label: dependency.label } } };
+      // The digest covers the page and the step added here, not only what the action was built from.
+      return { ...offered, digest: actionDigest(offered) };
     });
     const { initial, ...setup } = managed;
     return {

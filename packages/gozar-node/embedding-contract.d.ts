@@ -45,6 +45,9 @@ export interface HostEmbeddingMethods {
 export interface ProviderInventory {
  providerId:string;label:string;reach:Reach;transport:Properties['transport'];
  displayName:Observation<string>;
+ person:{title:Observation<string>;line:Observation<string>;sentenceName:Observation<string>;reader:Observation<string>};
+ /** Whether this release offers the way. Setup, device and host readiness are reported separately in availability. */
+ offered:Observation<boolean> & {reason?:string};
  copy:{human:{name:Observation<string>;address:Observation<string>;summary:Observation<string>;setup:Observation<string>}};
  addressStability:Observation<'stable'|'ephemeral'>;
  idleTimeoutMs:Observation<number|null>;

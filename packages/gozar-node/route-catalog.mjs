@@ -309,7 +309,7 @@ async function collect(query, deps) {
     const offered = [...new Map([...actions, ...(inspection.missingActions ?? [])].map(action => [action.id, action])).values()];
     const decorate = action => {
       if (!deps.registryId || !saved.revision) return action;
-      const review = setupConsentReview({registryId:deps.registryId,providerId:adapter.id,configuration:saved,draftId:query.draftId??null,action,facts:catalogFactsFor(inspection)});
+      const review = setupConsentReview({registryId:deps.registryId,adapter,providerId:adapter.id,configuration:saved,draftId:query.draftId??null,action,facts:catalogFactsFor(inspection)});
       return {...safeSetupAction(action),consent:consentSnapshot(review),...(!needsSetupOperation(action)&&{review:{canonicalInput:review.canonicalInput}})};
     };
     const decorated = offered.map(decorate);
@@ -329,7 +329,7 @@ async function collect(query, deps) {
         text: `${definition.disclosure.text} ${takeover}` };
     }
     if (deps.registryId && saved.revision) {
-      const review=routeConsentReview({registryId:deps.registryId,providerId:adapter.id,usage:query.usage,configuration:saved,target:query.target,origin:reviewedOrigin(query.origin,inspection),ownership,properties,disclosure:candidate.disclosure,facts:candidate.facts});
+      const review=routeConsentReview({registryId:deps.registryId,adapter,providerId:adapter.id,usage:query.usage,configuration:saved,target:query.target,origin:reviewedOrigin(query.origin,inspection),ownership,properties,disclosure:candidate.disclosure,facts:candidate.facts});
       candidate.consentFactsDigest=review.consentFactsDigest;
       candidate.consent=consentSnapshot(review);
       candidate.review={canonicalInput:review.canonicalInput};

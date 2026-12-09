@@ -38,12 +38,6 @@
     ],
     "actions": [
       {
-        "id": "install",
-        "label": "Install the tested ngrok CLI",
-        "reason": "CLI version and config schema must be compatible.",
-        "url": "https://ngrok.com/download"
-      },
-      {
         "id": "auth",
         "label": "Provide an account credential through private storage",
         "reason": "No token in JSON, argv, output or global config."

@@ -33,6 +33,8 @@ test('failed stream startup preserves the exact cleanup receipt if proof close f
       platformOf: ctx => ctx.platform,
       unsupported: purpose => new Error('unexpected unsupported: ' + purpose),
     }),
+    setupCopyFor: () => ({}),
+    actionDigest: () => 'digest',
     effectError: (code, message) => Object.assign(new Error(message), { code }),
   });
   mock('adapters/providers/_shared/stream-proof.mjs', {

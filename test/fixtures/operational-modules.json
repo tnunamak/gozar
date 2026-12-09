@@ -1,0 +1,29 @@
+{
+  "modules": {
+    "providers/_shared/check-tailscale-app.mjs": "3ca13b95c5b04716c664fb3e6ed00ab2dc6db5483e3701c8a017402b6b834485",
+    "providers/_shared/listener-effects.mjs": "1825a1771dc251811c94e14e5f41c41f95ae64d11702d59c3d944234a42d2515",
+    "providers/_shared/ngrok-stream.mjs": "5af71d94ef4fbd35744ee003e6040b70c9fb6300bc981509b9a7eaf518c18208",
+    "providers/_shared/sdk-lifecycle.mjs": "225cfaa021f67f73b70a66520bde56b142ba654be78629fc5757b8034529c463",
+    "providers/_shared/stream-proof.mjs": "fc8fc7f3ce8b36303d4eabc5462d8ecb7178510d234d613edf56cea26e05a2e4",
+    "providers/_shared/tailscale-adopt.mjs": "a265c0bcd587c9b8bf8b28c59eda12517b8efc7e6a00b7f708f71419511355da",
+    "providers/_shared/tailscale-app-discovery.mjs": "82612faef8d6e89ef21e7cba87cb54a01f0f0a529cb90ae262fa608231b9354a",
+    "providers/_shared/tailscale-localapi.mjs": "b2caa8deb86fd52669284b054d8c0a1e035fd7edaa0a9f804734691ca852831f",
+    "providers/_shared/tailscale-program.mjs": "63802b8b89216568fb357d1379572a965a9724d0f4bab9083d22f179fae2cbc8",
+    "providers/_shared/tailscale-serve.mjs": "55bd0a1f3a49ff375548474d5d56168e053ff9abb3bf1702a365b51fd3df758d",
+    "providers/_shared/token-process.mjs": "497eeb8fc11d74a742b10404e54d8afdd9875928ef795f0a788b3ef2aec03efd",
+    "providers/cloudflare-named/index.mjs": "0b32484af16e82a7ae2d06da181a881b32cd0d0028ea450616a5cd43bb403c08",
+    "providers/cloudflare-named/managed-setup.mjs": "5c69900033a5b6c5e91995739d0362bbef4b5055435c6af58abde3536f6414f6",
+    "providers/lan/index.mjs": "2cf0edcebc97cf8ae817dcb75e1c6687e7da239540ea5fc3f9d1859f12e7d3b9",
+    "providers/localhost-run/index.mjs": "166ca07907147059c6461dc42becf87ad3e35ef6c73450c90b6c0709ce332c64",
+    "providers/localhost-run/ssh-setup.mjs": "baf57949967a758ec657a3f9a34c3ddc8bed6d6c6c6fb2b4408614d5be567826",
+    "providers/ngrok-https-edge/index.mjs": "6f7e8b57f552f520ca67224a8894d507528019f0923cb1564ff4cfa9cc25491e",
+    "providers/ngrok-https-edge/setup.mjs": "fad2e541c73890a2f72870897d0ac7a049af1203cf33d2cfbcb31f1133202fd0",
+    "providers/ngrok-tcp-passthrough/index.mjs": "b0f209b0c9a48bbfba65aa03af7766d0b216c6f8cc227c5194806400d047969d",
+    "providers/ngrok-tls-passthrough/index.mjs": "d23bfb0d0eea63214b7ee10a1be65b51309d97c07d09d9548d0fc55b754712ff",
+    "providers/own-address/index.mjs": "00fc1ebf93533247598a60d077e1b170d75aac95ae997da4f00b8689210ed9c6",
+    "providers/tailscale-funnel/index.mjs": "7442ffb6262f19d8180418827f7a31b0d3a1185594d423c0629333b9a9abfeb2",
+    "providers/tailscale-private/index.mjs": "30cd0e86bac655f9fc9b1dbb0f51e857a687645d5c5832de3a09834177997bbf",
+    "providers/tailscale-private/setup.mjs": "5e9a2bd69e2ea22912f4de049967059b146abc75aeff531985d380ec4f6e25ba",
+    "providers/tunnl-gg/index.mjs": "b14d5c98a13db45941ce24c00d1ca55e8d8157868d26fedf860c20cc64959670"
+  }
+}

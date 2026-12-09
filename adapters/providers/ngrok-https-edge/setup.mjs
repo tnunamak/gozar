@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
 
 const inventoryUrl = 'https://api.ngrok.com/reserved_domains';
@@ -91,7 +91,7 @@ export function ngrokSetup({ definition, authAction, domainAction, sdkAvailable,
     const { digest: _digest, ...body } = fields;
     const result = { disclosure: definition.disclosure, ...body, step: { actor,
       permission: { id: body.id, label: permission }, verification, purpose, ...(options ? { options } : {}) } };
-    return { ...result, digest: sha(result) };
+    return { ...result, digest: actionDigest(result), ...setupCopyFor(definition, body.id) };
   };
   const auth = action({ ...authAction, inputId: 'auth',
     help: 'Sign up or sign in to ngrok. In the dashboard for the intended account, open Your Authtoken and paste the agent authtoken into this private input. Use the same account when choosing a domain. API keys and MCP credentials have different purposes.',
@@ -99,7 +99,7 @@ export function ngrokSetup({ definition, authAction, domainAction, sdkAvailable,
   const domain = options => action({ ...domainAction, inputId: 'reserved-domain',
     help: options
       ? 'Choose a domain observed in the inventory key’s account. The SDK still checks the agent credential and domain pairing when an approved route starts.'
-      : 'Open Domains in the intended account. Copy the assigned development domain or a reserved hostname the plan already permits. If the account has no domain, ask its owner to acquire or assign one and review any cost there. Return and enter the hostname without a scheme, port or path.',
+      : 'Open Domains in the intended account. Copy the assigned development domain or a reserved hostname the plan already permits. If the account has no domain, ask its owner to acquire or assign one and review any cost there.',
   }, 'owner', 'Select an existing ngrok HTTPS domain', options ? 'provider' : 'host', 'configure', options);
   const dashboard = { value: 'dashboard', label: 'Copy from the ngrok dashboard' };
   const source = action({ id: domainSource, kind: 'provide-value', label: 'Choose where to get your ngrok domain',
@@ -112,7 +112,8 @@ export function ngrokSetup({ definition, authAction, domainAction, sdkAvailable,
   }, 'owner', 'Switch away from domain inventory', 'host', 'configure', [dashboard]);
   const management = action({ id: 'ngrok-management-key', inputId: 'ngrok-management-key', kind: 'provide-secret',
     label: 'Provide an ngrok API key for domain inventory', secretLabel: 'ngrok management API key',
-    obtainUrl: 'https://dashboard.ngrok.com/api-keys',
+    // What the key is used for, declared: one GET of the reserved domains inventory.
+    uses: { requests: [{ method: 'GET', url: inventoryUrl }] },
     help: 'Ask the administrator of the intended account for a dedicated API key authorized to list reserved domains. An API key can have wider account permissions. Gozar uses this key only for GET requests to the reserved domains inventory. If you cannot obtain suitable authority, clear Domain source in the draft and choose the dashboard.',
   }, 'owner', 'Read reserved domains from api.ngrok.com', 'provider', 'authorize');
   const disconnect = action({ id: 'ngrok-disconnect-inventory', kind: 'gozar-runs', label: 'Forget the local ngrok domain inventory key',
@@ -122,7 +123,7 @@ export function ngrokSetup({ definition, authAction, domainAction, sdkAvailable,
     help: 'Check the SDK and guide account credential and domain selection for the HTTPS listener.' },
   'machine', 'Read ngrok HTTPS setup prerequisites', 'host', 'authorize');
   const artifact = (platform, architecture) => action({
-    id: 'install-sdk', kind: 'install-artifact', label: 'Install the optional ngrok SDK 1.7.0',
+    id: 'install-sdk', kind: 'install-artifact', label: 'Install the optional ngrok SDK 1.7.0', command: ['npm', 'install', '@ngrok/ngrok@1.7.0'],
     instructions: 'Approve installation into the application that hosts Gozar. If its installer is unavailable, run npm install @ngrok/ngrok@1.7.0 in that application and restart it.',
     artifact: { url: 'https://registry.npmjs.org/@ngrok/ngrok/-/ngrok-1.7.0.tgz',
       sha256: 'f3b20ab9a9848f10ac1009dba25d928dc722a5591c38272b64236b988e8736fe', platform, architecture },

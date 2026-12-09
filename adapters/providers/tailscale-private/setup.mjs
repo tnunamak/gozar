@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { EffectDriver } from '../../../packages/gozar-node/driver.mjs';
-import { effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
 import { createProgramResolver } from '../_shared/tailscale-program.mjs';
 
@@ -95,11 +95,13 @@ export function tailscaleSetup(definition, wrapped, base) {
     const { href, browser, ...safe } = fields;
     const stable = { id, label, disclosure: definition.disclosure, ...safe,
       step: { actor, permission: { id, label: permission }, verification, purpose } };
-    return { ...stable, digest: sha([stable, browser ? null : href ?? null, subject]),
+    const approved = { ...stable, ...(browser || !href ? {} : { href }) };
+    return { ...stable, digest: actionDigest(approved, subject), ...setupCopyFor(definition, id),
       ...(href ? { href } : {}), ...(browser ? { step: { ...stable.step, browser } } : {}) };
   };
-  const instructions = (id, label, text, actor = 'owner', verification = 'host') =>
-    action(id, label, { kind: 'instructions', instructions: text }, actor, label, verification);
+  // `declared` is what the text asks for, as fields of its own: the command to run, or the page to open.
+  const instructions = (id, label, text, actor = 'owner', verification = 'host', declared = {}) =>
+    action(id, label, { kind: 'instructions', instructions: text, ...declared }, actor, label, verification);
   const input = (id, label, help, valueFormat = 'text') => action(id, label,
     { kind: 'provide-value', valueLabel: label, valueFormat, help, required: true }, 'owner', label, 'provider', 'authorize');
   const account = input('tailscale-account', 'Enter the intended Tailscale sign-in email', 'Use the email shown for your intended user in Tailscale.');
@@ -110,7 +112,7 @@ export function tailscaleSetup(definition, wrapped, base) {
       ? (ctx.platform === 'darwin' ? artifacts.darwin : artifacts[ctx.platform]?.[architecture])
       : null;
     const instructionsText = 'Install the signed Tailscale app or operating-system package from https://tailscale.com/download. If this host cannot install the artifact, use the platform installer. Reopen setup to check the CLI.';
-    if (!artifact) return instructions('tailscale-install', 'Install Tailscale', instructionsText);
+    if (!artifact) return instructions('tailscale-install', 'Install Tailscale', instructionsText, 'owner', 'host', { href: 'https://tailscale.com/download' });
     return action('tailscale-install', 'Install the Tailscale CLI and daemon', {
       kind: 'install-artifact', instructions: instructionsText, artifact: { ...artifact, platform: ctx.platform, architecture },
       effects: { writes: [ctx.platform === 'darwin' ? '/Applications/Tailscale.app and system extension' : 'Tailscale executables and service files'],
@@ -118,9 +120,11 @@ export function tailscaleSetup(definition, wrapped, base) {
     }, 'administrator', 'Install the signed Tailscale distribution for this platform', 'host');
   };
   const operator = instructions('tailscale-operator', 'Allow the local user to operate Tailscale',
-    'Ask the local administrator to allow the account running Gozar to access tailscaled. On Linux, the administrator can run sudo tailscale set --operator=<local-user>. On macOS, open the Tailscale app in the same user session and check access.', 'administrator');
+    'Ask the local administrator to allow the account running Gozar to access tailscaled. On Linux, the administrator can run sudo tailscale set --operator=<local-user>. On macOS, open the Tailscale app in the same user session and check access.', 'administrator', 'host',
+    { command: ['sudo', 'tailscale', 'set', '--operator=<local-user>'] });
   const daemon = instructions('tailscale-daemon', 'Start tailscaled',
-    'Open the Tailscale app on macOS. On Linux, ask the local administrator to start the installed service with sudo systemctl start tailscaled, or use your distribution’s service manager.', 'administrator');
+    'Open the Tailscale app on macOS. On Linux, ask the local administrator to start the installed service with sudo systemctl start tailscaled, or use your distribution’s service manager.', 'administrator', 'host',
+    { command: ['sudo', 'systemctl', 'start', 'tailscaled'] });
   const unavailable = instructions('tailscale-status', 'Recheck the Tailscale daemon', 'Check whether tailscaled is responding, then refresh setup. Provider status is unavailable.');
 
   const admin = (id, label, href, help) => action(id, label, { kind: 'open-url', href, help },
@@ -166,7 +170,7 @@ export function tailscaleSetup(definition, wrapped, base) {
       if (!href) return outcome('authorization-required', next, 'The local daemon requires sign-in.');
       if (!sameAttempt || handoffWindow.fingerprint !== fingerprint)
         return outcome('pending', instructions('tailscale-existing-sign-in', 'Finish the current sign-in in the Tailscale app',
-          'Tailscale already has a sign-in in progress. Continue from the original browser window or the Tailscale app. On Linux, use tailscale up in the local terminal to show the pending link. Refresh here to verify the joined node.', 'owner', 'provider'),
+          'Tailscale already has a sign-in in progress. Continue from the original browser window or the Tailscale app. On Linux, use tailscale up in the local terminal to show the pending link. Refresh here to verify the joined node.', 'owner', 'provider', { command: ['tailscale', 'up'] }),
         'This setup cannot verify that it initiated the current sign-in.');
       if (ctx.now() >= handoffWindow.expiresAt)
         return outcome('expired', next, 'Gozar’s display window for this sign-in link elapsed. Ask the daemon for a new link.');

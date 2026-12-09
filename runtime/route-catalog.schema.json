@@ -266,6 +266,16 @@
       },
       "additionalProperties": false
     },
+    "SetupPersonCopy": {
+      "type": "object",
+      "required": ["title", "obtainHelp", "fieldLabel"],
+      "properties": {
+        "title": { "type": "string" },
+        "obtainHelp": { "type": ["string", "null"] },
+        "fieldLabel": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
     "Action": {
       "type": "object",
       "required": [
@@ -327,6 +337,15 @@
         "required": {
           "type": "boolean"
         },
+        "person": { "$ref": "#/$defs/SetupPersonCopy" },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "connect": { "type": "object" },
+        "listen": { "type": "object" },
+        "uses": { "type": "object" },
+        "subject": { "type": "object" },
+        "record": { "type": "object" },
+        "valueRange": { "type": "object", "required": ["min", "max"], "properties": { "min": { "type": "integer" }, "max": { "type": "integer" } }, "additionalProperties": false },
         "obtainUrl": {
           "type": "string"
         },
@@ -430,6 +449,44 @@
             "type": "object",
             "required": ["value", "label"],
             "properties": { "value": { "type": "string" }, "label": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "browser": {
+          "type": "object",
+          "required": ["expiresAt", "pollAfterMs"],
+          "properties": {
+            "expiresAt": { "type": "string" },
+            "pollAfterMs": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "resourceHandle": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ApprovedSetupStep": {
+      "type": "object",
+      "required": ["actor", "permission", "verification", "purpose"],
+      "properties": {
+        "actor": { "enum": ["machine", "owner", "administrator", "trusted-client"] },
+        "permission": {
+          "type": "object",
+          "required": ["id"],
+          "properties": { "id": { "type": "string" } },
+          "additionalProperties": false
+        },
+        "verification": { "enum": ["provider", "host", "trusted-client"] },
+        "purpose": {
+          "enum": ["authorize", "configure", "provision", "reconcile", "stop-connector", "remove-resource", "revoke-credential", "disconnect"]
+        },
+        "prerequisites": { "type": "array", "items": { "type": "string" } },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["value"],
+            "properties": { "value": { "type": "string" } },
             "additionalProperties": false
           }
         },
@@ -2910,6 +2967,15 @@
         "required": {
           "type": "boolean"
         },
+        "person": { "$ref": "#/$defs/SetupPersonCopy" },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "connect": { "type": "object" },
+        "listen": { "type": "object" },
+        "uses": { "type": "object" },
+        "subject": { "type": "object" },
+        "record": { "type": "object" },
+        "valueRange": { "type": "object", "required": ["min", "max"], "properties": { "min": { "type": "integer" }, "max": { "type": "integer" } }, "additionalProperties": false },
         "obtainUrl": {
           "type": [
             "string",
@@ -2957,6 +3023,9 @@
         "registryId": {
           "type": "string"
         },
+        "operationalScope": {
+          "type": "string"
+        },
         "scopeId": {
           "type": "string"
         },
@@ -2987,6 +3056,7 @@
       },
       "required": [
         "registryId",
+        "operationalScope",
         "scopeId",
         "providerId",
         "configurationRevision",
@@ -3002,6 +3072,9 @@
       "type": "object",
       "properties": {
         "registryId": {
+          "type": "string"
+        },
+        "operationalScope": {
           "type": "string"
         },
         "scopeId": {
@@ -3056,6 +3129,7 @@
       },
       "required": [
         "registryId",
+        "operationalScope",
         "scopeId",
         "providerId",
         "configurationRevision",
@@ -3358,12 +3432,11 @@
       "required": [
         "id",
         "kind",
-        "label",
         "digest",
         "disclosure"
       ],
       "properties": {
-        "step": { "$ref": "#/$defs/SetupStep" },
+        "step": { "$ref": "#/$defs/ApprovedSetupStep" },
         "id": {
           "type": "string"
         },
@@ -3414,6 +3487,15 @@
         "required": {
           "type": "boolean"
         },
+        "person": { "$ref": "#/$defs/SetupPersonCopy" },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "connect": { "type": "object" },
+        "listen": { "type": "object" },
+        "uses": { "type": "object" },
+        "subject": { "type": "object" },
+        "record": { "type": "object" },
+        "valueRange": { "type": "object", "required": ["min", "max"], "properties": { "min": { "type": "integer" }, "max": { "type": "integer" } }, "additionalProperties": false },
         "obtainUrl": {
           "type": "string"
         },

@@ -1,6 +1,7 @@
 import {needsSetupOperation,safeSetupAction} from './consent-facts.mjs';
 import {configurationFor,inputIdOf} from './embedding-state.mjs';
 import {createHash} from 'node:crypto';
+import {actionDigest} from './setup-approval.mjs';
 import {inspectAdapter,detectAdapter,readContextFor, catalogRevisionOf} from './route-catalog.mjs';
 import {bindConfiguration} from './adapter-configuration.mjs';
 import {checkValue} from './route-setup.mjs';
@@ -64,7 +65,8 @@ export async function runEmbeddingSetup(request,deps){
 export function clearInputActions(configuration){
  return [...new Set([...Object.keys(configuration.values),...Object.keys(configuration.credentials)])].sort().map(inputId=>{
   const body={id:`clear-input-${createHash('sha256').update(inputId).digest('hex').slice(0,24)}`,kind:'clear-input',inputId,label:'Forget configured input',disclosure:{revision:'clear-input-v1',text:'Remove this input reference from the draft. Commit after closing affected routes. Credential bytes and vendor accounts are unchanged.',links:[]}};
-  return {...body,digest:`sha256:${createHash('sha256').update(JSON.stringify(body)).digest('hex')}`};
+  return {...body,digest:`sha256:${actionDigest(body)}`,
+   person:{title:'Forget this saved input',obtainHelp:null,fieldLabel:null}};
  });
 }
 export async function clearConfigurationInput(request,deps){

@@ -7,7 +7,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
-function assertSnapshot(snapshot){const facts=snapshot.facts.map(({asOf,...row})=>row);const json=JSON.stringify(canonical({version:'consent-v1',scope:snapshot.scope,typedDisclosures:snapshot.disclosures,facts}));assert.equal(snapshot.consentFactsDigest,'consent-v1:'+createHash('sha256').update(json).digest('hex'));}
+function assertSnapshot(snapshot){const facts=snapshot.facts.map(({asOf,label,...row})=>row);const {registryId,...operational}=snapshot.scope;const scope=snapshot.scope.operationalScope?operational:snapshot.scope;const json=JSON.stringify(canonical({version:'consent-v1',scope,typedDisclosures:snapshot.disclosures,facts}));assert.equal(snapshot.consentFactsDigest,'consent-v1:'+createHash('sha256').update(json).digest('hex'));}
 for (const reason of ['secret_backend_locked','secret_backend_unavailable']) test('discard retries only the exact orphan after '+reason,async t=>{
  const home=await scratch(t),providerId='draft-discard-fixture';
  const registry=await fakeRegistry({dir:join(home,'registry'),id:providerId,kinds:['attached'],reach:'this-device',

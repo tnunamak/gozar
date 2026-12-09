@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {createListenerLifecycle} from './sdk-lifecycle.mjs';
 import {listenerSdk} from './listener-effects.mjs';
-import { recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
 import { prepareStreamProof, streamAddress, hasProofCertificateTool } from './stream-proof.mjs';
 
@@ -14,7 +14,7 @@ export function createNgrokStreamAdapter(definitionUrl, { loadSdk = () => import
   let lifecycle;
   return recipeAdapter({ definition: definitionUrl, extend: ({ definition, platformOf, unsupported }) => {
     const transport = definition.capabilities.transport;
-    lifecycle=createListenerLifecycle({adapterId:definition.id,timeoutMs:closeTimeoutMs});
+    lifecycle=createListenerLifecycle({adapterId:definition.id,definition,timeoutMs:closeTimeoutMs});
     const read = async (ctx, ref = null) => {
       const config = await ctx.configuration(ref).catch(() => null);
       return { auth: typeof config?.auth === 'string' && config.auth.trim() ? config.auth.trim() : null,
@@ -22,14 +22,13 @@ export function createNgrokStreamAdapter(definitionUrl, { loadSdk = () => import
     };
     const action = body => {
       const disclosed = { ...body, disclosure: definition.disclosure };
-      return { ...disclosed, digest: sha(disclosed) };
+      return { ...disclosed, digest: actionDigest(disclosed), ...setupCopyFor(definition, body.id) };
     };
-    const authAction = action({ id: 'auth', kind: 'provide-secret', label: 'Provide your ngrok auth token', secretLabel: 'ngrok auth token',
-      obtainUrl: 'https://dashboard.ngrok.com/get-started/your-authtoken' });
+    const authAction = action({ id: 'auth', kind: 'provide-secret', label: 'Provide your ngrok auth token', secretLabel: 'ngrok auth token' });
     const domainAction = action({ id: 'reserved-domain', kind: 'provide-value', label: 'Provide your reserved ngrok domain', valueLabel: 'Reserved ngrok domain',
-      valueFormat: 'domain', required: true, obtainUrl: 'https://dashboard.ngrok.com/domains' });
-    const install = action({ id: 'install-sdk', kind: 'instructions', label: 'Install the ngrok SDK', instructions: 'Install the optional @ngrok/ngrok dependency.' });
-    const openssl = action({ id: 'install-proof-tool', kind: 'instructions', label: 'Install OpenSSL for the synthetic TLS proof', instructions: 'Install the openssl command. Gozar uses it to generate a temporary proof certificate, never your application certificate.' });
+      valueFormat: 'domain', required: true, valuePlaceholder: 'your-name.ngrok-free.dev' });
+    const install = action({ id: 'install-sdk', kind: 'instructions', label: 'Install the ngrok SDK', instructions: 'Install the optional @ngrok/ngrok dependency.', requires: ['@ngrok/ngrok'] });
+    const openssl = action({ id: 'install-proof-tool', kind: 'instructions', label: 'Install OpenSSL for the synthetic TLS proof', requires: ['openssl'], instructions: 'Install the openssl command. Gozar uses it to generate a temporary proof certificate, never your application certificate.' });
     const actions = transport === 'tls' ? [authAction, domainAction] : [authAction];
     const originFor = (config, request) => transport === 'tls' ? `tls://${config.domain}:443` : request.origin;
     const keyFor = (config, request) => `${definition.id}:${transport === 'tls' ? config.domain : sha({ target: request.target, origin: request.origin }).slice(0, 16)}`;

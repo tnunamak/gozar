@@ -5,7 +5,7 @@
 // store; the reserved domain is not a secret, so it is a `provide-value` action kept as plain configuration. Gozar answers `ctx.configuration(null)` with the values this adapter's completed actions supplied,
 // keyed by action id: `{auth, 'reserved-domain'}`. The token never enters facts, plans, receipts, errors or
 // output: every failure below uses a fixed message and never the SDK's own text.
-import { recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
+import { setupCopyFor, actionDigest, recipeAdapter, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
 import { loadBundledModule } from '../../../packages/gozar-node/runtime-modules.mjs';
 import { createHash } from 'node:crypto';
@@ -57,7 +57,6 @@ const settings = config => { const values = read(config); return values.authToke
 
 export function createNgrokAdapter({ loadSdk = () => import('@ngrok/ngrok'), fetchManagement = fetch } = {}) {
   const sdkLoader = sdkLoaderFor(loadSdk);
-  const lifecycle=createListenerLifecycle({adapterId:'ngrok-https-edge'});
   const keyFor = domain => `ngrok-https-edge:${domain}`;
   async function savedSettings(ctx, ref) {
     let config;
@@ -69,20 +68,21 @@ export function createNgrokAdapter({ loadSdk = () => import('@ngrok/ngrok'), fet
   return recipeAdapter({
     definition: new URL('./definition.json', import.meta.url),
     extend: ({ base, definition, platformOf, unsupported }) => {
+      const lifecycle=createListenerLifecycle({adapterId:definition.id,definition});
       const action = (id, label, secretLabel) => {
-        const body = { id, kind: 'provide-secret', label, secretLabel,help:'Use an agent authtoken, not an API key. Saving it checks local syntax only; presence does not establish provider acceptance.', obtainUrl: 'https://dashboard.ngrok.com/get-started/your-authtoken', disclosure: definition.disclosure };
-        return { ...body, digest: sha(body) };
+        const body = { id, kind: 'provide-secret', label, secretLabel,help:'Use an agent authtoken, not an API key. Saving it checks local syntax only; presence does not establish provider acceptance.', disclosure: definition.disclosure };
+        return { ...body, digest: actionDigest(body), ...setupCopyFor(definition, body.id) };
       };
       const authAction = action('auth', 'Provide your ngrok agent authtoken', 'ngrok agent authtoken');
       const domainAction = (() => {
         const body = { id: 'reserved-domain', kind: 'provide-value', label: 'Provide your assigned development or reserved domain', valueLabel: 'Assigned development or reserved domain',
-          help:'Copy the assigned development domain from your account; it is valid on Free. The reserved ngrok-branded domains are distinct from bring-your-own domains; use either only if your account already permits it.',obtainUrl: 'https://dashboard.ngrok.com/domains', valuePlaceholder: 'example.ngrok.app', valueFormat: 'domain', required: true, disclosure: definition.disclosure };
-        return { ...body, digest: sha(body) };
+          help:'Copy the assigned development domain from your account; it is valid on Free. The reserved ngrok-branded domains are distinct from bring-your-own domains; use either only if your account already permits it.',valuePlaceholder: 'your-name.ngrok-free.dev', valueFormat: 'domain', required: true, disclosure: definition.disclosure };
+        return { ...body, digest: actionDigest(body), ...setupCopyFor(definition, body.id) };
       })();
       const installAction = (() => {
-        const body = { id: 'install-sdk', kind: 'instructions', label: 'Install the ngrok SDK', disclosure: definition.disclosure,
+        const body = { id: 'install-sdk', kind: 'instructions', label: 'Install the ngrok SDK', disclosure: definition.disclosure, command: ['npm', 'install', '@ngrok/ngrok@1.7.0'],
           instructions: 'Install the optional peer runtime in your app: npm install @ngrok/ngrok@1.7.0, then ask the catalog again.' };
-        return { ...body, digest: sha(body) };
+        return { ...body, digest: actionDigest(body), ...setupCopyFor(definition, body.id) };
       })();
 
       const sdkAvailable = ctx => listenerSdk(ctx, sdkLoader(ctx)).then(

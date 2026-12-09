@@ -1,6 +1,8 @@
 // consent-v1 is an encoding contract. Changing its meaning requires a new version.
 import { createHash } from 'node:crypto';
 import { validateShape } from './adapter-runtime.mjs';
+import { approvedAction } from './setup-approval.mjs';
+import { operationalScopeOf } from './operational-scope.mjs';
 const invalid = () => { throw Object.assign(new Error('Consent data must be unambiguous JSON'), { code: 'invalid_input' }); };
 
 export function canonicalConsentValue(value, ancestors = new Set()) {
@@ -44,20 +46,30 @@ export function consentFactRows(facts) {
   return rows.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+/** A fact's label is a word for a person. Its id and value are what an approval covers. */
+export const approvedFactRows = rows => rows.map(({ label, ...approved }) => approved);
+
+// `canonicalInput` is what an app shows, labels included. The digest is over the same input without the labels.
 export function consentReview({ scope, typedDisclosures, facts }) {
   const canonicalInput = canonicalConsentValue({ version: 'consent-v1', scope, typedDisclosures, facts: consentFactRows(facts) });
-  const canonicalJson = JSON.stringify(canonicalInput);
+  // The registry identity stays in the shown scope for cleanup and storage, but an approval is bound to `operationalScope` instead.
+  const { registryId, ...rest } = canonicalInput.scope;
+  const approvedScope = 'operationalScope' in canonicalInput.scope ? rest : canonicalInput.scope;
+  const canonicalJson = JSON.stringify({ ...canonicalInput, scope: approvedScope, facts: approvedFactRows(canonicalInput.facts) });
   return { canonicalInput, canonicalJson, consentFactsDigest: `consent-v1:${createHash('sha256').update(canonicalJson, 'utf8').digest('hex')}` };
 }
 
 // Keep the selected fields explicit: observations and polling dates do not grant authority.
-export function routeConsentReview({ registryId, providerId, usage, configuration, target, origin, ownership, properties, disclosure, facts }) {
+export function routeConsentReview({ registryId, adapter, providerId, usage, configuration, target, origin, ownership, properties, disclosure, facts }) {
+  // `portInAddress` and `portNote` are display hints written for an app to show; they grant nothing. Leaving them out
+  // keeps a route approved before they existed verified: its approved digest is the one computed today.
+  const { portInAddress, portNote, ...address } = properties.address;
   const cost = canonicalConsentValue(properties.cost);
   if (validateShape('Cost', cost).length) return invalid();
-  return consentReview({ scope: { kind: 'route', registryId, providerId, configurationRevision: configuration.revision,
+  return consentReview({ scope: { kind: 'route', registryId, operationalScope: operationalScopeOf(adapter, registryId), providerId, configurationRevision: configuration.revision,
     scopeId: configuration.scopeId, query: { usage, reach: properties.reach, transport: properties.transport, target, expectedOrigin: origin ?? null } },
   typedDisclosures: { ownership, reach: properties.reach, transport: properties.transport, traffic: properties.traffic,
-    address: properties.address, cost, lifetimes: properties.lifetimes,
+    address, cost, lifetimes: properties.lifetimes,
     supervision: properties.supervision, protocols: properties.protocols, disclosure },
     facts });
 }
@@ -70,11 +82,14 @@ export function safeSetupAction(action) {
 }
 export const needsSetupOperation = action => !!action?.step;
 
-export function setupConsentReview({ registryId, providerId, configuration, draftId = null, action, facts, operation }) {
-  return consentReview({ scope: { kind: 'setup', registryId, scopeId: configuration.scopeId, providerId,
+export function setupConsentReview({ registryId, adapter, providerId, configuration, draftId = null, action, facts, operation }) {
+  // Words (label, help, instructions, placeholders, `person`, `obtainUrl`) are not part of an approval, so rewording them never asks
+  // anyone to approve the action again. See setup-approval.mjs for what stays.
+  const approved = approvedAction(safeSetupAction(action));
+  return consentReview({ scope: { kind: 'setup', registryId, operationalScope: operationalScopeOf(adapter, registryId), scopeId: configuration.scopeId, providerId,
     configurationRevision: configuration.revision, draftId, actionId: action.id,
     disclosureRevision: action.disclosure.revision, actionDigest: action.digest, ...(operation && {operation}) },
-    typedDisclosures: { action: safeSetupAction(action) }, facts });
+    typedDisclosures: { action: approved }, facts });
 }
 
 /** Display exactly the redacted authority-bearing values; timestamps carry no approval. */

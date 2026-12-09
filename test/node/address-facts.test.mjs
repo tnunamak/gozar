@@ -12,7 +12,9 @@ test('an origin answers for itself: only a port other than 443 counts', () => {
   assert.equal(portInAddress('https://device.example.ts.net', { ports: [443, 8443] }), false);
   assert.equal(portInAddress('https://device.example.ts.net:8443', { ports: [443, 8443] }), true);
   assert.equal(portInAddress('http://192.0.2.10:49152', null), true);
-  assert.equal(portInAddress('tcp://0.tcp.example:443', null), false);
+  assert.equal(portInAddress('tcp://0.tcp.example:443', null), true, 'a raw address needs its port, even 443');
+  assert.equal(portInAddress('http://192.0.2.10:443', null), true);
+  assert.equal(portInAddress('https://device.example.ts.net:443', null), false);
 });
 
 test('before an origin exists, the ports the way may use answer, then the definition, else nothing is claimed', () => {

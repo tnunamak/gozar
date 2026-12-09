@@ -2,9 +2,100 @@
   "wraps": "../../ngrok-https-edge.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "ngrok-https-edge",
     "label": "ngrok HTTPS edge",
     "needs": "Needs an ngrok agent authtoken and the assigned development or an already permitted reserved domain.",
+    "person": {
+      "title": "ngrok",
+      "line": "Needs an ngrok account. Check your plan for cost. ngrok shows its own warning page before your sign-in page.",
+      "sentenceName": "ngrok",
+      "reader": "ngrok"
+    },
+    "setupCopy": {
+      "review-listener-setup": {
+        "person": {
+          "title": "Check your connection and setup",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "check-listener-account": {
+        "person": {
+          "title": "Check your ngrok account",
+          "obtainHelp": "Open your ngrok dashboard to check your account.",
+          "fieldLabel": null
+        }
+      },
+      "entitlement": {
+        "person": {
+          "title": "Check your ngrok plan allows this",
+          "obtainHelp": "Check your plan in the ngrok dashboard.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/"
+      },
+      "ngrok-setup": {
+        "person": {
+          "title": "Set up ngrok",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "install-sdk": {
+        "person": {
+          "title": "Add ngrok support to this app",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "auth": {
+        "person": {
+          "title": "Paste your ngrok authtoken",
+          "obtainHelp": "Sign in to ngrok and copy the token under \"Your Authtoken\". No account yet? Sign up free at https://dashboard.ngrok.com/signup.",
+          "fieldLabel": "Your ngrok authtoken"
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/get-started/your-authtoken"
+      },
+      "reserved-domain": {
+        "person": {
+          "title": "Paste your ngrok address",
+          "obtainHelp": "Sign in with the same ngrok account and copy the free address listed there; if none is listed, claim your free address on that page first.",
+          "fieldLabel": "Your ngrok address"
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/domains"
+      },
+      "ngrok-management-key": {
+        "person": {
+          "title": "Paste an ngrok API key (optional)",
+          "obtainHelp": "Create an API key in ngrok. You only need this if you want this app to list your ngrok addresses for you. Copying one address is enough.",
+          "fieldLabel": "ngrok API key"
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/api-keys"
+      },
+      "ngrok-disconnect-inventory": {
+        "person": {
+          "title": "Forget the ngrok API key",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "ngrok-domain-source": {
+        "person": {
+          "title": "Choose how to find your ngrok address",
+          "obtainHelp": null,
+          "fieldLabel": "How to find your address"
+        }
+      },
+      "ngrok-no-domain": {
+        "person": {
+          "title": "Get an ngrok address",
+          "obtainHelp": "Copy the free address listed there; if none is listed, claim your free address on that page first.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dashboard.ngrok.com/domains"
+      }
+    },
     "capabilities": {
       "reach": "internet",
       "transport": "https",

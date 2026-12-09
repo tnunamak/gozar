@@ -33,6 +33,25 @@ are observations keyed by adapter-declared capability IDs. Artifact installation
 requires the host executor, current approval and a matching SHA-256 before any
 execution. Detection never installs software.
 
+Filter choices on `offered.known && offered.value`. A false value includes a
+reason written for the person choosing a way. The adapter's declared usage
+availability determines which ways this release offers. An adapter can set
+`notOfferedReason` to withhold the way from the chooser and explain why. For
+tunnl.gg, this declaration covers the missing key registration step. Use
+`availability` to show setup and device readiness. The four `person`
+observations supply the title, short description, sentence name and reader.
+Built-in setup actions and input requirements carry `person.title`, `person.obtainHelp` and
+`person.fieldLabel`. Use `obtainUrl` for the link when present. A custom adapter
+can omit its person-facing copy.
+
+Words are not part of an approval. `person`, `portInAddress`, `portNote`, a fact's `label` and a setup
+action's `label`, `help`, `instructions`, placeholders and `obtainUrl` are for display;
+rewording them does not ask for approval again. A route kept from an earlier version is
+asked once when it first meets this version. What an action acts on is a declared field and stays covered: `href`,
+`command`, `requires`, `connect`, `listen`, `uses`, `subject`, `record` and `valueRange`
+(see the CHANGELOG for the whole list). Show the words; do not parse them for the
+command, address or port. Read the fields.
+
 `binding.target` is the observed forwarding target. A requested target cannot
 supply missing observation. Unknown mappings remain unknown. Unconfirmed cleanup
 has a next action that asks the host to call `closeRoute` again with the retained

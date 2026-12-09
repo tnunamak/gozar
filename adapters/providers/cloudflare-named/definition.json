@@ -2,9 +2,285 @@
   "wraps": "../../cloudflare-named.definition.json",
   "adapter": {
     "schemaVersion": 1,
+    "operationalRevision": 1,
     "id": "cloudflare-named",
     "label": "Cloudflare named tunnel",
     "needs": "Needs cloudflared with Bash. Managed setup needs a scoped API token and an active Cloudflare zone. Existing-tunnel setup needs its run token, HTTPS origin and matching gate port.",
+    "person": {
+      "title": "Cloudflare",
+      "line": "Needs a domain you own, set up with Cloudflare.",
+      "sentenceName": "Cloudflare",
+      "reader": "Cloudflare"
+    },
+    "setupCopy": {
+      "review-listener-setup": {
+        "person": {
+          "title": "Check your connection and setup",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "check-listener-account": {
+        "person": {
+          "title": "Check your Cloudflare account",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "token": {
+        "person": {
+          "title": "Paste your Cloudflare tunnel token",
+          "obtainHelp": "In Cloudflare, choose your tunnel, open Overview, reveal the Tunnel token and copy it.",
+          "fieldLabel": "Tunnel token"
+        },
+        "obtainUrl": "https://dash.cloudflare.com/?to=/:account/tunnels"
+      },
+      "origin": {
+        "person": {
+          "title": "Enter your Cloudflare web address",
+          "obtainHelp": "Use the address you attached to that tunnel in Cloudflare, starting with https://.",
+          "fieldLabel": "Your web address"
+        },
+        "obtainUrl": "https://dash.cloudflare.com/?to=/:account/tunnels"
+      },
+      "gate-port": {
+        "person": {
+          "title": "Choose a port number",
+          "obtainHelp": "Pick a number from 1024 to 65535 that nothing else on this computer uses, then set your tunnel's service in Cloudflare to http://127.0.0.1:<number>.",
+          "fieldLabel": "Port number"
+        },
+        "obtainUrl": "https://dash.cloudflare.com/?to=/:account/tunnels"
+      },
+      "install-connector": {
+        "person": {
+          "title": "Install cloudflared",
+          "obtainHelp": "Download cloudflared for this computer.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/"
+      },
+      "install-supervisor": {
+        "person": {
+          "title": "Install Bash",
+          "obtainHelp": "Install Bash with your system's package manager.",
+          "fieldLabel": null
+        }
+      },
+      "managed-api-token": {
+        "person": {
+          "title": "Paste a Cloudflare API token",
+          "obtainHelp": "Create a Custom token with Cloudflare Tunnel Edit on one account, and Zone Read and DNS Edit on one domain.",
+          "fieldLabel": "Cloudflare API token"
+        },
+        "obtainUrl": "https://dash.cloudflare.com/profile/api-tokens"
+      },
+      "managed-account": {
+        "person": {
+          "title": "Choose your Cloudflare account",
+          "obtainHelp": null,
+          "fieldLabel": "Cloudflare account"
+        }
+      },
+      "managed-zone": {
+        "person": {
+          "title": "Choose your domain",
+          "obtainHelp": null,
+          "fieldLabel": "Your domain"
+        }
+      },
+      "managed-hostname": {
+        "person": {
+          "title": "Choose an address under your domain",
+          "obtainHelp": "Choose a new name under your domain that nothing uses yet, for example app.<your domain>.",
+          "fieldLabel": "Address"
+        }
+      },
+      "managed-port": {
+        "person": {
+          "title": "Choose a port number",
+          "obtainHelp": "Pick a number from 1024 to 65535 that nothing else on this computer uses.",
+          "fieldLabel": "Port number"
+        }
+      },
+      "add-zone": {
+        "person": {
+          "title": "Add your domain to Cloudflare",
+          "obtainHelp": "Open Cloudflare and add your domain.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/"
+      },
+      "managed-create-tunnel": {
+        "person": {
+          "title": "Create the tunnel for <address>",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-configure-tunnel": {
+        "person": {
+          "title": "Connect <address> to this computer",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-create-dns": {
+        "person": {
+          "title": "Create the address in your domain",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-capture-run-token": {
+        "person": {
+          "title": "Save the tunnel's key on this computer",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-stop-connector": {
+        "person": {
+          "title": "Stop the address",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-owner-remove-dns": {
+        "person": {
+          "title": "Remove the address from your domain",
+          "obtainHelp": "Open DNS Records for your domain in Cloudflare.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/"
+      },
+      "managed-revoke-run-token": {
+        "person": {
+          "title": "Replace the tunnel's key",
+          "obtainHelp": "Find your tunnel in Cloudflare.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/?to=/:account/tunnels"
+      },
+      "managed-remove-tunnel": {
+        "person": {
+          "title": "Remove the tunnel",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-disconnect-connector": {
+        "person": {
+          "title": "Forget the tunnel's key",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "managed-disconnect-api": {
+        "person": {
+          "title": "Forget your Cloudflare API token",
+          "obtainHelp": "To cancel the token itself, open API Tokens in Cloudflare.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/profile/api-tokens"
+      },
+      "check-management": {
+        "person": {
+          "title": "Check your Cloudflare API token",
+          "obtainHelp": "Open API Tokens in Cloudflare to check your token.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/profile/api-tokens"
+      },
+      "check-scoped-access": {
+        "person": {
+          "title": "Check your Cloudflare access",
+          "obtainHelp": "Open API Tokens in Cloudflare to check what your token can access.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/profile/api-tokens"
+      },
+      "review-uncertain": {
+        "person": {
+          "title": "Check what is left in Cloudflare",
+          "obtainHelp": "Open your Cloudflare account to check what remains.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/"
+      },
+      "missing-tunnel": {
+        "person": {
+          "title": "The tunnel is gone",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "missing-dns": {
+        "person": {
+          "title": "The address is gone from your domain",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "dns-conflict": {
+        "person": {
+          "title": "Another record uses this address",
+          "obtainHelp": "Open DNS Records for your domain in Cloudflare.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/"
+      },
+      "rotated-credential": {
+        "person": {
+          "title": "The tunnel's key changed",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "connector-token-unavailable": {
+        "person": {
+          "title": "The tunnel's key is missing",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "retained-management-required": {
+        "person": {
+          "title": "Your Cloudflare API token is needed to clean up",
+          "obtainHelp": "Open API Tokens in Cloudflare to find your token.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://dash.cloudflare.com/profile/api-tokens"
+      },
+      "install": {
+        "person": {
+          "title": "Install cloudflared",
+          "obtainHelp": "Download cloudflared for this computer.",
+          "fieldLabel": null
+        },
+        "obtainUrl": "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/"
+      },
+      "account-login": {
+        "person": {
+          "title": "Sign in to Cloudflare (optional)",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "named-setup": {
+        "person": {
+          "title": "Pick your tunnel",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      },
+      "route-origin": {
+        "person": {
+          "title": "Point your tunnel at this computer",
+          "obtainHelp": null,
+          "fieldLabel": null
+        }
+      }
+    },
     "capabilities": {
       "reach": "internet",
       "transport": "https",

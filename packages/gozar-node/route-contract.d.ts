@@ -85,7 +85,22 @@ export type Action = {
   instructions?: string;
   secretLabel?: string;
   obtainUrl?: string;
+  person?: SetupPersonCopy;
   help?: string;
+  /**
+   * What the action acts on, declared as fields so an approval covers them and not the sentence that mentions them: the command to run
+   * (argv), the programs it needs, the connection it allows, the listener scope it approves, what a secret is used for, the thing it
+   * creates or removes, and the range a value must fall in. Words (`label`, `help`, `instructions`, placeholders, `obtainUrl`, `person`)
+   * are not part of an approval.
+   */
+  command?: string[];
+  requires?: string[];
+  connect?: { host: string; port: number; transport: string; hostKeyTrust: string; identity: string };
+  listen?: { protocol: string; transport: string; address: string | null; port: number | null };
+  uses?: { permissions?: string[]; actions?: string[]; requests?: { method: string; url: string }[] };
+  subject?: Record<string, unknown>;
+  record?: Record<string, unknown>;
+  valueRange?: { min: number; max: number };
   /** For 'provide-value' only: a plain, non-secret input (a domain, an address). Answer it with runSetupAction `value`. */
   valueLabel?: string;
   valuePlaceholder?: string;
@@ -149,10 +164,13 @@ export type Observation<T> = { known: true; value: T } | { known: false; reason:
 export type Fact = { id: string; label: string; value: string | number | boolean | null; group: string;
   affectsConsent: boolean; source: string; asOf: string | null } &
   ({ known: true; reason?: string|null } | { known: false; reason: string });
-export type SetupConsentScope={kind:'setup';registryId:string;scopeId:string;providerId:string;configurationRevision:string;draftId:string|null;actionId:string;disclosureRevision:string;actionDigest:string;operation?:{id:string;revision:number}};
-export type RouteConsentScope={kind:'route';registryId:string;scopeId:string;providerId:string;configurationRevision:string;query:{usage:Usage;reach:Reach;transport:Properties['transport'];target:string;expectedOrigin:string|null};reviewHandle?:string;handleGeneration?:number};
+export type SetupConsentScope={kind:'setup';registryId:string;operationalScope:string;scopeId:string;providerId:string;configurationRevision:string;draftId:string|null;actionId:string;disclosureRevision:string;actionDigest:string;operation?:{id:string;revision:number}};
+export type RouteConsentScope={kind:'route';registryId:string;operationalScope:string;scopeId:string;providerId:string;configurationRevision:string;query:{usage:Usage;reach:Reach;transport:Properties['transport'];target:string;expectedOrigin:string|null};reviewHandle?:string;handleGeneration?:number};
 /** The actual typed canonical input. Setup includes the full trusted action, including artifact/effect disclosures. */
-export type SetupConsentDisclosures={action:SafeSetupAction};
+/** The part of a setup action an approval covers: the action without its words (`label`, `help`, `instructions`, placeholders, `obtainUrl`, `person`, a permission's and an option's label). */
+export type ApprovedSetupAction=Omit<SafeSetupAction,'label'|'help'|'instructions'|'valueLabel'|'secretLabel'|'valuePlaceholder'|'obtainUrl'|'person'|'step'>&{
+  step?:Omit<SetupStep,'permission'|'options'>&{permission:{id:string};options?:{value:string}[]}};
+export type SetupConsentDisclosures={action:ApprovedSetupAction};
 export type RouteConsentDisclosures={ownership:RouteView['ownership'];reach:Reach;transport:Properties['transport'];traffic:Properties['traffic'];address:Properties['address'];cost:Cost;lifetimes:Properties['lifetimes'];supervision:Properties['supervision'];protocols:Properties['protocols'];disclosure:Disclosure};
 export type ConsentDisclosures=SetupConsentDisclosures|RouteConsentDisclosures;
 export type SetupConsentSnapshot={scope:SetupConsentScope;consentFactsDigest:string;facts:Fact[];disclosures:SetupConsentDisclosures};
@@ -161,8 +179,9 @@ export type ConsentSnapshot=SetupConsentSnapshot|RouteConsentSnapshot;
 export type Availability = Record<Usage['kind'], { state: 'available' | 'detect-only' | 'unsupported'; reason: string }>;
 export type Prerequisite = { id: string; label: string; state: 'present' | 'missing' | 'unknown' | 'denied'|'unsupported';
   observation?:Observation<boolean|string>;observedAt: string|null; version: Observation<string>; remedy: Action | null };
+export type SetupPersonCopy = { title: string; obtainHelp: string | null; fieldLabel: string | null };
 export type InputRequirement = { id: string; actionId:string; label: string; kind: 'text' | 'domain' | 'https-origin'; secret: boolean; help: string;
-  required: boolean; obtainUrl: string | null; validation: 'syntax-only' };
+  required: boolean; obtainUrl: string | null; person?: SetupPersonCopy; validation: 'syntax-only' };
 export type Configuration = { revision:string;scopeId:string;inputRequirements: InputRequirement[]; values: Record<string,string>;
   credentials: Record<string,Observation<boolean>>; actions: Action[] };
 
@@ -610,6 +629,7 @@ export type ForwardSetupAction = {
   instructions: string | null;
   href: string | null;
   obtainUrl: string | null;
+  person?: SetupPersonCopy;
   disclosure: Disclosure | null;
   facts: Fact[];
   answer: ForwardAnswerSpec;

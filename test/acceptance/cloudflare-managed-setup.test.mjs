@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createTestingGozar } from '@tnunamak/gozar/testing';
 import { assertShape, query, scratch } from '../node/route-schema-check.mjs';
 import { inputKindsOf } from '../../packages/gozar-node/embedding-state.mjs';
+import { consentReview } from '../../packages/gozar-node/consent-facts.mjs';
 import { createNamedAdapter } from '../../adapters/providers/cloudflare-named/index.mjs';
 
 const account = 'a'.repeat(32), zone = 'b'.repeat(32), dnsId = 'c'.repeat(32);
@@ -18,6 +19,20 @@ const apiPath = '/accounts/' + account + '/cfd_tunnel';
 const dnsPath = '/zones/' + zone + '/dns_records';
 const approved = action => ({ kind: 'setup', digest: action.digest,
   disclosureRevision: action.disclosure.revision, consentFactsDigest: action.consent.consentFactsDigest });
+
+
+// An offered step carries its consent. Recompute the digest from the consent's own parts, with one declared field of the step changed:
+// the approval of the exact resource must not carry over to a drifted one.
+const digestWith = (action, change) => {
+  const { scope, facts, disclosures } = structuredClone(action.consent);
+  change(disclosures.action);
+  return consentReview({ scope, typedDisclosures: disclosures, facts }).consentFactsDigest;
+};
+function assertBound(action, field, change) {
+  assert.ok(action[field], action.id + ' declares ' + field);
+  assert.equal(digestWith(action, () => {}), action.consent.consentFactsDigest, action.id + ' recomputes to its own consent');
+  assert.notEqual(digestWith(action, step => change(step[field])), action.consent.consentFactsDigest, action.id + ' ' + field + ' drift');
+}
 
 async function loopback(t, handler) {
   const server = http.createServer(handler);
@@ -195,15 +210,23 @@ test('managed authorization, exact independent resources, live gate proof, resta
   let view = await fx.configure(pending);
   assert.equal(view.nextAction.id, 'managed-create-tunnel');
   assert.deepEqual(fx.writes, []);
+  assertBound(view.nextAction, 'subject', subject => { subject.hostname = 'other.example.invalid'; });
+  assertBound(view.nextAction, 'subject', subject => { subject.port += 1; });
+  assertBound(view.nextAction, 'subject', subject => { subject.zone = 'f'.repeat(32); });
   view = await fx.drive(view);
   assert.equal(view.nextAction.id, 'managed-configure-tunnel');
+  assertBound(view.nextAction, 'subject', subject => { subject.port += 1; });
+  assertBound(view.nextAction, 'subject', subject => { subject.hostname = 'other.example.invalid'; });
   await fx.restart();
   view = await fx.api.readSetupOperation(fx.ref);
   assert.equal(view.resources[0].ownership, 'owned');
   view = await fx.drive(view);
   assert.equal(view.nextAction.id, 'managed-create-dns');
+  assertBound(view.nextAction, 'subject', subject => { subject.content = 'other.cfargotunnel.com'; });
+  assertBound(view.nextAction, 'subject', subject => { subject.name = 'other.example.invalid'; });
   view = await fx.drive(view);
   assert.equal(view.nextAction.id, 'managed-capture-run-token');
+  assertBound(view.nextAction, 'subject', subject => { subject.tunnelId = 'other'; });
   view = await fx.drive(view);
   assert.equal(view.state, 'complete');
   assert.deepEqual(view.resources.map(row => row.kind), ['tunnel', 'dns', 'credential']);
@@ -238,6 +261,9 @@ test('managed authorization, exact independent resources, live gate proof, resta
   assert.equal(remove.kind, 'instructions');
   assert.equal(remove.step.actor, 'owner');
   assert.equal(remove.step.purpose, 'remove-resource');
+  assertBound(remove, 'record', record => { record.id = 'e'.repeat(32); });
+  assertBound(remove, 'record', record => { record.modifiedAt = '2001-01-01T00:00:00Z'; });
+  assertBound(remove, 'record', record => { record.content = 'other.example.net'; });
   for (const exact of [account, zone, host, dnsId, fx.records.get(dnsId).content]) {
     assert.ok(remove.instructions.includes(exact));
   }

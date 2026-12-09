@@ -15,6 +15,6 @@ export async function currentRouteReview(request,adapter,deps,{runtimeFacts}={})
  const facts=[...new Map([...catalogFactsFor(inspection),...(runtimeFacts?.facts??[])].map(fact=>[fact.id,fact])).values()];
  const disclosure={...adapter.definition.disclosure,revision:consentDisclosureRevision(adapter.definition,request.intent)};
  if(request.intent==='adopt')disclosure.text+=' Gozar takes over the existing rule and removes it when the route is released or stopped.';
- const review=routeConsentReview({registryId:deps.registryId,providerId:adapter.id,usage:request.usage,configuration,target:request.target,origin:reviewedOrigin(request.origin,inspection),ownership:ownershipFor(adapter.definition),properties,disclosure,facts});
+ const review=routeConsentReview({registryId:deps.registryId,adapter,providerId:adapter.id,usage:request.usage,configuration,target:request.target,origin:reviewedOrigin(request.origin,inspection),ownership:ownershipFor(adapter.definition),properties,disclosure,facts});
  return {review,configuration,context,facts,properties};
 }

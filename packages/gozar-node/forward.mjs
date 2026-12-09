@@ -1038,6 +1038,7 @@ class ManagedRun {
       instructions: action.instructions ?? null,
       href: action.href ?? null,
       obtainUrl: action.obtainUrl ?? null,
+      ...(action.person && { person: action.person }),
       disclosure: action.disclosure ? { revision: action.disclosure.revision, text: action.disclosure.text, links: action.disclosure.links } : null,
       facts: action.consent?.facts ?? [],
       answer,
