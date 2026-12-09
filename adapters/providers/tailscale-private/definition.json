@@ -5,10 +5,10 @@
     "operationalRevision": 1,
     "id": "tailscale-private",
     "label": "Tailscale private Serve",
-    "needs": "Needs Tailscale installed and signed in on this computer and port 9444 or 9445 free. Only devices on your tailnet can reach it.",
+    "needs": "Needs Tailscale installed and signed in on this computer and port 9444 or 9445 free. Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
     "byUsage": {
       "durable": {
-        "needs": "Needs Tailscale installed and signed in on this computer and port 443, 8443 or 10000 free. Only devices on your tailnet can reach it.",
+        "needs": "Needs Tailscale installed and signed in on this computer and port 443, 8443 or 10000 free. Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
         "ports": [
           443,
           8443,

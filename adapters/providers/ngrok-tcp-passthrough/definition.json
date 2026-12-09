@@ -9,7 +9,7 @@
       "title": "ngrok network address",
       "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. Whether the connection stays encrypted on the way is not known.",
       "sentenceName": "ngrok",
-      "reader": "ngrok"
+      "reader": "ngrok, if the connection is not encrypted"
     },
     "setupCopy": {
       "review-listener-setup": {
