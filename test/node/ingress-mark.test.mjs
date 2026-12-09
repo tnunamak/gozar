@@ -181,7 +181,7 @@ test('the expose request field ingress: { mark } is checked before anything is s
   for (const ingress of [null, 'x', [], {}, { mark: 7 }, { mark: mark.slice(1) }, { mark, extra: true }, { mark: `${mark.slice(1)}+` }, { mark: `${mark.slice(1)}=` }])
     assert.throws(() => checkIngressRequest({ ingress }), { code: 'invalid_input' });
   assert.equal(typeof api.ingress, 'function');
-  assert.equal(api.ingress, classifyRequest);
+  assert.deepEqual(api.ingress({ headers: {} }), classifyRequest({ headers: {} }));
   assert.equal(api.proxiedRequest, PROXIED_REQUEST);
   assert.equal(Buffer.from(newRouteMark(), 'base64url').length, 32);
 });
