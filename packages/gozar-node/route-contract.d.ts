@@ -797,12 +797,15 @@ export type RouteStep = {
   check?: { vantage: string };
 };
 
-/** The answer to the current step. `approve: false` declines (and, for a wait step, stops the route). */
-export type RouteAnswer = { stepId: string; stepRevision: string; generation: number } & (
+/** What the person supplied for the shown step. `approve: false` declines (and stops a wait step). */
+export type RouteStepAnswer =
   | { approve: boolean }
   | { value: string }
   | { choice: string }
-  | { secret: string });
+  | { secret: string };
+
+/** The answer and the exact identity of the current step. */
+export type RouteAnswer = { stepId: string; stepRevision: string; generation: number } & RouteStepAnswer;
 
 /** May any route of this app be reachable now. Only 'none' means not. */
 export type RouteExposure = 'none' | 'applying' | 'published' | 'unknown';
@@ -816,7 +819,7 @@ export type RouteSnapshot = {
   intent: 'on' | 'off';
   status: 'off' | 'starting' | 'needs-you' | 'on' | 'down' | 'stopping' | 'cleanup-unconfirmed';
   exposure: RouteExposure;
-  /** The only address to give other programs: verified, inside its proof validity and before its route ends, public HTTPS. */
+  /** The verified address, while its proof and route are valid. Internet and tailnet use HTTPS; a LAN route may use HTTP only if requested. */
   address: null | { url: string; reach: 'internet' | 'tailnet' | 'lan'; canChange: boolean; verifiedAt: string; validUntil: string;
     /** When the route itself ends (a session route's lifetime, UTC ISO-8601), or null for a lasting route or one that does not say. */
     expiresAt: string | null;
@@ -844,6 +847,8 @@ export type ManagedRoute = {
   on(type: 'back', listener: (event: ForwardBack) => void): ForwardUnsubscribe;
   on(type: 'action', listener: (action: ForwardAction) => void): ForwardUnsubscribe;
   on(type: 'halted', listener: (event: ForwardHalted) => void): ForwardUnsubscribe;
+  /** Answer with the step from the snapshot. It is subject to the same current-step checks as the one-argument form. */
+  answer(step: RouteStep, answer: RouteStepAnswer): Promise<RouteSnapshot>;
   /** Acts only on the current step; any other id, revision or generation rejects `step_changed` with `error.step`. */
   answer(answer: RouteAnswer): Promise<RouteSnapshot>;
   /** The person turned it off: remove the route, roll back uncommitted setup. Rejects cleanup_debt if removal is unconfirmed. */

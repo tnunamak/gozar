@@ -1164,12 +1164,18 @@ export class ManagedRun {
   }
 
   /**
-   * route.answer({ stepId, stepRevision, generation, approve | value | choice | secret }): acts only on the
-   * step offered now. Any other id, revision or run generation is refused with step_changed and the current
-   * step, before anything acts. Resolves with the snapshot once the answer is handed to the run.
+   * route.answer(step, answer) and route.answer({ stepId, stepRevision, generation, ...answer }) share
+   * the same current-step checks. Resolves with the snapshot once the answer is handed to the run.
    */
-  answer(input) {
+  answer(input, answer) {
     if (this.closing || this.stopped) return Promise.reject(this.stoppedByUser());
+    if (arguments.length > 1) {
+      if (arguments.length !== 2 || !input || typeof input !== 'object' || Array.isArray(input) ||
+          !answer || typeof answer !== 'object' || Array.isArray(answer) ||
+          ['stepId', 'stepRevision', 'generation'].some(key => Object.hasOwn(answer, key)))
+        return Promise.reject(gozarError('invalid_input', 'answer(step, answer) needs the displayed step and just its answer'));
+      input = { ...answer, stepId: input.id, stepRevision: input.revision, generation: input.generation };
+    }
     if (!input || typeof input !== 'object' || Array.isArray(input))
       return Promise.reject(gozarError('invalid_input', 'answer needs { stepId, stepRevision, generation } and the answer'));
     const current = this.step;
@@ -2043,7 +2049,7 @@ export class ManagedRun {
     return Object.freeze({
       snapshot: () => run.snapshot(),
       on: (type, listener) => run.on(type, listener),
-      answer: input => run.answer(input),
+      answer: (...args) => run.answer(...args),
       stop: () => run.stop(),
       release: options => run.release(options),
     });

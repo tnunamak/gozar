@@ -330,6 +330,25 @@ test('an answer acts only on the step offered now: another id, revision or gener
   await route.stop();
 });
 
+test('answer accepts the displayed step without letting the answer override its identity', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  const { step } = await until(route, snapshot => snapshot.status === 'needs-you');
+  assert.ok(step);
+  for (const stale of [{ id: 'step_old' }, { revision: 'rev_old' }, { generation: step.generation + 1 }]) {
+    const error = await rejects(route.answer({ ...step, ...stale }, { approve: true }), 'step_changed');
+    assert.deepEqual(error.step, step);
+  }
+  await rejects(route.answer({ ...step, generation: step.generation + 1 }, { approve: true, generation: step.generation }), 'invalid_input');
+  await rejects(route.answer(step, { approve: true, value: 'mixed answer' }), 'invalid_input');
+  assert.equal(s.count('expose'), 0, 'only the current explicit answer can act');
+  await route.answer(step, { approve: true });
+  assert.ok(await until(route, snapshot => snapshot.status === 'on'));
+  await rejects(route.answer(step, { approve: true }), 'step_changed');
+  assert.equal(s.count('expose'), 1);
+});
+
 test('a setup that reports complete never leaves the person on a step it would not run', async t => {
   const s = await scripted(t);
   const entry = setupAction({ id: 'entry', step: { purpose: 'authorize' } });

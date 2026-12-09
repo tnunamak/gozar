@@ -2,14 +2,19 @@
 
 ## The experience to ship
 
-The app already owns its loopback listener and UI. Its request handler calls
-`createServiceVerifier()` first, as for [service routes](service-routes.md), so Gozar can prove
-that the published address reaches this app. The installed-package tests import and run
-these consumer lines unchanged:
+The app already owns its loopback listener and UI. Mount `createServiceVerifier()` before
+application routes if you use a durable Tailscale Funnel or Serve route, or your own HTTPS
+address (session or durable): those ways compare the app's challenge over loopback and over
+the published address. A Gozar-owned session or attached route proves through Gozar's own
+gate, so it doesn't need the app verifier. Mount it when leaving the choice to the default
+`forward.start` policy, which can choose a durable route. Neither proof adds authentication
+to your app. See [service routes](service-routes.md) for the verifier contract.
+
+The installed-package tests import and run these consumer lines unchanged:
 
 ```js
 import * as gozar from '@tnunamak/gozar';
-let route = await gozar.forward({ app: 'faravan', port, policy: { accounts: 'existing-only', lifetime: 'prefer-lasting' } });
+let route = await gozar.forward({ app: 'my-app', port, policy: { accounts: 'existing-only', lifetime: 'prefer-lasting' } });
 try {
   while (route.needsAction) route = await route.resume(await ui.show(route.needsAction));
   route.on('change', ({ oldOrigin, newOrigin, at }) => publishSignedAddress(newOrigin, { oldOrigin, at }));
@@ -106,8 +111,8 @@ through their configured factory, and a different scope for `forward`'s managed 
 
 ```js
 import { createGozar } from '@tnunamak/gozar';
-const gozar = createGozar({ forwardHome: '/var/lib/faravan/gozar', secretBackend, identity });
-const route = await gozar.forward({ app: 'faravan', port, onAction: ui.show });
+const gozar = createGozar({ forwardHome: '/var/lib/my-app/gozar', secretBackend, identity });
+const route = await gozar.forward({ app: 'my-app', port, onAction: ui.show });
 ```
 
 `forwardHome` is an absolute path. It moves only `forward`'s managed state; every
@@ -161,13 +166,13 @@ Gozar owns reachability, provider selection and the route lifecycle.
 
 `forward.start` takes the same request as `forward` (without `onAction`) and returns
 the managed route at once, before anything is selected or published. The app renders
-one plain-JSON status object and answers steps by id:
+one plain-JSON status object and answers the exact step it displayed:
 
 ```js
 import * as gozar from '@tnunamak/gozar';
-const route = gozar.forward.start({ app: 'faravan', port, owner: 'faravan', protection: 'sign-in-required' });
+const route = gozar.forward.start({ app: 'my-app', port, owner: 'my-app', protection: 'sign-in-required' });
 route.on('snapshot', snapshot => ui.render(snapshot));
-ui.onAnswer(answer => route.answer(answer));   // { stepId, stepRevision, generation, approve | value | choice | secret }
+ui.onAnswer((step, answer) => route.answer(step, answer));   // e.g. { approve: true } after the person confirms
 ui.onTurnOff(() => route.stop());
 process.on('SIGTERM', () => route.release({ deadlineMs: 5000 }));
 ```
@@ -331,11 +336,11 @@ this computer can open never counts.
 asking anything. The app can show them and start the one the person picks:
 
 ```js
-const ways = await gozar.plan({ app: 'faravan', port, needs: { addressMayChange: false } });
+const ways = await gozar.plan({ app: 'my-app', port, needs: { addressMayChange: false } });
 // [{ id: 'tailscale-funnel:durable', words: { name, description, needs }, facts, steps: 1, asks: ['approve'],
 //    reach: 'internet', addressMayChange: false }, ...]
-const route = gozar.forward.start({ app: 'faravan', port, way: ways[0].id });
-const absent = await gozar.plan.diagnostics({ app: 'faravan', port });   // each way not offered, with its reasons
+const route = gozar.forward.start({ app: 'my-app', port, way: ways[0].id });
+const absent = await gozar.plan.diagnostics({ app: 'my-app', port });   // each way not offered, with its reasons
 ```
 
 `steps` counts what the person does before the way is on; `asks` names the kinds of answer they give.
@@ -346,8 +351,8 @@ its reach and how Gozar checks it before the approval.
 These calls need no running route:
 
 ```js
-const settled = await gozar.settle({ app: 'faravan' });           // finish a stop cut short; starts nothing
-const exposure = await gozar.exposure({ app: 'faravan' });        // from the saved records alone
+const settled = await gozar.settle({ app: 'my-app' });           // finish a stop cut short; starts nothing
+const exposure = await gozar.exposure({ app: 'my-app' });        // from the saved records alone
 const local = gozar.mayTreatAsLocal({ ingress: gozar.ingress(req), exposure });   // true only for 'not-a-route' with 'none'
 ```
 

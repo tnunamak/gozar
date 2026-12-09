@@ -6,30 +6,112 @@ Give a local service an HTTPS address a remote client can reach, or a private ro
 
 **Will it fit your app?** You need Linux or macOS with Node.js 22.13 or newer, a local service on a port you choose, and a client that reaches it over the internet, your tailnet or your LAN. Windows is not supported: every route answers `unsupported`. Gozar adds no authentication to your app.
 
+**When not to use Gozar:** If you only need the one provider you already use,
+its own library may be simpler. Use a different tool on Windows or when you need
+raw TCP or TLS rather than an HTTP service.
+
 ## Use it from an app
 
-Most apps need one call, `forward.start`. It returns the route at once; the app shows the route's snapshot, passes the person's answer to each step back, and turns the route off with `stop()`:
-
-```js
-import * as gozar from '@tnunamak/gozar';
-
-const route = gozar.forward.start({ app: 'my-app', port: 3000 });   // your app already listens on 127.0.0.1:3000
-route.on('snapshot', snapshot => {
-  // snapshot.status: 'starting', 'needs-you', 'on', 'down', 'stopping', 'off' or 'cleanup-unconfirmed'
-  if (snapshot.status === 'on') console.log('Share this address:', snapshot.address.url);
-  if (snapshot.step) showStep(snapshot.step);                         // the one step waiting for the person
-});
-// When the person answers a step (approve the route, give a value, choose an option):
-function onAnswer(step, answer) {                                      // answer: { approve: true } or { approve: true, value } ...
-  return route.answer({ stepId: step.id, stepRevision: step.revision, generation: step.generation, ...answer });
-}
-// The person turns it off: the route is removed and the snapshot says whether removal is confirmed.
-async function turnOff() { return route.stop(); }
-// The app exits but the person wants the route kept: the next forward.start picks it up.
-process.on('SIGTERM', () => route.release({ deadlineMs: 5000 }));
+```sh
+npm install @tnunamak/gozar@^0.6.0
 ```
 
-`showStep` is your interface. A step carries its words, its facts and the kind of answer it takes; render it as it is and do not invent your own approval text. To turn a route off while the app is not running, call `gozar.settle({ app: 'my-app', intent: 'off' })`. [docs/library-ux.md](docs/library-ux.md) describes the snapshot, the steps, `plan()` and `needs` in full.
+`forward.start` returns the route at once. A person must approve the route; a
+restart can reuse an existing approval only while what they approved still
+matches. In a script or dev tool, you are that person. The example uses a fresh
+app name and won't open a route unless you say yes.
+
+Mount `createServiceVerifier()` before your application routes when you use a
+durable Tailscale Funnel or Serve route, or your own HTTPS address (session or
+durable). Gozar-owned session and attached routes prove through Gozar's own gate
+and don't need it. The default selection can choose a durable route, so this
+example mounts it. Gozar adds no authentication.
+
+Save this as `quick-start.mjs` and run it in an interactive terminal. It serves
+only a greeting and answers approval steps; the longer example below also
+handles choices and ordinary values. Neither example collects secrets.
+
+```js
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createInterface } from 'node:readline/promises';
+import { stdin, stdout } from 'node:process';
+import { createServiceVerifier, forward } from '@tnunamak/gozar';
+
+if (!stdin.isTTY || !stdout.isTTY) throw new Error('Run this example in an interactive terminal.');
+const verify = createServiceVerifier();
+const server = createServer((req, res) => {
+  if (!verify(req, res)) res.end('Hello from the local app.\n');
+});
+await new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(0, '127.0.0.1', resolve);
+});
+const terminal = createInterface({ input: stdin, output: stdout });
+const app = `gozar-example-${randomUUID()}`;
+const route = forward.start({ app, port: server.address().port });
+const interrupted = new AbortController();
+let shown = '', reported = '', closing = false, answering = false;
+
+function showStep(step) {
+  for (const word of [step.words.title, step.words.body, step.words.help]) if (word) console.log(word);
+  for (const fact of step.facts) console.log(`${fact.label}: ${fact.known === false ? 'unknown' : fact.value}`);
+}
+
+async function stop() {
+  if (closing) return;
+  closing = true;
+  interrupted.abort();
+  try { await route.stop(); }
+  catch { process.exitCode = 1; }
+  finally {
+    console.log('Cleanup:', route.snapshot().cleanup.state);
+    terminal.close();
+    server.close();
+  }
+}
+terminal.on('SIGINT', stop);
+terminal.on('close', stop);
+process.once('SIGINT', stop);
+async function showSnapshot(snapshot) {
+  const address = snapshot.status === 'on' ? snapshot.address?.url : '';
+  if (address && address !== reported) console.log('Verified address:', address);
+  reported = address;
+  if (closing) return;
+  if (snapshot.error) { console.error(snapshot.error.message); return stop(); }
+  if (answering) return;
+  const step = snapshot.step;
+  const key = step && `${step.id}:${step.revision}:${step.generation}`;
+  if (!step || key === shown) return;
+  shown = key;
+  showStep(step);
+  if (step.kind !== 'approve') {
+    console.log('This short example stops for setup. See examples/forward-start.mjs.');
+    return stop();
+  }
+  answering = true;
+  try {
+    const yes = await terminal.question('Approve this step? [y/N] ', { signal: interrupted.signal });
+    if (!closing) {
+      const approve = /^y(?:es)?$/i.test(yes.trim());
+      await route.answer(step, { approve });
+      if (!approve) await stop();
+    }
+  } catch (error) {
+    if (!closing) { console.error(error.message); await stop(); }
+  } finally {
+    answering = false;
+    if (!closing) void showSnapshot(route.snapshot());
+  }
+}
+route.on('snapshot', showSnapshot);
+```
+
+[Run `examples/forward-start.mjs`](examples/forward-start.mjs) for the terminal
+version with values and choices. Use Ctrl-C to stop it and check the cleanup
+state. To turn off a route while your app isn't running, call
+`gozar.settle({ app, intent: 'off' })`.
+[The library guide](docs/library-ux.md) covers snapshots, steps, `plan()` and `needs`.
 
 The rest of this page also covers the **lower-level route API** (`catalogRoutes`, `expose`, `ensureRoute`, `routeStatus`, `closeRoute`): use it when your app must run each step of the route contract itself. `await gozar.forward(request)` with an `onAction` callback is the **compatibility API** from 0.5; it shares the managed record with `forward.start`.
 
@@ -56,7 +138,7 @@ npx --package=@tnunamak/gozar@0.6.0 gozar --help
 For a project or an embedded integration:
 
 ```sh
-npm install @tnunamak/gozar@0.6.0
+npm install @tnunamak/gozar@^0.6.0
 ```
 
 The ngrok SDK is optional. To use the ngrok HTTPS edge, install it in your app with `npm install @ngrok/ngrok@1.7.0`; without it, Gozar reports the ngrok candidate as needing setup.
@@ -277,14 +359,14 @@ Use `routeStatus` to recheck a route and `closeRoute` (or `gozar stop --port N`)
 
 ### Which versions to accept
 
-This is a test release of the 0.6 line. Pin the exact test release you tested (the version in the install command above): a test release can still change anything it added. Once 0.6.0 is released, depend on `^0.6.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate, route or snapshot already has. New providers and new optional fields ship as 0.N.x releases, so an app with `^0.6.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. Apps that stay on the 0.5 line keep `^0.5.0`. Each 0.N line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
+For the 0.6.0 release, depend on `^0.6.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate, route or snapshot already has. New providers and new optional fields ship as 0.N.x releases, so an app with `^0.6.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. Apps that stay on the 0.5 line keep `^0.5.0`. Each 0.N line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
 
 ## JavaScript API
 
 Install into your Node.js 22.13+ project:
 
 ```sh
-npm install @tnunamak/gozar@0.6.0
+npm install @tnunamak/gozar@^0.6.0
 ```
 
 For a new embedding, use `createGozar({secretBackend?,hostCapabilities?,identity?})`.
