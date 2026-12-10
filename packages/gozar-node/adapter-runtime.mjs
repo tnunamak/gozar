@@ -37,8 +37,10 @@ export function providerPresentation(adapter, properties) {
   for (const key of ['name', 'address', 'summary', 'setup']) {
     human[key] = observeText(text(declared.copy?.human?.[key]) ?? text(wrapped?.copy?.human?.[key]));
   }
-  const person = Object.fromEntries(['title', 'line', 'sentenceName', 'reader']
+  const person = Object.fromEntries(['title', 'sentenceName', 'address', 'cost', 'needs', 'readers']
     .map(key => [key, observeText(text(declared.person?.[key]))]));
+  person.confirm = text(declared.person?.confirm?.title) !== undefined && text(declared.person?.confirm?.body) !== undefined
+    ? known({ title: declared.person.confirm.title, body: declared.person.confirm.body }) : unknown('not-declared');
   const idle = wrapped == null ? declared.idleTimeoutMs : wrapped.idleTimeoutMs;
   const stability = properties?.address?.stability;
   const account = properties?.needsAccount;

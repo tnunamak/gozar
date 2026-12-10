@@ -218,12 +218,14 @@ function unmetRequirements({ requirements: r, usage, definition, properties: p, 
   return unmet;
 }
 
-/** The words a person sees for this way, when its definition gives all four; null otherwise. */
+/** The words a person sees for this way, when its definition gives every one of them; null otherwise. */
 const personWords = definition => {
   const person = definition.person;
-  const words = ['title', 'line', 'sentenceName', 'reader'].map(key => person?.[key]);
-  return words.every(word => typeof word === 'string' && word.trim() !== '')
-    ? { title: words[0], line: words[1], sentenceName: words[2], reader: words[3] } : null;
+  const filled = word => typeof word === 'string' && word.trim() !== '';
+  const keys = ['title', 'sentenceName', 'address', 'cost', 'needs', 'readers'];
+  return keys.every(key => filled(person?.[key])) && filled(person.confirm?.title) && filled(person.confirm?.body)
+    ? { title: person.title, sentenceName: person.sentenceName, address: person.address, cost: person.cost, needs: person.needs,
+      readers: person.readers, confirm: { title: person.confirm.title, body: person.confirm.body } } : null;
 };
 
 // The cost summary is a sentence and usually ends with its own full stop; the description adds exactly one.

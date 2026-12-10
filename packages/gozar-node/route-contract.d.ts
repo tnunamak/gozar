@@ -207,10 +207,13 @@ export type Candidate = {
     /** One static sentence: what a route of the queried usage kind needs on this computer, naming its ports. Shown whether or not setup is ready. */
     needs: string;
     /**
-     * The way in a person's words, or null when its definition gives none: its name, one line on what it costs and needs, its
-     * name inside a sentence, and who can read the traffic. Gozar always sets it; a catalog from elsewhere may leave it out.
+     * The way in a person's words, or null when its definition gives none. `title` names it. `sentenceName` is its name inside a
+     * sentence. `address` says what you get, `cost` what it costs and whether it needs an account, `needs` what must already be on
+     * this computer, and `readers` who can read what passes through. `confirm` is what the first turn-on asks; its `body` starts
+     * with `{app}`, where the app's name goes. Gozar always sets it; a catalog from elsewhere may leave it out.
      */
-    person?: { title: string; line: string; sentenceName: string; reader: string } | null;
+    person?: { title: string; sentenceName: string; address: string; cost: string; needs: string; readers: string;
+      confirm: { title: string; body: string } } | null;
   };
   /** The route owner from the validated adapter definition. Unspecified ownership defaults to Gozar. */
   ownership: RouteView['ownership'];
@@ -722,6 +725,11 @@ export type ForwardRequest = {
   routeId?: string;
   /** What guards the target, shown in the approval and part of it. Default 'unknown'. */
   protection?: RouteProtection;
+  /**
+   * The app's name as a person knows it, such as "DataConnect": 1 to 64 printable characters. It goes where a way's confirmation
+   * says `{app}`. Default 'This app'. It is only shown; it is no part of what an approval covers.
+   */
+  appName?: string;
   /** An existing route of this owner, by exact handle, to take into the managed record (see `forward.start`). */
   adopt?: Handle;
 };
@@ -752,11 +760,14 @@ export type RouteWay = {
   kind: 'durable' | 'session' | 'attached';
   lifetime: 'lasting' | 'session';
   /**
-   * The way in a person's words. `name`: its title (the adapter label when its definition gives no person words). `description`:
-   * one line on what it costs and needs, or null. `needs`: what it needs on this computer. `reader`: who can read the traffic,
-   * as the start of a sentence, or null.
+   * The way in a person's words; show them as they are. `name` is its title (the adapter label when its definition gives no
+   * person words). `address` says what you get, `cost` what it costs and whether it needs an account, `needs` what must already
+   * be on this computer, and `readers` who can read what passes through; each is null when the definition gives no person words.
+   * `confirm` is what to show the first time the way turns on, with the app's name in its body (see `appName`), or null.
+   * `support` is plain technical text, one fact per line: keep it behind a "Copy details for support" button, not on the page.
    */
-  words: { name: string; description: string | null; needs: string | null; reader: string | null };
+  words: { name: string; address: string | null; cost: string | null; needs: string | null; readers: string | null;
+    confirm: { title: string; body: string } | null; support: string };
   facts: { id: string; label: string; value: string | number | boolean | null }[];
   /** How many steps the person takes before it is on; 0 when it is ready and already approved. */
   steps: number;
@@ -771,7 +782,9 @@ export type RouteWay = {
 export type RouteWayAbsence = { way: string | null; provider: string | null; kind: string | null; missing: string[];
   policyChanges: ForwardPolicy | null };
 
-export type RoutePlanRequest = { app: string; port: number; needs?: RouteNeeds; protection?: RouteProtection; owner?: string; policy?: ForwardPolicy };
+export type RoutePlanRequest = { app: string; port: number; needs?: RouteNeeds; protection?: RouteProtection; owner?: string; policy?: ForwardPolicy;
+  /** The app's name as a person knows it; see `ForwardRequest.appName`. Default 'This app'. */
+  appName?: string };
 
 /** One step for the person. `id` is stable across restarts; `revision` changes whenever its content changes. */
 export type RouteStep = {
@@ -782,7 +795,12 @@ export type RouteStep = {
   kind: 'approve' | 'value' | 'secret' | 'choice' | 'open' | 'wait';
   /** Why an approval is asked: null for a setup or wait step. */
   reason: null | 'first-time' | 'changed' | 'library-updated' | 'approval-ended' | 'unknown';
-  words: { title: string | null; body: string | null; help: string | null; field?: string };
+  /**
+   * What to show. For a route approval whose way has its own words, `title` and `body` are that way's confirmation with the app's
+   * name in it, and `help` is null. `support` is plain technical text for a "Copy details for support" button, never the page.
+   * It is set on a route approval and absent on other steps.
+   */
+  words: { title: string | null; body: string | null; help: string | null; field?: string; support?: string | null };
   /**
    * The provider's facts, then, for a setup step, every value the step acts on (`source: 'action'`, ids `action.<field>`): its
    * command (one row, quoted as a shell takes it), programs, connection, listener, permissions, requests, the thing it acts on and
@@ -834,7 +852,7 @@ export type RouteSnapshot = {
     /** When the route itself ends (a session route's lifetime, UTC ISO-8601), or null for a lasting route or one that does not say. */
     expiresAt: string | null;
     check: { vantage: string; streaming: boolean } };
-  way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string; reader: string | null }; provider: ForwardProvider };
+  way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
   step: RouteStep | null;
   progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
   down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'unknown'; retrying: boolean; words: string };

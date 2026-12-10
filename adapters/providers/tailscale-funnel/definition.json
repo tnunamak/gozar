@@ -18,9 +18,15 @@
     },
     "person": {
       "title": "Tailscale · public address",
-      "line": "Free account. Keeps the same address.",
       "sentenceName": "Tailscale",
-      "reader": "Only this computer"
+      "address": "You get a public web address that stays the same.",
+      "cost": "It is free and needs a Tailscale account.",
+      "needs": "Tailscale must already be installed and signed in on this computer, with Funnel allowed for your Tailscale network.",
+      "readers": "Tailscale carries everything that passes through but cannot read it. Only this computer can.",
+      "confirm": {
+        "title": "Turn on a Tailscale public address?",
+        "body": "{app} will get a public web address from Tailscale. It is free and needs a Tailscale account. Tailscale carries everything that passes through but cannot read it. Only this computer can. The address stays the same."
+      }
     },
     "setupCopy": {
       "tailscale-setup": {

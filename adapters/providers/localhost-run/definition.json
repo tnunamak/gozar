@@ -8,9 +8,15 @@
     "needs": "Needs the ssh command on this computer and outbound internet access. No account is needed.",
     "person": {
       "title": "Temporary address",
-      "line": "Free. No account. For a quick test only: pages load slowly, and the address can change or stop working within minutes.",
       "sentenceName": "the temporary address",
-      "reader": "The service that provides the temporary address"
+      "address": "You get a public web address for a quick test. It changes from time to time, and pages load slowly.",
+      "cost": "It is free and needs no account.",
+      "needs": "The ssh command must already be on this computer.",
+      "readers": "localhost.run carries everything that passes through and can read it.",
+      "confirm": {
+        "title": "Turn on a temporary address?",
+        "body": "{app} will get a public web address from localhost.run. It is free and needs no account. localhost.run carries everything that passes through and can read it. The address changes from time to time."
+      }
     },
     "setupCopy": {
       "ssh-install": {

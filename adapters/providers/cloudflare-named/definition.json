@@ -8,9 +8,15 @@
     "needs": "Needs cloudflared with Bash. Managed setup needs a scoped API token and an active Cloudflare zone. Existing-tunnel setup needs its run token, HTTPS origin and matching gate port.",
     "person": {
       "title": "Cloudflare",
-      "line": "Needs a domain you own, set up with Cloudflare.",
       "sentenceName": "Cloudflare",
-      "reader": "Cloudflare"
+      "address": "You get a public web address on a domain you own, and it stays the same.",
+      "cost": "It needs a Cloudflare account. Check your Cloudflare plan for cost.",
+      "needs": "Your domain must already be set up with Cloudflare, and the cloudflared program must be on this computer.",
+      "readers": "Cloudflare carries everything that passes through and can read it.",
+      "confirm": {
+        "title": "Turn on a Cloudflare address?",
+        "body": "{app} will get a public web address on your domain through Cloudflare. It needs a Cloudflare account. Check your Cloudflare plan for cost. Cloudflare carries everything that passes through and can read it. The address stays the same."
+      }
     },
     "setupCopy": {
       "review-listener-setup": {
