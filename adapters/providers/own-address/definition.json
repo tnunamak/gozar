@@ -8,9 +8,15 @@
     "needs": "Needs an HTTPS address that you run yourself and that forwards to this service.",
     "person": {
       "title": "Your own address",
-      "line": "Needs a web address you already use.",
       "sentenceName": "your own address",
-      "reader": "The server behind your address"
+      "address": "You use a web address you already run, so it stays the same.",
+      "cost": "It costs only what you already pay for that address and its server. It needs no new account.",
+      "needs": "A server you run must already send that address on to this computer.",
+      "readers": "The server behind your address may be able to read what passes through.",
+      "confirm": {
+        "title": "Turn on your own address?",
+        "body": "{app} will be reached at the web address you gave. It costs only what you already pay for that address and its server. It needs no new account. The server behind your address may be able to read what passes through. The address stays the same."
+      }
     },
     "setupCopy": {
       "own-address-setup": {

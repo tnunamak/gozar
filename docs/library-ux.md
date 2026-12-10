@@ -188,7 +188,7 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `status` | `'off'`, `'starting'`, `'needs-you'`, `'on'`, `'down'`, `'stopping'` or `'cleanup-unconfirmed'` |
 | `exposure` | Whether any route of this app may be reachable now: `'none'`, `'applying'`, `'published'` or `'unknown'` |
 | `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; the address is not offered past it. It is `null` for a lasting route or one that does not say |
-| `way` | The provider and route kind in use, or `null`. `way.words.name` names it for a person; `way.words.reader` says who can read the traffic, as the start of a sentence, or is `null` |
+| `way` | The provider and route kind in use, or `null`. `way.words.name` names it for a person |
 | `step` | The one step waiting for the person, or `null` |
 | `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |
 | `down` | Since when the route is down, whether Gozar is still retrying, and words to show |
@@ -293,6 +293,12 @@ needs, the host and port it connects to, the address it listens on, the permissi
 it acts on and what it changes on this computer. Its `link` is the page it opens and its `options` the values on
 offer. These are exactly the values its approval covers, so the person approves what runs and nothing else.
 
+For a route approval whose way has its own words, `words.title` and `words.body` are that way's confirmation, with the
+app's name in the body (see `appName` under Ways), and `words.help` is `null`. Show them as they are. `words.support` is
+plain technical text, one fact per line: keep it behind a "Copy details for support" button, not on the page. It is set
+on a route approval. A way whose definition gives no words of its own keeps its technical title, body and help, and
+`support` holds the same technical text.
+
 A route approval also carries `disclosures`, typed for an app to show: `reach`, `transport`, `tlsEndsAt` (where TLS
 ends: `'endpoint'`, `'provider'` or `'unknown'`), `readers` (`provider`: whether the provider can read the traffic,
 `null` when unknown; `others`; `metadata`), `cost` and `address` (`canChange` is false only for a stable address). They
@@ -337,11 +343,33 @@ asking anything. The app can show them and start the one the person picks:
 
 ```js
 const ways = await gozar.plan({ app: 'my-app', port, needs: { addressMayChange: false } });
-// [{ id: 'tailscale-funnel:durable', words: { name, description, needs, reader }, facts, steps: 1, asks: ['approve'],
-//    reach: 'internet', addressMayChange: false }, ...]
+// [{ id: 'tailscale-funnel:durable', words: { name, address, cost, needs, readers, confirm, support }, facts, steps: 1,
+//    asks: ['approve'], reach: 'internet', addressMayChange: false }, ...]
 const route = gozar.forward.start({ app: 'my-app', port, way: ways[0].id });
 const absent = await gozar.plan.diagnostics({ app: 'my-app', port });   // each way not offered, with its reasons
 ```
+
+Each provider is listed once, as its recommended way: a lasting way that is ready before a session way, a way that needs
+setup after one that is ready. `words` is what to show for the way, as written:
+
+| Word | Says |
+|---|---|
+| `name` | The way's name |
+| `address` | What you get |
+| `cost` | What it costs, and whether it needs an account |
+| `needs` | What must already be on this computer |
+| `readers` | Who can read what passes through |
+| `confirm` | `{ title, body }`: what to show the first time the way turns on; the app's name is in the body |
+| `support` | Plain technical text, one fact per line, for a "Copy details for support" button |
+
+`address`, `cost`, `needs`, `readers` and `confirm` are `null` for a way whose definition gives no such words;
+`name` is then its label. `plan` and `forward.start` take `appName`, the app's name as a person knows it: 1 to 64
+characters that are letters, marks, digits, punctuation, symbols, spaces, or the zero-width joiner and non-joiner
+that join emoji and some scripts (default `'This app'`; line breaks, tabs and other control or format characters are
+refused with `invalid_input`). It replaces `{app}` in the confirmation. `appName` and `support` are only shown and are
+no part of what an approval covers. For a way whose definition declares `operationalRevision` (every built-in way),
+rewording its words keeps the person's approval. A custom way without one is bound to the whole set of ways it is loaded with, so
+changing the words of any of them asks the person to approve that custom way again.
 
 `steps` counts what the person does before the way is on; `asks` names the kinds of answer they give.
 A chosen `way` is the only one used. An address the person runs themselves is listed as a way and used

@@ -219,67 +219,127 @@ test('admitted wrapper gates each supported kind without changing inventory pres
  }
 });
 
-// The approved ways table from the R28 wording review.
+// The approved ways table: the four sentences of each way and its first turn-on confirmation. `{app}` is where the app's name goes.
 const approvedWayCopy = {
  "localhost-run": {
   "title": "Temporary address",
-  "line": "Free. No account. For a quick test only: pages load slowly, and the address can change or stop working within minutes.",
   "sentenceName": "the temporary address",
-  "reader": "The service that provides the temporary address"
+  "address": "You get a public web address for a quick test. It changes from time to time, and pages load slowly.",
+  "cost": "It is free and needs no account.",
+  "needs": "The ssh command must already be on this computer.",
+  "readers": "localhost.run carries everything that passes through and can read it.",
+  "confirm": {
+   "title": "Turn on a temporary address?",
+   "body": "{app} will get a public web address from localhost.run. It is free and needs no account. localhost.run carries everything that passes through and can read it. The address changes from time to time."
+  }
  },
  "tailscale-funnel": {
   "title": "Tailscale · public address",
-  "line": "Free account. Keeps the same address.",
   "sentenceName": "Tailscale",
-  "reader": "Only this computer"
+  "address": "You get a public web address that stays the same.",
+  "cost": "It is free and needs a Tailscale account.",
+  "needs": "Tailscale must already be installed and signed in on this computer, with Funnel allowed for your Tailscale network.",
+  "readers": "Tailscale carries everything that passes through but cannot read it. Only this computer can.",
+  "confirm": {
+   "title": "Turn on a Tailscale public address?",
+   "body": "{app} will get a public web address from Tailscale. It is free and needs a Tailscale account. Tailscale carries everything that passes through but cannot read it. Only this computer can. The address stays the same."
+  }
  },
  "own-address": {
   "title": "Your own address",
-  "line": "Needs a web address you already use.",
   "sentenceName": "your own address",
-  "reader": "The server behind your address"
+  "address": "You use a web address you already run, so it stays the same.",
+  "cost": "It costs only what you already pay for that address and its server. It needs no new account.",
+  "needs": "A server you run must already send that address on to this computer.",
+  "readers": "The server behind your address may be able to read what passes through.",
+  "confirm": {
+   "title": "Turn on your own address?",
+   "body": "{app} will be reached at the web address you gave. It costs only what you already pay for that address and its server. It needs no new account. The server behind your address may be able to read what passes through. The address stays the same."
+  }
  },
  "cloudflare-named": {
   "title": "Cloudflare",
-  "line": "Needs a domain you own, set up with Cloudflare.",
   "sentenceName": "Cloudflare",
-  "reader": "Cloudflare"
+  "address": "You get a public web address on a domain you own, and it stays the same.",
+  "cost": "It needs a Cloudflare account. Check your Cloudflare plan for cost.",
+  "needs": "Your domain must already be set up with Cloudflare, and the cloudflared program must be on this computer.",
+  "readers": "Cloudflare carries everything that passes through and can read it.",
+  "confirm": {
+   "title": "Turn on a Cloudflare address?",
+   "body": "{app} will get a public web address on your domain through Cloudflare. It needs a Cloudflare account. Check your Cloudflare plan for cost. Cloudflare carries everything that passes through and can read it. The address stays the same."
+  }
  },
  "ngrok-https-edge": {
   "title": "ngrok",
-  "line": "Needs an ngrok account. Check your plan for cost. ngrok shows its own warning page before your sign-in page.",
   "sentenceName": "ngrok",
-  "reader": "ngrok"
+  "address": "You get a public web address from ngrok that stays the same. On a free ngrok plan, ngrok may show its own warning page before your sign-in page.",
+  "cost": "It needs an ngrok account. Check your ngrok plan for cost.",
+  "needs": "This app must include ngrok's add-on, or be able to install it. You paste your ngrok token when asked.",
+  "readers": "ngrok carries everything that passes through and can read it.",
+  "confirm": {
+   "title": "Turn on an ngrok address?",
+   "body": "{app} will get a public web address from ngrok. It needs an ngrok account. Check your ngrok plan for cost. ngrok carries everything that passes through and can read it. The address stays the same."
+  }
  },
  "tunnl-gg": {
   "title": "tunnl.gg",
-  "line": "Free. Needs a free tunnl.gg account. Keeps the same address.",
   "sentenceName": "tunnl.gg",
-  "reader": "tunnl.gg"
+  "address": "You get a public web address that stays the same.",
+  "cost": "It is free and needs a free tunnl.gg account.",
+  "needs": "The ssh command must already be on this computer.",
+  "readers": "tunnl.gg carries everything that passes through and can read it.",
+  "confirm": {
+   "title": "Turn on a tunnl.gg address?",
+   "body": "{app} will get a public web address from tunnl.gg. It is free and needs a free tunnl.gg account. tunnl.gg carries everything that passes through and can read it. The address stays the same."
+  }
  },
  "tailscale-private": {
   "title": "Tailscale · your Tailscale network",
-  "line": "Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
   "sentenceName": "Tailscale",
-  "reader": "Only this computer"
+  "address": "You get an address that works only on devices in your Tailscale network, and it stays the same.",
+  "cost": "It needs a Tailscale account. Check your Tailscale plan for cost.",
+  "needs": "Tailscale must already be installed and signed in on this computer.",
+  "readers": "Only this computer can read what passes through. Anyone your Tailscale network allows can connect, and on a shared network that can include other people.",
+  "confirm": {
+   "title": "Turn on an address on your Tailscale network?",
+   "body": "{app} will get an address on your Tailscale network. It needs a Tailscale account. Check your Tailscale plan for cost. Only this computer can read what passes through. Anyone your Tailscale network allows can connect, and on a shared network that can include other people. The address stays the same."
+  }
  },
  "lan": {
   "title": "Your local network only",
-  "line": "Free. Your phone and computer need the same local network.",
   "sentenceName": "your local network",
-  "reader": "Anyone on your local network"
+  "address": "You get an address that works only on this local network. It can change from time to time.",
+  "cost": "It is free and needs no account.",
+  "needs": "Your phone and this computer must be on the same local network.",
+  "readers": "The connection is not encrypted, so anyone on your local network can read what passes through.",
+  "confirm": {
+   "title": "Turn on an address on your local network?",
+   "body": "{app} will get an address on your local network. It is free and needs no account. The connection is not encrypted, so anyone on your local network can read what passes through. The address can change from time to time."
+  }
  },
  "ngrok-tls-passthrough": {
   "title": "ngrok encrypted web address",
-  "line": "Needs an ngrok account. Check your plan for cost. The connection stays encrypted until it reaches this computer.",
   "sentenceName": "ngrok",
-  "reader": "ngrok"
+  "address": "You get a public web address from ngrok that stays the same.",
+  "cost": "It needs an ngrok account with a reserved domain. Check your ngrok plan for cost.",
+  "needs": "The ngrok add-on and the openssl program must already be on this computer.",
+  "readers": "ngrok carries everything that passes through but cannot read it. Only this computer can.",
+  "confirm": {
+   "title": "Turn on an ngrok encrypted address?",
+   "body": "{app} will get a public web address from ngrok. It needs an ngrok account with a reserved domain. Check your ngrok plan for cost. ngrok carries everything that passes through but cannot read it. Only this computer can. The address stays the same."
+  }
  },
  "ngrok-tcp-passthrough": {
   "title": "ngrok network address",
-  "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. Whether the connection stays encrypted on the way is not known.",
   "sentenceName": "ngrok",
-  "reader": "ngrok, if the connection is not encrypted"
+  "address": "You get a network address from ngrok without a name. It can change.",
+  "cost": "It needs an ngrok account. Check your ngrok plan for cost.",
+  "needs": "The ngrok add-on must already be on this computer.",
+  "readers": "If the connection is not encrypted, ngrok can read what passes through.",
+  "confirm": {
+   "title": "Turn on an ngrok network address?",
+   "body": "{app} will get a network address from ngrok. It needs an ngrok account. Check your ngrok plan for cost. If the connection is not encrypted, ngrok can read what passes through. The address can change."
+  }
  }
 };
 
@@ -288,6 +348,7 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
  t.after(()=>rm(home,{recursive:true,force:true}));
  const adapters=await loadAdapters();
  const forbidden=/\b(?:gozar|hosts?|listeners?|digests?|nodes?|tailnets?|agent credentials?)\b/i;
+ const plainWords=/gozar|ephemeral|reach not established|payload|owner-managed proxy|known-hosts|127\.0\.0\.1|\bport\b|\b\d{2,5}\b/i;
  const checkPerson = (person, where) => {
   assert.ok(person?.title?.trim(), where);
   for(const field of ['obtainHelp','fieldLabel']) {
@@ -302,12 +363,22 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
  for(const row of providers) {
   // "Free" is a claim about cost, so it needs a cost the way declares as free; an unknown cost says so.
   const cost=adapters.find(adapter=>adapter.id===row.providerId).definition.capabilities.cost.kind;
-  if(/\bfree\b/i.test(row.person.line.value)) assert.equal(cost,'free',row.providerId+' says free');
-  for(const field of ['title','line','sentenceName','reader']) {
-   assert.equal(row.person?.[field]?.known,true,row.providerId+' '+field);
-   assert.ok(row.person[field].value.trim());
-   assert.doesNotMatch(row.person[field].value,forbidden,row.providerId+' '+field);
+  const person=row.person;
+  if(/\bfree\b/i.test(person.cost.value)) assert.equal(cost,'free',row.providerId+' says free');
+  for(const field of ['title','sentenceName','address','cost','needs','readers','confirm']) {
+   assert.equal(person[field]?.known,true,row.providerId+' '+field);
   }
+  const confirm=person.confirm.value;
+  const shown=[person.title,person.sentenceName,person.address,person.cost,person.needs,person.readers]
+   .map(item=>item.value).concat(confirm.title,confirm.body.replaceAll('{app}',()=>'DataConnect'));
+  for(const text of shown) {
+   assert.ok(text.trim(),row.providerId);
+   assert.doesNotMatch(text,forbidden,row.providerId+' '+text);
+   assert.doesNotMatch(text,plainWords,row.providerId+' '+text);
+  }
+  assert.ok(confirm.body.startsWith('{app}'),row.providerId+' confirm starts with the app name');
+  assert.ok(confirm.body.includes(person.cost.value),row.providerId+' confirm says the cost sentence');
+  assert.ok(confirm.body.includes(person.readers.value),row.providerId+' confirm says the readers sentence');
   assert.equal(row.offered.known,true,row.providerId);
   if(!row.offered.value) {
    assert.ok(row.offered.reason);
@@ -338,4 +409,17 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
  assert.equal(domain.valuePlaceholder,'your-name.ngrok-free.dev');
  assert.equal(domain.obtainUrl,'https://dashboard.ngrok.com/domains');
  assert.match(domain.person.obtainHelp,/claim your free address/);
+});
+
+test('a definition with the 0.6 person block still loads and gives no person words; blank new words are refused', async () => {
+  const { definitionErrors, providerPresentation } = await import('../../packages/gozar-node/adapter-runtime.mjs');
+  const { adapter: lan } = JSON.parse(await readFile(new URL('../../adapters/providers/lan/definition.json', import.meta.url), 'utf8'));
+  assert.deepEqual(definitionErrors(lan), []);
+  const older = { ...lan, person: { title: 'Local network', line: 'Works on this network.', sentenceName: 'your network', reader: 'No one else' } };
+  assert.deepEqual(definitionErrors(older), [], 'the 0.6 shape is accepted');
+  const shown = providerPresentation({ definition: older, operationalDefinition: null }, lan.capabilities).person;
+  for (const key of ['address', 'cost', 'needs', 'readers', 'confirm']) assert.equal(shown[key].known, false, key);
+  assert.notDeepEqual(definitionErrors({ ...lan, person: { ...lan.person, address: '  ' } }), [], 'a blank sentence');
+  assert.notDeepEqual(definitionErrors({ ...lan, person: { ...lan.person, confirm: { title: 'Turn on?', body: '' } } }), [], 'a blank confirmation');
+  assert.notDeepEqual(definitionErrors({ ...lan, person: { ...older.person, address: 'mixed' } }), [], 'the two shapes do not mix');
 });

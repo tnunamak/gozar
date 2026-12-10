@@ -54,12 +54,13 @@ test('a registry revision that changes only words keeps every retained route app
   const after = await revision(t, async adapters => {
     // A fact label, the person words, the setup words and a sentence inside a provider module: all words, none operational.
     await editJson(join(adapters, 'providers/lan/definition.json'), data => {
-      data.adapter.person.line = 'Reworded: ' + data.adapter.person.line;
+      data.adapter.person.address = 'Reworded: ' + data.adapter.person.address;
+      data.adapter.person.confirm.body = 'Reworded: ' + data.adapter.person.confirm.body;
       data.adapter.setupCopy['lan-setup'].person.title = 'Reworded: ' + data.adapter.setupCopy['lan-setup'].person.title;
       for (const fact of data.adapter.facts ?? []) fact.label = 'Reworded: ' + fact.label;
     });
     await edit(join(adapters, 'providers/lan/index.mjs'), text => text.replace("'Choose a local network interface'", "'Pick a local network interface'"));
-    await editJson(join(adapters, 'providers/tailscale-funnel/definition.json'), data => { data.adapter.person.reader = 'Reworded'; data.adapter.needs = 'Reworded. ' + data.adapter.needs; });
+    await editJson(join(adapters, 'providers/tailscale-funnel/definition.json'), data => { data.adapter.person.readers = 'Reworded'; data.adapter.needs = 'Reworded. ' + data.adapter.needs; });
   });
   assert.notEqual(after.registryId, before.registryId, 'the full registry identity moved');
   assert.deepEqual(differing(digests(before), digests(after)), []);

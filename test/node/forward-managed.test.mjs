@@ -1140,24 +1140,124 @@ test('plan lists the ways recommended first, changes nothing, and gives absent w
   await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, way: 'quick-trial:session' }), { code: 'invalid_input' });
 });
 
+// The words a way's definition gives a person (the shape of definition.json's adapter.person).
+const PERSON = {
+  title: 'Temporary address', sentenceName: 'the temporary address',
+  address: 'You get a public web address for a quick test.', cost: 'It is free and needs no account.',
+  needs: 'The ssh command must already be on this computer.', readers: 'The relay carries everything that passes through and can read it.',
+  confirm: { title: 'Turn on a temporary address?',
+    body: '{app} will get a public web address. It is free and needs no account. The relay carries everything that passes through and can read it.' },
+};
+
 test('plan and the route name a way in the words its definition gives a person, and in its label when it gives none', async t => {
   const s = await scripted(t);
-  const person = { title: 'Temporary address', line: 'Free. For a quick test only.', sentenceName: 'the temporary address',
-    reader: 'The service that provides the temporary address' };
-  s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person }, { providerId: 'steady-name', rank: 2, stability: 'stable' }]);
-  const ways = await s.engine().plan({ app: 'faravan', port: s.port });
+  s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }, { providerId: 'steady-name', rank: 2, stability: 'stable' }]);
+  const ways = await s.engine().plan({ app: 'faravan', port: s.port, appName: 'DataConnect' });
+  const support = id => ['Fixture ' + id + ' (' + id + ':session)', 'Needs: Fixture prerequisites.', 'Cost: Fixture cost.', 'Address stability: ' +
+    (id === 'quick-trial' ? 'ephemeral' : 'stable'), 'Address scope: fixture', 'The provider can read the traffic: yes',
+    'Others who can read the traffic: fixture edge', 'Who sees the connection details: none listed', 'Disclosure: Fixture disclosure disc-1.'].join('\n');
   assert.deepEqual(ways.map(way => way.words), [
-    { name: 'Temporary address', description: 'Free. For a quick test only.', needs: 'Fixture prerequisites.',
-      reader: 'The service that provides the temporary address' },
-    { name: 'Fixture steady-name', description: null, needs: 'Fixture prerequisites.', reader: null },
+    { name: 'Temporary address', address: PERSON.address, cost: PERSON.cost, needs: PERSON.needs, readers: PERSON.readers,
+      confirm: { title: PERSON.confirm.title, body: PERSON.confirm.body.replace('{app}', 'DataConnect') }, support: support('quick-trial') },
+    { name: 'Fixture steady-name', address: null, cost: null, needs: null, readers: null, confirm: null, support: support('steady-name') },
   ]);
+  const unnamed = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.match(unnamed[0].words.confirm.body, /^This app will get a public web address\./, 'the default app name');
   const route = s.start({ way: 'quick-trial:session' });
   invariant(route, s.clock);
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   const on = await until(route, x => x.status === 'on' || x.status === 'off', 5000);
   assert.equal(on?.status, 'on', JSON.stringify(route.snapshot()));
-  assert.deepEqual(on.way.words, { name: 'Temporary address', reader: 'The service that provides the temporary address' });
+  assert.deepEqual(on.way.words, { name: 'Temporary address' });
   await route.stop();
+});
+
+test('appName is the app as a person knows it: 1..64 printable characters, shown as typed', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }]);
+  for (const appName of ['', ' ', '   ', 'x'.repeat(65), 'two\nlines', 'tab\there', 'bell\u0007', 'right\u202Eleft', 'mark\u200F', '\u200D', '\u200C \u200D', 7, null, {}]) {
+    assert.throws(() => s.start({ appName }), { code: 'invalid_input', message: /appName/ }, JSON.stringify(appName));
+    await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, appName }), { code: 'invalid_input', message: /appName/ }, JSON.stringify(appName));
+  }
+  for (const appName of ['x', 'x'.repeat(64), 'Data$&Connect', "It's $1 $' $\` $$", 'Données ✓', '\u{1F469}\u200D\u{1F4BB} Studio'])
+    assert.equal((await s.engine().plan({ app: 'faravan', port: s.port, appName }))[0].words.confirm.body.split(' will get')[0], appName, appName);
+});
+
+test('the approval step shows the way\'s confirmation, with the app named and the technical text kept for support', async t => {
+  const s = await scripted(t);
+  s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }]);
+  const route = s.start({ appName: 'Data$&Connect' });
+  invariant(route, s.clock);
+  const asked = (await until(route, x => x.status === 'needs-you')).step;
+  const technical = ['Publish faravan at a public HTTPS address through Fixture quick-trial',
+    'The route reaches public internet clients over HTTPS and lasts for this managed session.', 'Fixture disclosure disc-1.',
+    'Sends to: 127.0.0.1:' + s.port].join('\n');
+  assert.deepEqual(asked.words, { title: PERSON.confirm.title, body: PERSON.confirm.body.replace('{app}', () => 'Data$&Connect'), help: null, support: technical });
+  assert.equal(asked.words.body.startsWith('Data$&Connect will get'), true);
+  await route.stop();
+
+  // A way whose definition gives no person words keeps the technical title, body and help; support is the same text.
+  s.w.rows = rowsOf(s, [{ providerId: 'steady-name', rank: 1, stability: 'stable' }]);
+  const plain = s.start({ appName: 'Data$&Connect' });
+  const step = (await until(plain, x => x.status === 'needs-you')).step;
+  assert.deepEqual(step.words, { title: 'Publish faravan at a public HTTPS address through Fixture steady-name',
+    body: 'Fixture disclosure disc-1.',
+    help: 'The route reaches public internet clients over HTTPS and lasts for this managed session.',
+    support: ['Publish faravan at a public HTTPS address through Fixture steady-name',
+      'The route reaches public internet clients over HTTPS and lasts for this managed session.', 'Fixture disclosure disc-1.',
+      'Sends to: 127.0.0.1:' + s.port].join('\n') });
+  await plain.stop();
+});
+
+test('a saved approval survives a change of words only, and does not survive a change of what it covers', async t => {
+  const s = await scripted(t);
+  const reworded = { ...PERSON, title: 'A quick address', address: 'Reworded.', cost: 'Reworded cost.', readers: 'Reworded readers.',
+    confirm: { title: 'Reworded?', body: '{app} reworded.' } };
+  const publish = async (row, request) => {
+    s.w.rows = rowsOf(s, [row]);
+    const route = s.start(request);
+    const seen = await until(route, x => x.status === 'needs-you' || x.status === 'on');
+    const asked = seen.step ?? null;
+    if (asked) await route.answer(answerOf(asked));
+    await until(route, x => x.status === 'on');
+    await route.stop();
+    return asked;
+  };
+  const row = { providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON };
+  assert.equal((await publish(row))?.reason, 'first-time', 'seeded: the first turn-on asks');
+  const [before] = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.equal(before.steps, 0, 'plan counts the saved approval');
+  // Only the words change: the way's title, its four sentences, its confirmation, the app's name and the label.
+  s.w.rows = rowsOf(s, [{ ...row, person: reworded, label: 'Fixture renamed' }]);
+  const [after] = await s.engine().plan({ app: 'faravan', port: s.port, appName: 'Another App' });
+  assert.deepEqual([after.words.name, after.steps], ['A quick address', 0], 'plan still counts it approved');
+  const asked = await publish({ ...row, person: reworded, label: 'Fixture renamed' }, { appName: 'Another App' });
+  assert.equal(asked, null, 'no new approval prompt');
+  assert.equal((await publish({ ...row, person: null })), null, 'nor when the way gives no words at all');
+  // A consent fact changes (the address may no longer change, a disclosed fact): the person is asked again.
+  const changed = await publish({ ...row, person: reworded, stability: 'stable' });
+  assert.equal(changed?.reason, 'changed');
+  assert.deepEqual([changed.words.title, changed.words.body], ['Reworded?', 'This app reworded.']);
+});
+
+test('plan lists each provider once, its recommended way, and own-address is durable by default and a session under a session policy', async t => {
+  const s = await scripted(t);
+  const own = kind => ({ providerId: 'own-address', kind, ownership: 'external-owned', needsAccount: null, vantage: 'this-device', stability: 'stable', person: PERSON });
+  s.w.rows = rowsOf(s, [own('session'), own('durable'), { providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }]);
+  const ids = async request => (await s.engine().plan({ app: 'faravan', port: s.port, ...request })).map(way => way.id);
+  assert.deepEqual(await ids({}), ['own-address:durable', 'quick-trial:session']);
+  assert.deepEqual(await ids({ policy: { lifetime: 'session' } }), ['own-address:session', 'quick-trial:session']);
+  assert.deepEqual(await ids({ policy: { lifetime: 'lasting' } }), ['own-address:durable']);
+  // A durable way that needs setup does not outrank a session way that is ready: the kept way is the recommended one.
+  s.w.rows = rowsOf(s, [{ providerId: 'both', kind: 'durable', rank: 1, stability: 'stable', action: setupAction({ id: 'sign-in', step: { purpose: 'authorize' } }) },
+    { providerId: 'both', kind: 'session', rank: 1, stability: 'stable' }]);
+  const [kept, ...rest] = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.deepEqual([kept.id, kept.steps, rest.length], ['both:session', 1, 0]);
+  // The ready durable way is the kept one when both are usable.
+  s.w.rows = rowsOf(s, [{ providerId: 'both', kind: 'session', rank: 1, stability: 'stable' }, { providerId: 'both', kind: 'durable', rank: 2, stability: 'stable' }]);
+  assert.deepEqual(await ids({}), ['both:durable']);
+  // The absent ways are not deduped away: diagnostics still says why each is out.
+  assert.ok(Array.isArray(await s.engine().plan.diagnostics({ app: 'faravan', port: s.port })));
 });
 
 test('an app that needs an address that does not change never gets one that may change', async t => {

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- **Four plain sentences for each way.** In `plan()`, a way's `words` are `{ name, address, cost, needs, readers, confirm, support }`. `address` says what you get, `cost` what it costs and whether it needs an account, `needs` what must already be on this computer, and `readers` who can read what passes through. They come from the way's own definition, so every app shows the same words. They are `null` for a way whose definition gives none; `name` is then its label.
+- **A plain confirmation the first time a way turns on.** `words.confirm` is `{ title, body }`. The approval step shows the same words: `words.title` and `words.body` are the confirmation, `words.help` is `null`.
+- **Details for support.** `words.support` is plain technical text, one fact per line, on each way from `plan()` and on each route approval step. An app can keep it behind a "Copy details for support" button.
+- **`appName` on `plan()` and `forward.start()`.** The app's name as a person knows it: 1 to 64 letters, marks, digits, punctuation, symbols, spaces, or zero-width joiners (so a name may hold an emoji), default `'This app'`. It goes where a confirmation says `{app}`. Line breaks, tabs and other control or format characters are refused with `invalid_input`.
+- **Provider inventory carries the new words.** `listProviders` gives `person.address`, `person.cost`, `person.needs`, `person.readers` and `person.confirm` for each way, as observations.
+
+### Changed
+
+- **Each way is listed once.** `plan()` lists a provider as one way, its recommended one: a lasting way that is ready comes before a session way, and a way that needs setup comes after a ready one. An address the person runs is no longer listed twice.
+- **The words of a way's definition.** `adapter.person` is `{ title, sentenceName, address, cost, needs, readers, confirm: { title, body } }`. `display.person` on a catalog candidate has the same shape. The route snapshot's `way.words` is `{ name }`.
+- **The approval step's words.** For a way with its own words, `words.title` and `words.body` are its confirmation. For a way without them, the title, body and help are unchanged. What an approval covers is unchanged, so saved approvals of the built-in ways stay valid. A custom way without `operationalRevision` is bound to the whole set of ways it is loaded with, as before, so new words in that set ask once again.
+- **An older custom definition still loads.** A definition with the 0.6 `person` block (`title`, `line`, `sentenceName`, `reader`) is accepted; it gives no person words, so the way shows its technical words. Blank words in the new block are refused.
+
 ## 0.6.1
 
 ### Added
