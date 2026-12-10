@@ -102,8 +102,10 @@ const EVENTS = ['change', 'down', 'back', 'action', 'halted'];
 const MANAGED_EVENTS = [...EVENTS, 'snapshot'];
 const PROTECTIONS = ['sign-in-required', 'open', 'unknown'];
 const OWNER = /^[\x21-\x7e]{1,256}$/;
-// The app's name as a person knows it: 1..64 printable characters (letters, marks, digits, punctuation, symbols and spaces).
-const APP_NAME = /^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]{1,64}$/u;
+// The app's name as a person knows it: 1..64 characters that are letters, marks, digits, punctuation, symbols, spaces,
+// or the zero-width joiner and non-joiner that join emoji and some scripts. Line breaks, tabs, other control and
+// format characters (direction marks among them) are refused.
+const APP_NAME = /^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}\u200C\u200D]{1,64}$/u;
 const DEFAULT_APP_NAME = 'This app';
 const WAIT_POLL_MS = 1000;
 const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits

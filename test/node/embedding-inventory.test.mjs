@@ -272,9 +272,9 @@ const approvedWayCopy = {
  "ngrok-https-edge": {
   "title": "ngrok",
   "sentenceName": "ngrok",
-  "address": "You get a public web address from ngrok that stays the same. ngrok shows its own warning page before your sign-in page.",
+  "address": "You get a public web address from ngrok that stays the same. On a free ngrok plan, ngrok may show its own warning page before your sign-in page.",
   "cost": "It needs an ngrok account. Check your ngrok plan for cost.",
-  "needs": "Nothing else must be on this computer. You paste your ngrok token when asked.",
+  "needs": "This app must include ngrok's add-on, or be able to install it. You paste your ngrok token when asked.",
   "readers": "ngrok carries everything that passes through and can read it.",
   "confirm": {
    "title": "Turn on an ngrok address?",
@@ -409,4 +409,17 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
  assert.equal(domain.valuePlaceholder,'your-name.ngrok-free.dev');
  assert.equal(domain.obtainUrl,'https://dashboard.ngrok.com/domains');
  assert.match(domain.person.obtainHelp,/claim your free address/);
+});
+
+test('a definition with the 0.6 person block still loads and gives no person words; blank new words are refused', async () => {
+  const { definitionErrors, providerPresentation } = await import('../../packages/gozar-node/adapter-runtime.mjs');
+  const { adapter: lan } = JSON.parse(await readFile(new URL('../../adapters/providers/lan/definition.json', import.meta.url), 'utf8'));
+  assert.deepEqual(definitionErrors(lan), []);
+  const older = { ...lan, person: { title: 'Local network', line: 'Works on this network.', sentenceName: 'your network', reader: 'No one else' } };
+  assert.deepEqual(definitionErrors(older), [], 'the 0.6 shape is accepted');
+  const shown = providerPresentation({ definition: older, operationalDefinition: null }, lan.capabilities).person;
+  for (const key of ['address', 'cost', 'needs', 'readers', 'confirm']) assert.equal(shown[key].known, false, key);
+  assert.notDeepEqual(definitionErrors({ ...lan, person: { ...lan.person, address: '  ' } }), [], 'a blank sentence');
+  assert.notDeepEqual(definitionErrors({ ...lan, person: { ...lan.person, confirm: { title: 'Turn on?', body: '' } } }), [], 'a blank confirmation');
+  assert.notDeepEqual(definitionErrors({ ...lan, person: { ...older.person, address: 'mixed' } }), [], 'the two shapes do not mix');
 });

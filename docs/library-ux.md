@@ -363,10 +363,13 @@ setup after one that is ready. `words` is what to show for the way, as written:
 | `support` | Plain technical text, one fact per line, for a "Copy details for support" button |
 
 `address`, `cost`, `needs`, `readers` and `confirm` are `null` for a way whose definition gives no such words;
-`name` is then its label. `plan` and `forward.start` take `appName`, the app's name as a person knows it (1 to 64
-printable characters, default `'This app'`; anything else is refused with `invalid_input`). It replaces `{app}` in the
-confirmation. It is only shown: it and `support` are no part of what an approval covers, so rewording any of these
-words never asks the person to approve again.
+`name` is then its label. `plan` and `forward.start` take `appName`, the app's name as a person knows it: 1 to 64
+characters that are letters, marks, digits, punctuation, symbols, spaces, or the zero-width joiner and non-joiner
+that join emoji and some scripts (default `'This app'`; line breaks, tabs and other control or format characters are
+refused with `invalid_input`). It replaces `{app}` in the confirmation. `appName` and `support` are only shown and are
+no part of what an approval covers. For a way whose definition declares `operationalRevision` (every built-in way),
+rewording its words keeps the person's approval. A custom way without one is bound to its whole definition, so
+changing any of its words asks the person to approve again.
 
 `steps` counts what the person does before the way is on; `asks` names the kinds of answer they give.
 A chosen `way` is the only one used. An address the person runs themselves is listed as a way and used

@@ -36,26 +36,42 @@
           "type": "string"
         },
         "person": {
-          "type": "object",
-          "required": ["title", "sentenceName", "address", "cost", "needs", "readers", "confirm"],
-          "properties": {
-            "title": { "type": "string" },
-            "sentenceName": { "type": "string" },
-            "address": { "type": "string" },
-            "cost": { "type": "string" },
-            "needs": { "type": "string" },
-            "readers": { "type": "string" },
-            "confirm": {
+          "description": "The way in a person's words. The 0.6 shape (title, line, sentenceName, reader) is still accepted so an older definition keeps loading; it gives no person words, and the way shows its technical words instead.",
+          "oneOf": [
+            {
               "type": "object",
-              "required": ["title", "body"],
+              "required": ["title", "sentenceName", "address", "cost", "needs", "readers", "confirm"],
+              "properties": {
+                "title": { "type": "string", "pattern": "\\S" },
+                "sentenceName": { "type": "string", "pattern": "\\S" },
+                "address": { "type": "string", "pattern": "\\S" },
+                "cost": { "type": "string", "pattern": "\\S" },
+                "needs": { "type": "string", "pattern": "\\S" },
+                "readers": { "type": "string", "pattern": "\\S" },
+                "confirm": {
+                  "type": "object",
+                  "required": ["title", "body"],
+                  "properties": {
+                    "title": { "type": "string", "pattern": "\\S" },
+                    "body": { "type": "string", "pattern": "\\S" }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": ["title", "line", "sentenceName", "reader"],
               "properties": {
                 "title": { "type": "string" },
-                "body": { "type": "string" }
+                "line": { "type": "string" },
+                "sentenceName": { "type": "string" },
+                "reader": { "type": "string" }
               },
               "additionalProperties": false
             }
-          },
-          "additionalProperties": false
+          ]
         },
         "notOfferedReason": { "type": "string" },
         "operationalRevision": { "type": "integer", "minimum": 1 },

@@ -1175,11 +1175,11 @@ test('plan and the route name a way in the words its definition gives a person, 
 test('appName is the app as a person knows it: 1..64 printable characters, shown as typed', async t => {
   const s = await scripted(t);
   s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }]);
-  for (const appName of ['', ' ', '   ', 'x'.repeat(65), 'two\nlines', 'tab\there', 'bell\u0007', 7, null, {}]) {
+  for (const appName of ['', ' ', '   ', 'x'.repeat(65), 'two\nlines', 'tab\there', 'bell\u0007', 'right\u202Eleft', 'mark\u200F', 7, null, {}]) {
     assert.throws(() => s.start({ appName }), { code: 'invalid_input', message: /appName/ }, JSON.stringify(appName));
     await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, appName }), { code: 'invalid_input', message: /appName/ }, JSON.stringify(appName));
   }
-  for (const appName of ['x', 'x'.repeat(64), 'Data$&Connect', "It's $1 $' $\` $$", 'Données ✓'])
+  for (const appName of ['x', 'x'.repeat(64), 'Data$&Connect', "It's $1 $' $\` $$", 'Données ✓', '\u{1F469}\u200D\u{1F4BB} Studio'])
     assert.equal((await s.engine().plan({ app: 'faravan', port: s.port, appName }))[0].words.confirm.body.split(' will get')[0], appName, appName);
 });
 

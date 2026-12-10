@@ -47,7 +47,9 @@ export type AdapterDefinition = {
   id: string;
   label: string;
   capabilities: Properties;
-  person?: {title:string;sentenceName:string;address:string;cost:string;needs:string;readers:string;confirm:{title:string;body:string}};
+  /** The way in a person's words. The 0.6 shape still loads but gives no person words: the way shows its technical words. */
+  person?: {title:string;sentenceName:string;address:string;cost:string;needs:string;readers:string;confirm:{title:string;body:string}}
+    | {title:string;line:string;sentenceName:string;reader:string};
   notOfferedReason?: string;
   setupCopy?: Record<string,{person:SetupPersonCopy;obtainUrl?:string}>;
   facts?: Fact[];
