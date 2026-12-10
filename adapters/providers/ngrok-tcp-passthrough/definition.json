@@ -7,9 +7,15 @@
     "needs": "Needs the optional ngrok SDK, saved auth token.",
     "person": {
       "title": "ngrok network address",
-      "line": "Needs an ngrok account. Check your plan for cost. Uses an address without a domain name. Whether the connection stays encrypted on the way is not known.",
       "sentenceName": "ngrok",
-      "reader": "ngrok, if the connection is not encrypted"
+      "address": "You get a network address from ngrok without a name. It can change.",
+      "cost": "It needs an ngrok account. Check your ngrok plan for cost.",
+      "needs": "The ngrok add-on must already be on this computer.",
+      "readers": "If the connection is not encrypted, ngrok can read what passes through.",
+      "confirm": {
+        "title": "Turn on an ngrok network address?",
+        "body": "{app} will get a network address from ngrok. It needs an ngrok account. Check your ngrok plan for cost. If the connection is not encrypted, ngrok can read what passes through. The address can change."
+      }
     },
     "setupCopy": {
       "review-listener-setup": {

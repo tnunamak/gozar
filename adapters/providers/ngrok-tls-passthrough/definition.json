@@ -7,9 +7,15 @@
     "needs": "Needs the optional ngrok SDK, saved auth token, reserved domain and OpenSSL proof-certificate tool.",
     "person": {
       "title": "ngrok encrypted web address",
-      "line": "Needs an ngrok account. Check your plan for cost. The connection stays encrypted until it reaches this computer.",
       "sentenceName": "ngrok",
-      "reader": "ngrok"
+      "address": "You get a public web address from ngrok that stays the same.",
+      "cost": "It needs an ngrok account with a reserved domain. Check your ngrok plan for cost.",
+      "needs": "The ngrok add-on and the openssl program must already be on this computer.",
+      "readers": "ngrok carries everything that passes through but cannot read it. Only this computer can.",
+      "confirm": {
+        "title": "Turn on an ngrok encrypted address?",
+        "body": "{app} will get a public web address from ngrok. It needs an ngrok account with a reserved domain. Check your ngrok plan for cost. ngrok carries everything that passes through but cannot read it. Only this computer can. The address stays the same."
+      }
     },
     "setupCopy": {
       "review-listener-setup": {

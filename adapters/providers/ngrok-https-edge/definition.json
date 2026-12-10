@@ -8,9 +8,15 @@
     "needs": "Needs an ngrok agent authtoken and the assigned development or an already permitted reserved domain.",
     "person": {
       "title": "ngrok",
-      "line": "Needs an ngrok account. Check your plan for cost. ngrok shows its own warning page before your sign-in page.",
       "sentenceName": "ngrok",
-      "reader": "ngrok"
+      "address": "You get a public web address from ngrok that stays the same. ngrok shows its own warning page before your sign-in page.",
+      "cost": "It needs an ngrok account. Check your ngrok plan for cost.",
+      "needs": "Nothing else must be on this computer. You paste your ngrok token when asked.",
+      "readers": "ngrok carries everything that passes through and can read it.",
+      "confirm": {
+        "title": "Turn on an ngrok address?",
+        "body": "{app} will get a public web address from ngrok. It needs an ngrok account. Check your ngrok plan for cost. ngrok carries everything that passes through and can read it. The address stays the same."
+      }
     },
     "setupCopy": {
       "review-listener-setup": {

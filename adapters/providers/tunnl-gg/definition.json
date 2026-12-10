@@ -8,9 +8,15 @@
     "needs": "Needs OpenSSH, outbound internet access, and an SSH key registered to a free tunnl.gg account for new installations.",
     "person": {
       "title": "tunnl.gg",
-      "line": "Free. Needs a free tunnl.gg account. Keeps the same address.",
       "sentenceName": "tunnl.gg",
-      "reader": "tunnl.gg"
+      "address": "You get a public web address that stays the same.",
+      "cost": "It is free and needs a free tunnl.gg account.",
+      "needs": "The ssh command must already be on this computer.",
+      "readers": "tunnl.gg carries everything that passes through and can read it.",
+      "confirm": {
+        "title": "Turn on a tunnl.gg address?",
+        "body": "{app} will get a public web address from tunnl.gg. It is free and needs a free tunnl.gg account. tunnl.gg carries everything that passes through and can read it. The address stays the same."
+      }
     },
     "setupCopy": {
       "ssh-install": {

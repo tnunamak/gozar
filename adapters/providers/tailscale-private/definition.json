@@ -18,9 +18,15 @@
     },
     "person": {
       "title": "Tailscale · your Tailscale network",
-      "line": "Anyone your Tailscale network's access rules allow can connect. On a shared network, that can include other people.",
       "sentenceName": "Tailscale",
-      "reader": "Only this computer"
+      "address": "You get an address that works only on devices in your Tailscale network, and it stays the same.",
+      "cost": "It needs a Tailscale account. Check your Tailscale plan for cost.",
+      "needs": "Tailscale must already be installed and signed in on this computer.",
+      "readers": "Only this computer can read what passes through. Anyone your Tailscale network allows can connect, and on a shared network that can include other people.",
+      "confirm": {
+        "title": "Turn on an address on your Tailscale network?",
+        "body": "{app} will get an address on your Tailscale network. It needs a Tailscale account. Check your Tailscale plan for cost. Only this computer can read what passes through. Anyone your Tailscale network allows can connect, and on a shared network that can include other people. The address stays the same."
+      }
     },
     "setupCopy": {
       "tailscale-setup": {
