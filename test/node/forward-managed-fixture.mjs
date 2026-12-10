@@ -73,7 +73,7 @@ export const traffic = fixtureTraffic;
 export function candidate({ providerId = 'fixture-run', kind = 'session', registryId = 'reg-test', disclosureRevision = 'disc-1',
     token = 'tok', target = '127.0.0.1:18765', action = null, expiresAt = new Date(Date.now() + 3_600_000).toISOString(), stability = 'ephemeral',
     reach = 'internet', transport = 'https', ownership = 'gozar-owned', needsAccount = false, vantage = 'public', rank = 1, label = `Fixture ${providerId}`,
-    requirements = { reach: 'internet', transport: 'https' } } = {}) {
+    requirements = { reach: 'internet', transport: 'https' }, person = null } = {}) {
   const traffic = ownership === 'external-owned' ? { ...fixtureTraffic, tlsTermination: 'unknown', providerCanReadPayload: null } : fixtureTraffic;
   const disclosures = { ownership, reach, transport, traffic,
     address: { stability, scope: 'fixture', conditions: [], ports: null }, cost: { kind: 'free', summary: 'Fixture cost.' },
@@ -86,7 +86,7 @@ export function candidate({ providerId = 'fixture-run', kind = 'session', regist
     typedDisclosures: disclosures, facts: [] });
   return {
     providerId, ownership, rank, eligible: !action, unmet: [],
-    display: { label, description: 'Fixture candidate.', needs: 'Fixture prerequisites.' },
+    display: { label, description: 'Fixture candidate.', needs: 'Fixture prerequisites.', person },
     properties: { reach, transport, traffic, address: { stability, scope: 'fixture', conditions: [], ports: null },
       cost: { kind: 'free', summary: 'Fixture cost.' }, needsAccount, lifetimes: ['session'], supervision: 'controller',
       protocols: { sse: true, streamableHttp: true, oauthDcr: true }, proof: { vantage, checks: ['tls', 'nonce'] } },

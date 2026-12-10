@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+### Added
+
+- **Who can read the traffic, in a person's words.** A way from `plan()` and the route snapshot's `way` carry `words.reader`: who can read the traffic, as the start of a sentence ("The server behind your address"), or null when the way's definition gives no such words. Catalog candidates carry all of a way's person words as `display.person`, or null.
+
+### Changed
+
+- **Ways are named in words a person knows.** In `plan()`, a way's `words.name` is its title for a person ("Temporary address", "Your own address") and `words.description` is one line on what it costs and needs ("Free. No account. For a quick test only: pages load slowly, and the address can change or stop working within minutes."). A way whose definition gives no such words keeps its label as `name`, with `description` null. The route snapshot's `way.words.name` is the same title.
+
 ## 0.6.0
 
 ### Added

@@ -218,6 +218,14 @@ function unmetRequirements({ requirements: r, usage, definition, properties: p, 
   return unmet;
 }
 
+/** The words a person sees for this way, when its definition gives all four; null otherwise. */
+const personWords = definition => {
+  const person = definition.person;
+  const words = ['title', 'line', 'sentenceName', 'reader'].map(key => person?.[key]);
+  return words.every(word => typeof word === 'string' && word.trim() !== '')
+    ? { title: words[0], line: words[1], sentenceName: words[2], reader: words[3] } : null;
+};
+
 // The cost summary is a sentence and usually ends with its own full stop; the description adds exactly one.
 const describe = (definition, p) => `${definition.label}: ${p.reach === 'unknown' ? 'reach not established' : `reaches ${p.reach} clients`}, ${p.address.stability} address, ${p.cost.summary.replace(/[.\s]+$/, '')}.`;
 
@@ -315,7 +323,8 @@ async function collect(query, deps) {
     const decorated = offered.map(decorate);
     const configuration = configurationFor(decorated, saved,definition.inputRequirements);
     const candidate = { providerId: adapter.id, ownership, name: candidateNameFor(adapter.id), preferenceRef: preferenceRefFor(adapter.id), rank: 0, eligible, unmet,
-      display: { label: definition.label, description: describe(definition, properties), needs: needsFor(definition, query.usage.kind) }, properties,
+      display: { label: definition.label, description: describe(definition, properties), needs: needsFor(definition, query.usage.kind),
+        person: personWords(definition) }, properties,
       availability, prerequisites: [...prerequisitesFor(inspection, observedAt).map(item => needsSetupOperation(item.remedy) ? { ...item, remedy: decorate(item.remedy) } : item),...hostPrerequisites,
         ...(failure ? [{id: 'catalog-observation', label: 'Route availability observation', state: failure.state,
           observation: failure.observation, observedAt, version: {known: false, reason: 'not_observed'}, remedy: failure.remedy}] : [])],

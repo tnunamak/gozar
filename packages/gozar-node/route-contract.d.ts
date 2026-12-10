@@ -206,6 +206,11 @@ export type Candidate = {
     label: string; description: string;
     /** One static sentence: what a route of the queried usage kind needs on this computer, naming its ports. Shown whether or not setup is ready. */
     needs: string;
+    /**
+     * The way in a person's words, or null when its definition gives none: its name, one line on what it costs and needs, its
+     * name inside a sentence, and who can read the traffic. Gozar always sets it; a catalog from elsewhere may leave it out.
+     */
+    person?: { title: string; line: string; sentenceName: string; reader: string } | null;
   };
   /** The route owner from the validated adapter definition. Unspecified ownership defaults to Gozar. */
   ownership: RouteView['ownership'];
@@ -746,7 +751,12 @@ export type RouteWay = {
   id: string;
   kind: 'durable' | 'session' | 'attached';
   lifetime: 'lasting' | 'session';
-  words: { name: string; description: string | null; needs: string | null };
+  /**
+   * The way in a person's words. `name`: its title (the adapter label when its definition gives no person words). `description`:
+   * one line on what it costs and needs, or null. `needs`: what it needs on this computer. `reader`: who can read the traffic,
+   * as the start of a sentence, or null.
+   */
+  words: { name: string; description: string | null; needs: string | null; reader: string | null };
   facts: { id: string; label: string; value: string | number | boolean | null }[];
   /** How many steps the person takes before it is on; 0 when it is ready and already approved. */
   steps: number;
@@ -824,7 +834,7 @@ export type RouteSnapshot = {
     /** When the route itself ends (a session route's lifetime, UTC ISO-8601), or null for a lasting route or one that does not say. */
     expiresAt: string | null;
     check: { vantage: string; streaming: boolean } };
-  way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
+  way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string; reader: string | null }; provider: ForwardProvider };
   step: RouteStep | null;
   progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
   down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'unknown'; retrying: boolean; words: string };
