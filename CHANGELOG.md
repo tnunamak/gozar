@@ -14,7 +14,7 @@
 
 - **Each way is listed once.** `plan()` lists a provider as one way, its recommended one: a lasting way that is ready comes before a session way, and a way that needs setup comes after a ready one. An address the person runs is no longer listed twice.
 - **The words of a way's definition.** `adapter.person` is `{ title, sentenceName, address, cost, needs, readers, confirm: { title, body } }`. `display.person` on a catalog candidate has the same shape. The route snapshot's `way.words` is `{ name }`.
-- **The approval step's words.** For a way with its own words, `words.title` and `words.body` are its confirmation. For a way without them, the title, body and help are unchanged. What an approval covers is unchanged, so saved approvals of the built-in ways stay valid. A custom way without `operationalRevision` is bound to its whole definition, as before, so its new words ask once again.
+- **The approval step's words.** For a way with its own words, `words.title` and `words.body` are its confirmation. For a way without them, the title, body and help are unchanged. What an approval covers is unchanged, so saved approvals of the built-in ways stay valid. A custom way without `operationalRevision` is bound to the whole set of ways it is loaded with, as before, so new words in that set ask once again.
 - **An older custom definition still loads.** A definition with the 0.6 `person` block (`title`, `line`, `sentenceName`, `reader`) is accepted; it gives no person words, so the way shows its technical words. Blank words in the new block are refused.
 
 ## 0.6.1

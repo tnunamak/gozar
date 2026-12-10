@@ -1175,7 +1175,7 @@ test('plan and the route name a way in the words its definition gives a person, 
 test('appName is the app as a person knows it: 1..64 printable characters, shown as typed', async t => {
   const s = await scripted(t);
   s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }]);
-  for (const appName of ['', ' ', '   ', 'x'.repeat(65), 'two\nlines', 'tab\there', 'bell\u0007', 'right\u202Eleft', 'mark\u200F', 7, null, {}]) {
+  for (const appName of ['', ' ', '   ', 'x'.repeat(65), 'two\nlines', 'tab\there', 'bell\u0007', 'right\u202Eleft', 'mark\u200F', '\u200D', '\u200C \u200D', 7, null, {}]) {
     assert.throws(() => s.start({ appName }), { code: 'invalid_input', message: /appName/ }, JSON.stringify(appName));
     await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, appName }), { code: 'invalid_input', message: /appName/ }, JSON.stringify(appName));
   }

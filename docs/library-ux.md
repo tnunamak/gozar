@@ -368,8 +368,8 @@ characters that are letters, marks, digits, punctuation, symbols, spaces, or the
 that join emoji and some scripts (default `'This app'`; line breaks, tabs and other control or format characters are
 refused with `invalid_input`). It replaces `{app}` in the confirmation. `appName` and `support` are only shown and are
 no part of what an approval covers. For a way whose definition declares `operationalRevision` (every built-in way),
-rewording its words keeps the person's approval. A custom way without one is bound to its whole definition, so
-changing any of its words asks the person to approve again.
+rewording its words keeps the person's approval. A custom way without one is bound to the whole set of ways it is loaded with, so
+changing the words of any of them asks the person to approve that custom way again.
 
 `steps` counts what the person does before the way is on; `asks` names the kinds of answer they give.
 A chosen `way` is the only one used. An address the person runs themselves is listed as a way and used

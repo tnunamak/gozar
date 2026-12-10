@@ -106,6 +106,8 @@ const OWNER = /^[\x21-\x7e]{1,256}$/;
 // or the zero-width joiner and non-joiner that join emoji and some scripts. Line breaks, tabs, other control and
 // format characters (direction marks among them) are refused.
 const APP_NAME = /^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}\u200C\u200D]{1,64}$/u;
+// A name holds at least one character a person can see, so a confirmation never names an app with blanks or joiners alone.
+const VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
 const DEFAULT_APP_NAME = 'This app';
 const WAIT_POLL_MS = 1000;
 const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits
@@ -458,7 +460,7 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
         typeof adopt.id !== 'string' || !adopt.id || !Number.isSafeInteger(adopt.generation) || adopt.generation < 1))
       throw gozarError('invalid_input', 'adopt must be an exact route handle { kind, id, generation }');
     if (!PROTECTIONS.includes(protection)) throw gozarError('invalid_input', 'protection must be sign-in-required, open or unknown');
-    if (typeof appName !== 'string' || !APP_NAME.test(appName) || appName.trim() === '')
+    if (typeof appName !== 'string' || !APP_NAME.test(appName) || !VISIBLE.test(appName))
       throw gozarError('invalid_input', 'appName must be the name of the app as a person knows it: 1..64 printable characters');
     if (routeId !== undefined && (typeof routeId !== 'string' || !OWNER.test(routeId)))
       throw gozarError('invalid_input', 'routeId must be a printable id of 1..256 characters');
