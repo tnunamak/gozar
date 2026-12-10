@@ -576,6 +576,10 @@ export function approvalDisclosures(disclosures) {
       conditions: address.conditions, ports: address.ports ?? null } };
 }
 
+/** A way's name and who can read its traffic, in the words its definition gives a person; the label when it gives none. */
+const wayWords = candidate => ({ name: candidate.display?.person?.title ?? candidate.display?.label ?? candidate.providerId,
+  reader: candidate.display?.person?.reader ?? null });
+
 /** One way as plan() lists it: words and facts to show, how many steps it takes and what they ask. */
 function publicWay(way, saved, protection) {
   const candidate = way.candidate, properties = candidate.properties ?? {};
@@ -584,8 +588,7 @@ function publicWay(way, saved, protection) {
   const actions = way.ready ? [] : candidate.setup.actions;
   return {
     id: wayId(candidate.providerId, way.kind), kind: way.kind, lifetime: way.kind === 'durable' ? 'lasting' : 'session',
-    words: { name: candidate.display?.label ?? candidate.providerId, description: candidate.display?.description ?? null,
-      needs: candidate.display?.needs ?? null },
+    words: { ...wayWords(candidate), description: candidate.display?.person?.line ?? null, needs: candidate.display?.needs ?? null },
     facts: [
       { id: 'cost', label: 'Cost', value: properties.cost?.summary ?? null },
       { id: 'provider-can-read', label: 'The provider can read the traffic', value: properties.traffic?.providerCanReadPayload ?? null },
@@ -632,7 +635,7 @@ export class ManagedRun {
     this.allocationFlight = null; // write-ahead reservation, provider result, and custody must pass to the next manager together
     this.operation = null;       // the live setup operation reference while its offers are polled
     this.handle = null;          // the current SDK handle once a route is adopted
-    this.pub = null;             // the current publication's provider facts: { kind, provider }
+    this.pub = null;             // the current publication: { kind, provider, words, reach }
     this.currentUrl = null;      // the CURRENT verified publication, never a remembered origin; null while down
     this.lastOrigin = null;      // the last announced verified origin (seeded from the record's origin)
     this.downSince = null;       // the current outage observation
@@ -1874,7 +1877,7 @@ export class ManagedRun {
       if (this.closing) await this.endRouteLease();
     }
     await this.registerMark(view, mark);
-    this.pub = { kind, provider: this.providerFacts(candidate), reach: candidate.properties?.reach ?? null };
+    this.pub = { kind, provider: this.providerFacts(candidate), words: wayWords(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
     this.setProof(proofOf(view));
     this.unproven = 0;
@@ -2027,7 +2030,7 @@ export class ManagedRun {
       exposure: this.unsavedDebt ? 'unknown' : exposureOf(record, !!this.releaseManager && !this.released),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
-        words: { name: this.pub.provider.label ?? this.pub.provider.id }, provider: this.pub.provider } : null,
+        words: this.pub.words, provider: this.pub.provider } : null,
       step: fenced ? null : this.step,
       progress: stage ? { stage, words: STAGE_WORDS[stage] } : null,
       down: status === 'down' ? { since: this.downSince ?? this.halted?.downSince ?? this.proof?.validUntil ?? null, cause: this.downCause ?? 'unknown',

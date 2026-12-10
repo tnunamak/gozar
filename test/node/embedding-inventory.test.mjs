@@ -223,7 +223,7 @@ test('admitted wrapper gates each supported kind without changing inventory pres
 const approvedWayCopy = {
  "localhost-run": {
   "title": "Temporary address",
-  "line": "Free. No account. For a quick test only: the address can stop working within minutes.",
+  "line": "Free. No account. For a quick test only: pages load slowly, and the address can change or stop working within minutes.",
   "sentenceName": "the temporary address",
   "reader": "The service that provides the temporary address"
  },

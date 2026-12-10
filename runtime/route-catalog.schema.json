@@ -911,6 +911,23 @@
             },
             "needs": {
               "type": "string"
+            },
+            "person": {
+              "description": "The way in a person's words, from its definition; null when the definition gives none.",
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "required": ["title", "line", "sentenceName", "reader"],
+                  "properties": {
+                    "title": { "type": "string", "pattern": "\\S" },
+                    "line": { "type": "string", "pattern": "\\S" },
+                    "sentenceName": { "type": "string", "pattern": "\\S" },
+                    "reader": { "type": "string", "pattern": "\\S" }
+                  },
+                  "additionalProperties": false
+                }
+              ]
             }
           },
           "additionalProperties": false

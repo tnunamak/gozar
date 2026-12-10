@@ -264,6 +264,17 @@ test('red: no shipped provider prints a doubled full stop in its description or 
   assert.ok(funnel.display.description.endsWith('non-configurable bandwidth limits.'), funnel.display.description);
 });
 
+test('every shipped way carries the words its definition gives a person', async t => {
+  const { loadAdapters } = await import('../../packages/gozar-node/adapter-runtime.mjs');
+  const adapters = await loadAdapters();
+  const catalog = await catalogRoutes(await withHome(t), deps(adapters));
+  for (const candidate of catalog.candidates) {
+    const declared = adapters.find(adapter => adapter.id === candidate.providerId).definition.person;
+    assert.deepEqual(candidate.display.person, declared, candidate.providerId);
+    assert.ok(!/gozar/i.test(Object.values(declared).join(' ')), `${candidate.providerId}: a person never sees the library's name`);
+  }
+});
+
 test('durable target rejects URL and invalid ports before detecting any provider', async t => {
   for (const target of ['http://127.0.0.1:8787', 'localhost:8787', '127.0.0.1:0', '127.0.0.1:65536']) {
     const adapter = stubAdapter('alpha');

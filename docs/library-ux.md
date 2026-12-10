@@ -188,7 +188,7 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `status` | `'off'`, `'starting'`, `'needs-you'`, `'on'`, `'down'`, `'stopping'` or `'cleanup-unconfirmed'` |
 | `exposure` | Whether any route of this app may be reachable now: `'none'`, `'applying'`, `'published'` or `'unknown'` |
 | `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; the address is not offered past it. It is `null` for a lasting route or one that does not say |
-| `way` | The provider and route kind in use, or `null` |
+| `way` | The provider and route kind in use, or `null`. `way.words.name` names it for a person; `way.words.reader` says who can read the traffic, as the start of a sentence, or is `null` |
 | `step` | The one step waiting for the person, or `null` |
 | `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |
 | `down` | Since when the route is down, whether Gozar is still retrying, and words to show |
@@ -337,7 +337,7 @@ asking anything. The app can show them and start the one the person picks:
 
 ```js
 const ways = await gozar.plan({ app: 'my-app', port, needs: { addressMayChange: false } });
-// [{ id: 'tailscale-funnel:durable', words: { name, description, needs }, facts, steps: 1, asks: ['approve'],
+// [{ id: 'tailscale-funnel:durable', words: { name, description, needs, reader }, facts, steps: 1, asks: ['approve'],
 //    reach: 'internet', addressMayChange: false }, ...]
 const route = gozar.forward.start({ app: 'my-app', port, way: ways[0].id });
 const absent = await gozar.plan.diagnostics({ app: 'my-app', port });   // each way not offered, with its reasons

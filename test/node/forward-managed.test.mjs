@@ -1140,6 +1140,26 @@ test('plan lists the ways recommended first, changes nothing, and gives absent w
   await assert.rejects(s.engine().plan({ app: 'faravan', port: s.port, way: 'quick-trial:session' }), { code: 'invalid_input' });
 });
 
+test('plan and the route name a way in the words its definition gives a person, and in its label when it gives none', async t => {
+  const s = await scripted(t);
+  const person = { title: 'Temporary address', line: 'Free. For a quick test only.', sentenceName: 'the temporary address',
+    reader: 'The service that provides the temporary address' };
+  s.w.rows = rowsOf(s, [{ providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person }, { providerId: 'steady-name', rank: 2, stability: 'stable' }]);
+  const ways = await s.engine().plan({ app: 'faravan', port: s.port });
+  assert.deepEqual(ways.map(way => way.words), [
+    { name: 'Temporary address', description: 'Free. For a quick test only.', needs: 'Fixture prerequisites.',
+      reader: 'The service that provides the temporary address' },
+    { name: 'Fixture steady-name', description: null, needs: 'Fixture prerequisites.', reader: null },
+  ]);
+  const route = s.start({ way: 'quick-trial:session' });
+  invariant(route, s.clock);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const on = await until(route, x => x.status === 'on' || x.status === 'off', 5000);
+  assert.equal(on?.status, 'on', JSON.stringify(route.snapshot()));
+  assert.deepEqual(on.way.words, { name: 'Temporary address', reader: 'The service that provides the temporary address' });
+  await route.stop();
+});
+
 test('an app that needs an address that does not change never gets one that may change', async t => {
   const s = await scripted(t);
   s.w.rows = rowsOf(s, WAYS());
