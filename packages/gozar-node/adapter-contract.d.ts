@@ -47,7 +47,7 @@ export type AdapterDefinition = {
   id: string;
   label: string;
   capabilities: Properties;
-  person?: {title:string;line:string;sentenceName:string;reader:string};
+  person?: {title:string;sentenceName:string;address:string;cost:string;needs:string;readers:string;confirm:{title:string;body:string}};
   notOfferedReason?: string;
   setupCopy?: Record<string,{person:SetupPersonCopy;obtainUrl?:string}>;
   facts?: Fact[];

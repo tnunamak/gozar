@@ -37,12 +37,23 @@
         },
         "person": {
           "type": "object",
-          "required": ["title", "line", "sentenceName", "reader"],
+          "required": ["title", "sentenceName", "address", "cost", "needs", "readers", "confirm"],
           "properties": {
             "title": { "type": "string" },
-            "line": { "type": "string" },
             "sentenceName": { "type": "string" },
-            "reader": { "type": "string" }
+            "address": { "type": "string" },
+            "cost": { "type": "string" },
+            "needs": { "type": "string" },
+            "readers": { "type": "string" },
+            "confirm": {
+              "type": "object",
+              "required": ["title", "body"],
+              "properties": {
+                "title": { "type": "string" },
+                "body": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
           },
           "additionalProperties": false
         },

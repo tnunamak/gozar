@@ -271,7 +271,7 @@ test('every shipped way carries the words its definition gives a person', async 
   for (const candidate of catalog.candidates) {
     const declared = adapters.find(adapter => adapter.id === candidate.providerId).definition.person;
     assert.deepEqual(candidate.display.person, declared, candidate.providerId);
-    assert.ok(!/gozar/i.test(Object.values(declared).join(' ')), `${candidate.providerId}: a person never sees the library's name`);
+    assert.ok(!/gozar/i.test([...Object.values(declared).filter(word => typeof word === 'string'), declared.confirm.title, declared.confirm.body].join(' ')), `${candidate.providerId}: a person never sees the library's name`);
   }
 });
 

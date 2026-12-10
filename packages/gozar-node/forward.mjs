@@ -102,6 +102,9 @@ const EVENTS = ['change', 'down', 'back', 'action', 'halted'];
 const MANAGED_EVENTS = [...EVENTS, 'snapshot'];
 const PROTECTIONS = ['sign-in-required', 'open', 'unknown'];
 const OWNER = /^[\x21-\x7e]{1,256}$/;
+// The app's name as a person knows it: 1..64 printable characters (letters, marks, digits, punctuation, symbols and spaces).
+const APP_NAME = /^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]{1,64}$/u;
+const DEFAULT_APP_NAME = 'This app';
 const WAIT_POLL_MS = 1000;
 const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits
 const SETTLE_MARGIN_MS = 1_000;       // after its deadline, settle answers within this, whether or not the owed cleanup was saved
@@ -438,7 +441,7 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
   function admit(request, managed) {
     if (request === undefined || request === null || typeof request !== 'object' || Array.isArray(request))
       throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
-    const { app, port, policy = {}, onAction, owner, adopt, routeId, protection = 'unknown', needs, way, ...rest } = request;
+    const { app, port, policy = {}, onAction, owner, adopt, routeId, protection = 'unknown', needs, way, appName = DEFAULT_APP_NAME, ...rest } = request;
     if (typeof app !== 'string' || !APP.test(app))
       throw gozarError('invalid_input', 'forward needs app: 1..64 lowercase letters, digits or hyphens');
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -453,6 +456,8 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
         typeof adopt.id !== 'string' || !adopt.id || !Number.isSafeInteger(adopt.generation) || adopt.generation < 1))
       throw gozarError('invalid_input', 'adopt must be an exact route handle { kind, id, generation }');
     if (!PROTECTIONS.includes(protection)) throw gozarError('invalid_input', 'protection must be sign-in-required, open or unknown');
+    if (typeof appName !== 'string' || !APP_NAME.test(appName) || appName.trim() === '')
+      throw gozarError('invalid_input', 'appName must be the name of the app as a person knows it: 1..64 printable characters');
     if (routeId !== undefined && (typeof routeId !== 'string' || !OWNER.test(routeId)))
       throw gozarError('invalid_input', 'routeId must be a printable id of 1..256 characters');
     if (!managed && (needs !== undefined || way !== undefined)) throw gozarError('invalid_input', 'needs and way are forward.start options');
@@ -460,7 +465,7 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     selectForwardCandidate({ candidates: [], policy });
     const admittedNeeds = forwardNeeds(needs);
     if (way !== undefined) parseWay(way);
-    return { app, port, policy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, needs: admittedNeeds, way: way ?? null,
+    return { app, appName, port, policy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, needs: admittedNeeds, way: way ?? null,
       adopt: adopt ? { kind: adopt.kind, id: adopt.id, generation: adopt.generation } : null, protection,
       // A durable route keeps one id: an adopted durable route keeps its own; the default is forward-<app>.
       routeId: adopt?.kind === 'durable' ? adopt.id : routeId ?? null };
@@ -476,7 +481,7 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     }
   }
 
-  const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, owner: admitted.owner, needs: admitted.needs, way: admitted.way,
+  const runFor = (admitted, lease, managed) => new ManagedRun({ api, home, app: admitted.app, appName: admitted.appName, owner: admitted.owner, needs: admitted.needs, way: admitted.way,
     ownerGiven: admitted.ownerGiven, adopt: admitted.adopt, protection: admitted.protection, routeId: admitted.routeId, target: `127.0.0.1:${admitted.port}`,
     policy: admitted.policy, onAction: admitted.onAction, state: openState({ home, app: admitted.app }),
     release: lease?.release ?? null, leasePath: lease?.leasePath ?? null, now, retry, managed, monotonicNow, networkInterfaces, pollMs, bootId });
@@ -507,8 +512,8 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
    */
   async function survey(request) {
     if (request === null || typeof request !== 'object' || Array.isArray(request))
-      throw gozarError('invalid_input', 'plan needs { app, port } and optionally needs, protection, owner and policy');
-    const extra = Object.keys(request).filter(key => !['app', 'port', 'needs', 'protection', 'owner', 'policy'].includes(key));
+      throw gozarError('invalid_input', 'plan needs { app, port } and optionally needs, protection, owner, policy and appName');
+    const extra = Object.keys(request).filter(key => !['app', 'port', 'needs', 'protection', 'owner', 'policy', 'appName'].includes(key));
     if (extra.length) throw gozarError('invalid_input', `plan does not take ${extra.sort().join(', ')}`);
     const admitted = admit(request, true);
     const scope = { owner: admitted.owner, target: `127.0.0.1:${admitted.port}`, home, app: admitted.app, routeId: null, needs: admitted.needs };
@@ -550,7 +555,10 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     const { admitted, ways } = await survey(request);
     let saved = null;
     try { saved = (await openForwardState({ home, app: admitted.app }).read())?.approval ?? null; } catch { saved = null; }
-    return ways.map(way => publicWay(way, saved, admitted.protection));
+    // Each provider is listed once. The ways are already sorted recommended-first, so the first way of a provider is the one to keep.
+    const listed = new Set();
+    return ways.filter(way => !listed.has(way.candidate.providerId) && listed.add(way.candidate.providerId))
+      .map(way => publicWay(way, saved, admitted.protection, admitted.appName));
   };
   forward.plan.diagnostics = async function diagnostics(request) {
     const { absent } = await survey(request);
@@ -576,19 +584,50 @@ export function approvalDisclosures(disclosures) {
       conditions: address.conditions, ports: address.ports ?? null } };
 }
 
-/** A way's name and who can read its traffic, in the words its definition gives a person; the label when it gives none. */
-const wayWords = candidate => ({ name: candidate.display?.person?.title ?? candidate.display?.label ?? candidate.providerId,
-  reader: candidate.display?.person?.reader ?? null });
+/** A way's name in the words its definition gives a person; the label when it gives none. */
+const wayWords = candidate => ({ name: candidate.display?.person?.title ?? candidate.display?.label ?? candidate.providerId });
+
+/** The app's name where a sentence says `{app}`. A function replaces, so `$&` and the like in a name show as typed. */
+const withAppName = (text, appName) => text.replaceAll('{app}', () => appName);
+
+const factValue = value => typeof value === 'string' ? value : JSON.stringify(value);
+const joined = (names, none) => Array.isArray(names) && names.length ? names.join(', ') : none;
+
+/** What a person copies for support when something is wrong with a way: one technical fact per line. */
+function waySupport(way, candidate) {
+  const p = candidate.properties ?? {};
+  const traffic = p.traffic;
+  return [
+    `${candidate.display?.label ?? candidate.providerId} (${wayId(candidate.providerId, way.kind)})`,
+    candidate.display?.needs && `Needs: ${candidate.display.needs}`,
+    p.cost?.summary && `Cost: ${p.cost.summary}`,
+    p.address?.stability && `Address stability: ${p.address.stability}`,
+    p.address?.scope && `Address scope: ${p.address.scope}`,
+    traffic && `The provider can read the traffic: ${typeof traffic.providerCanReadPayload === 'boolean' ? (traffic.providerCanReadPayload ? 'yes' : 'no') : 'not known'}`,
+    traffic && `Others who can read the traffic: ${joined(traffic.readers, 'none listed')}`,
+    traffic && `Who sees the connection details: ${joined(traffic.metadataVisibleTo, 'none listed')}`,
+    candidate.disclosure?.text && `Disclosure: ${candidate.disclosure.text}`,
+  ].filter(Boolean).join('\n');
+}
+
+/** The words a way is listed with: its four sentences, the first turn-on confirmation and the technical text for support. */
+function publicWords(way, appName) {
+  const candidate = way.candidate, person = candidate.display?.person ?? null;
+  return { ...wayWords(candidate),
+    address: person?.address ?? null, cost: person?.cost ?? null, needs: person?.needs ?? null, readers: person?.readers ?? null,
+    confirm: person ? { title: person.confirm.title, body: withAppName(person.confirm.body, appName) } : null,
+    support: waySupport(way, candidate) };
+}
 
 /** One way as plan() lists it: words and facts to show, how many steps it takes and what they ask. */
-function publicWay(way, saved, protection) {
+function publicWay(way, saved, protection, appName) {
   const candidate = way.candidate, properties = candidate.properties ?? {};
   let approved = false;
   try { approved = way.ready && assentMatches(saved, approvalIdentity(candidate, protection)); } catch { approved = false; }
   const actions = way.ready ? [] : candidate.setup.actions;
   return {
     id: wayId(candidate.providerId, way.kind), kind: way.kind, lifetime: way.kind === 'durable' ? 'lasting' : 'session',
-    words: { ...wayWords(candidate), description: candidate.display?.person?.line ?? null, needs: candidate.display?.needs ?? null },
+    words: publicWords(way, appName),
     facts: [
       { id: 'cost', label: 'Cost', value: properties.cost?.summary ?? null },
       { id: 'provider-can-read', label: 'The provider can read the traffic', value: properties.traffic?.providerCanReadPayload ?? null },
@@ -606,7 +645,7 @@ function publicWay(way, saved, protection) {
 
 /** @internal Manage one route; exported here for inert state-machine tests, not from the package API. */
 export class ManagedRun {
-  constructor({ api, home, app, owner, needs = DEFAULT_NEEDS, way = null, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false,
+  constructor({ api, home, app, appName = DEFAULT_APP_NAME, owner, needs = DEFAULT_NEEDS, way = null, ownerGiven = false, adopt = null, protection = 'unknown', routeId = null, target, policy, onAction, state, release, leasePath, now, retry, managed = false,
     monotonicNow = () => performance.now(), networkInterfaces = osInterfaces, pollMs = MONITOR_MS, bootId = systemBoot }) {
     this.monotonicNow = monotonicNow;
     this.bootId = bootId;
@@ -619,7 +658,7 @@ export class ManagedRun {
     this.routeLease = null;      // an adopted owner lease of a reattached session route, when available
     this.mark = null;            // this route's ingress mark, in memory only (never persisted or shown)
     // needs: what the app needs from an address; way: a way the app or person chose (provider:kind), or null.
-    Object.assign(this, { api, home, app, owner, needs, way, ownerGiven, adopt, protection, routeId, target, policy, onAction, state, now, retry, managed });
+    Object.assign(this, { api, home, app, appName, owner, needs, way, ownerGiven, adopt, protection, routeId, target, policy, onAction, state, now, retry, managed });
     this.leasePath = leasePath;
     this.releaseManager = release;
     this.runIdentity = null;
@@ -1147,10 +1186,11 @@ export class ManagedRun {
     const consent = descriptor.kind === 'consent';
     const body = {
       kind, reason,
-      words: { title: descriptor.label ?? null,
-        body: consent ? descriptor.disclosure?.text ?? null : descriptor.instructions ?? descriptor.disclosure?.text ?? null,
+      words: { title: meta.words?.title ?? descriptor.label ?? null,
+        body: meta.words?.body ?? (consent ? descriptor.disclosure?.text ?? null : descriptor.instructions ?? descriptor.disclosure?.text ?? null),
         help: meta.blocked ? 'The secret store is locked or unavailable. Unlock it, then enter the value again; nothing was saved.'
-          : descriptor.help ?? null,
+          : meta.words ? meta.words.help : descriptor.help ?? null,
+        ...(meta.words ? { support: meta.words.support } : {}),
         ...(answer.label ? { field: answer.label } : {}) },
       facts: descriptor.facts ?? [],
       ...(kind === 'choice' ? { options: answer.options } : {}),
@@ -1738,7 +1778,8 @@ export class ManagedRun {
     // protection match this fresh catalog read is reused with the fresh token, without asking.
     if (!assentMatches(saved, identity) || this.forcedReason) {
       const reason = this.forcedReason ?? approvalReason(saved, identity);
-      const answer = await this.ask(this.consentDescriptor(kind, candidate), { purpose: 'consent', provider: candidate.providerId,
+      const descriptor = this.consentDescriptor(kind, candidate);
+      const answer = await this.ask(descriptor, { purpose: 'consent', provider: candidate.providerId, words: this.consentWords(descriptor, candidate),
         actionId: `approve-route:${kind}`, digest: identity.fingerprint, reason,
         reach: candidate.properties?.reach ?? null, vantage: candidate.properties?.proof?.vantage ?? null });
       if (answer.approve !== true) return this.stopRun('The user declined this forward step');
@@ -2381,6 +2422,20 @@ export class ManagedRun {
       target: this.target,
       answer: { type: 'decision', approve: 'boolean' },
     };
+  }
+
+  /**
+   * What the person reads at an approval. With the way's own words: its confirmation, the app named, and no help line.
+   * Without them: the technical title, body and help as before. Either way `support` holds the technical text. Words only:
+   * nothing here is part of what an approval covers.
+   */
+  consentWords(descriptor, candidate) {
+    const support = [descriptor.label, descriptor.help, descriptor.disclosure?.text,
+      ...descriptor.facts.map(fact => `${fact.label}: ${factValue(fact.value)}`), `Sends to: ${descriptor.target}`].filter(Boolean).join('\n');
+    const confirm = candidate.display?.person?.confirm;
+    return confirm
+      ? { title: confirm.title, body: withAppName(confirm.body, this.appName), help: null, support }
+      : { title: descriptor.label, body: descriptor.disclosure?.text ?? null, help: descriptor.help ?? null, support };
   }
 
   setupDescriptor(action) {

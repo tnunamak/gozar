@@ -45,7 +45,10 @@ export interface HostEmbeddingMethods {
 export interface ProviderInventory {
  providerId:string;label:string;reach:Reach;transport:Properties['transport'];
  displayName:Observation<string>;
- person:{title:Observation<string>;line:Observation<string>;sentenceName:Observation<string>;reader:Observation<string>};
+ /** The way in a person's words, as its definition gives them; each is not-declared when the definition gives none. */
+ person:{title:Observation<string>;sentenceName:Observation<string>;address:Observation<string>;cost:Observation<string>;needs:Observation<string>;readers:Observation<string>;
+  /** What the first turn-on asks the person; the body starts with `{app}`, where the app's name goes. */
+  confirm:Observation<{title:string;body:string}>};
  /** Whether this release offers the way. Setup, device and host readiness are reported separately in availability. */
  offered:Observation<boolean> & {reason?:string};
  copy:{human:{name:Observation<string>;address:Observation<string>;summary:Observation<string>;setup:Observation<string>}};
