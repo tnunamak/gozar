@@ -81,9 +81,24 @@ export async function attachedScratch(t, deps = {}) {
 async function retireAttachedControllers(home, {
   identity, signal = (pid, value) => process.kill(pid, value),
   now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  setTimer = setTimeout, clearTimer = clearTimeout,
   timeoutMs = 5000,
 } = {}) {
   const root = join(home, 'attached');
+  // Every identity wait is bounded by the per-controller deadline: a
+  // never-settling identity must not hang cleanup, signal an unauthenticated
+  // PID, or lose the recovery record. The timer is always cleared on settle
+  // so no pending handle outlives the wait; a late identity rejection is
+  // already observed by Promise.race.
+  const identityBy = async (pid, deadline, message) => {
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new Error(message);
+    let handle;
+    try {
+      return await Promise.race([identity(pid),
+        new Promise((_, reject) => { handle = setTimer(() => reject(new Error(message)), remaining); })]);
+    } finally { clearTimer(handle); }
+  };
   let names;
   try { names = await readdir(root); }
   catch (error) { if (error.code === 'ENOENT') return; throw error; }
@@ -97,17 +112,19 @@ async function retireAttachedControllers(home, {
           typeof record.startIdentity !== 'string' || !record.startIdentity) {
         throw new Error('invalid controller identity; retaining attached test home');
       }
+      const deadline = now() + timeoutMs;
       // No await between this lifetime check and the positive-PID signal.
-      const current = await identity(record.pid);
+      const current = await identityBy(record.pid, deadline,
+        'controller identity timed out; retaining attached test home');
       if (current === null) continue;
       if (current !== record.startIdentity) throw new Error('controller identity changed; retaining attached test home');
       try { signal(record.pid, 'SIGKILL'); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }
-      const deadline = now() + timeoutMs;
       for (;;) {
-        const remaining = await identity(record.pid);
-        if (remaining === null || remaining !== record.startIdentity) break;
         if (now() >= deadline) throw new Error('controller did not retire; retaining attached test home');
+        const remaining = await identityBy(record.pid, deadline,
+          'controller did not retire; retaining attached test home');
+        if (remaining === null || remaining !== record.startIdentity) break;
         await wait(25);
       }
     } catch (error) {
