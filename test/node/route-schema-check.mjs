@@ -81,23 +81,20 @@ export async function attachedScratch(t, deps = {}) {
 async function retireAttachedControllers(home, {
   identity, signal = (pid, value) => process.kill(pid, value),
   now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
-  setTimer = setTimeout, clearTimer = clearTimeout,
   timeoutMs = 5000,
 } = {}) {
   const root = join(home, 'attached');
-  // Every identity wait is bounded by the per-controller deadline: a
-  // never-settling identity must not hang cleanup, signal an unauthenticated
-  // PID, or lose the recovery record. The timer is always cleared on settle
-  // so no pending handle outlives the wait; a late identity rejection is
-  // already observed by Promise.race.
+  // Bound pending reads and reject results that arrive after the clock deadline.
   const identityBy = async (pid, deadline, message) => {
     const remaining = deadline - now();
     if (remaining <= 0) throw new Error(message);
     let handle;
     try {
-      return await Promise.race([identity(pid),
-        new Promise((_, reject) => { handle = setTimer(() => reject(new Error(message)), remaining); })]);
-    } finally { clearTimer(handle); }
+      const value = await Promise.race([identity(pid),
+        new Promise((_, reject) => { handle = setTimeout(() => reject(new Error(message)), remaining); })]);
+      if (now() >= deadline) throw new Error(message);
+      return value;
+    } finally { clearTimeout(handle); }
   };
   let names;
   try { names = await readdir(root); }

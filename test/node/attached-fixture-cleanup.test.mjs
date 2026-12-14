@@ -197,3 +197,25 @@ test('missing control record is skipped and later controllers still retire', asy
   assert.deepEqual(signals, [[123456, 'SIGKILL']]);
   await missing(home);
 });
+
+for (const phase of ['initial', 'retirement']) {
+  test(`identity resolving after the ${phase} deadline retains evidence without accepting the result`, async () => {
+    const t = fifo(), signals = []; let time = 0, reads = 0;
+    const home = await attachedScratch(t, {
+      now: () => time, timeoutMs: 20,
+      identity: async () => {
+        if (phase === 'retirement' && ++reads === 1) return 'owned-start';
+        time = 21;
+        return phase === 'initial' ? 'owned-start' : null;
+      },
+      signal: (...args) => signals.push(args),
+    });
+    const file = await record(home);
+    try {
+      const error = await bounded(t.hooks[0]()).then(() => null, error => error);
+      assert.deepEqual(signals, phase === 'initial' ? [] : [[123456, 'SIGKILL']]);
+      assert.match(error?.message ?? '', phase === 'initial' ? /identity timed out/ : /did not retire/);
+      await access(file);
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+}
