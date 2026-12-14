@@ -14,6 +14,14 @@ async function record(home, over = {}, id = 'att_0000000000000001') {
   return file;
 }
 const missing = path => assert.rejects(access(path), { code: 'ENOENT' });
+// Bound a cleanup promise so a hang is a test failure, not a hung suite.
+async function bounded(promise, ms = 1000) {
+  let handle;
+  try {
+    return await Promise.race([promise,
+      new Promise((_, reject) => { handle = setTimeout(() => reject(new Error('cleanup did not settle within bound')), ms); })]);
+  } finally { clearTimeout(handle); }
+}
 
 test('legacy FIFO scratch removal hides the control record from a later reaper', async () => {
   const t = fifo(), home = await scratch(t);
@@ -141,3 +149,73 @@ test('already-gone controllers need no signal and ordinary scratch stays unchang
   await ordinary.hooks[0]();
   await missing(dir);
 });
+
+test('never-settling first identity times out, is not signaled, retains evidence, and later records retire', async () => {
+  const t = fifo(), signals = []; let laterChecks = 0;
+  const home = await attachedScratch(t, {
+    identity: pid => pid === 111111 ? new Promise(() => {})
+      : Promise.resolve(++laterChecks === 1 ? 'owned-start' : null),
+    signal: (...args) => signals.push(args), timeoutMs: 20,
+  });
+  const stuck = await record(home, { pid: 111111 });
+  const later = await record(home, {}, 'att_0000000000000002');
+  try {
+    await assert.rejects(bounded(t.hooks[0]()), /identity timed out.*retaining attached test home/);
+    assert.deepEqual(signals, [[123456, 'SIGKILL']], 'unauthenticated PID never signaled; later record still retired');
+    await access(stuck); await access(later);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('never-settling retirement identity times out, retains evidence, and later records retire', async () => {
+  const t = fifo(), signals = []; const checks = new Map();
+  const home = await attachedScratch(t, {
+    identity: pid => {
+      const n = (checks.get(pid) ?? 0) + 1; checks.set(pid, n);
+      if (pid === 111111 && n > 1) return new Promise(() => {});
+      return Promise.resolve(n === 1 ? 'owned-start' : null);
+    },
+    signal: (...args) => signals.push(args), timeoutMs: 20,
+  });
+  const stuck = await record(home, { pid: 111111 });
+  const later = await record(home, {}, 'att_0000000000000002');
+  try {
+    await assert.rejects(bounded(t.hooks[0]()), /did not retire; retaining attached test home/);
+    assert.deepEqual(signals, [[111111, 'SIGKILL'], [123456, 'SIGKILL']]);
+    await access(stuck); await access(later);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('missing control record is skipped and later controllers still retire', async () => {
+  const t = fifo(), signals = []; let checks = 0;
+  const home = await attachedScratch(t, {
+    identity: async () => ++checks === 1 ? 'owned-start' : null,
+    signal: (...args) => signals.push(args),
+  });
+  await mkdir(join(home, 'attached', 'att_0000000000000001'), { recursive: true });
+  await record(home, {}, 'att_0000000000000002');
+  await bounded(t.hooks[0]());
+  assert.deepEqual(signals, [[123456, 'SIGKILL']]);
+  await missing(home);
+});
+
+for (const phase of ['initial', 'retirement']) {
+  test(`identity resolving after the ${phase} deadline retains evidence without accepting the result`, async () => {
+    const t = fifo(), signals = []; let time = 0, reads = 0;
+    const home = await attachedScratch(t, {
+      now: () => time, timeoutMs: 20,
+      identity: async () => {
+        if (phase === 'retirement' && ++reads === 1) return 'owned-start';
+        time = 21;
+        return phase === 'initial' ? 'owned-start' : null;
+      },
+      signal: (...args) => signals.push(args),
+    });
+    const file = await record(home);
+    try {
+      const error = await bounded(t.hooks[0]()).then(() => null, error => error);
+      assert.deepEqual(signals, phase === 'initial' ? [] : [[123456, 'SIGKILL']]);
+      assert.match(error?.message ?? '', phase === 'initial' ? /identity timed out/ : /did not retire/);
+      await access(file);
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+}

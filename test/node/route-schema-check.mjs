@@ -84,6 +84,18 @@ async function retireAttachedControllers(home, {
   timeoutMs = 5000,
 } = {}) {
   const root = join(home, 'attached');
+  // Bound pending reads and reject results that arrive after the clock deadline.
+  const identityBy = async (pid, deadline, message) => {
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new Error(message);
+    let handle;
+    try {
+      const value = await Promise.race([identity(pid),
+        new Promise((_, reject) => { handle = setTimeout(() => reject(new Error(message)), remaining); })]);
+      if (now() >= deadline) throw new Error(message);
+      return value;
+    } finally { clearTimeout(handle); }
+  };
   let names;
   try { names = await readdir(root); }
   catch (error) { if (error.code === 'ENOENT') return; throw error; }
@@ -97,17 +109,19 @@ async function retireAttachedControllers(home, {
           typeof record.startIdentity !== 'string' || !record.startIdentity) {
         throw new Error('invalid controller identity; retaining attached test home');
       }
+      const deadline = now() + timeoutMs;
       // No await between this lifetime check and the positive-PID signal.
-      const current = await identity(record.pid);
+      const current = await identityBy(record.pid, deadline,
+        'controller identity timed out; retaining attached test home');
       if (current === null) continue;
       if (current !== record.startIdentity) throw new Error('controller identity changed; retaining attached test home');
       try { signal(record.pid, 'SIGKILL'); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }
-      const deadline = now() + timeoutMs;
       for (;;) {
-        const remaining = await identity(record.pid);
-        if (remaining === null || remaining !== record.startIdentity) break;
         if (now() >= deadline) throw new Error('controller did not retire; retaining attached test home');
+        const remaining = await identityBy(record.pid, deadline,
+          'controller did not retire; retaining attached test home');
+        if (remaining === null || remaining !== record.startIdentity) break;
         await wait(25);
       }
     } catch (error) {
