@@ -374,7 +374,7 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
     if(!pristine)refuseMigration('conflict',[migrationCandidate(s,found)]);
     delete s.configs[scopeId];
    }
-   return redacted(h,s,await adopt(s,r.providerId,scopeId,found));
+    return redacted(h,s,await adopt(s,r.providerId,scopeId,found,h,r.owner));
   }),
   resolveIdentity:({home,bootId}={})=>transaction(home,async s=>identity?clone(identity):{instanceId:s.instanceId,bootId:bootId??boot}),
   storeSecret:r=>transaction(r.home,async(s,h)=>{
