@@ -48,16 +48,16 @@ const ACTED_ON_LABELS = Object.freeze({
 });
 const labelOf = path => ACTED_ON_LABELS[path] ?? (path.startsWith('subject.') ? `Acts on ${path.slice(8)}` : path.startsWith('record.') ? `Records ${path.slice(7)}` : path);
 // One argv as one line a person can read and a shell would run unchanged: an argument with anything but safe characters is quoted.
-// An argument with a control character (a newline, a tab, an escape) is written with each of them escaped, as $'...', so the line
+// Control and Unicode format characters are escaped as UTF-8 bytes in $'...', so the line
 // shows every character the command gets and none of them can break or redraw the line.
-const CONTROL = /[\u0000-\u001f\u007f]/;
+const CONTROL = /[\u0000-\u001f\u007f\p{Cf}]/u;
 const NAMED = { '\n': '\\n', '\t': '\\t', '\r': '\\r' };
 const shellArg = arg => {
   const text = String(arg);
   if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text;
   if (!CONTROL.test(text)) return `'${text.replaceAll("'", "'\\''")}'`;
-  return `$'${text.replace(/[\\'\u0000-\u001f\u007f]/g, c => c === '\\' || c === "'" ? `\\${c}`
-    : NAMED[c] ?? `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`)}'`;
+  return `$'${text.replace(/[\\'\u0000-\u001f\u007f\p{Cf}]/gu, c => c === '\\' || c === "'" ? `\\${c}`
+    : NAMED[c] ?? [...Buffer.from(c)].map(byte => `\\x${byte.toString(16).padStart(2, '0')}`).join(''))}'`;
 };
 export const shellLine = argv => argv.map(shellArg).join(' ');
 // A key is one segment of a fact id and path: a dot or percent sign in it is escaped, so no two keys give one id or one path.
