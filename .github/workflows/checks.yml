@@ -26,7 +26,7 @@ jobs:
           - os: ubuntu-latest
             wasm_bindgen_target: x86_64-unknown-linux-musl
             wasm_bindgen_sha256: b391448c4926ac4b11425a6752484d85164e72489d97804461d5e868c643b88a
-          - os: macos-latest # arm64
+          - os: macos-15 # arm64; macos-latest waited 15 minutes without a machine and was then ended
             wasm_bindgen_target: aarch64-apple-darwin
             wasm_bindgen_sha256: 2011b2027c3dc68616c3d3265be95f37e12fef8ef21e2dcf0011275da58d19bb
     steps:
