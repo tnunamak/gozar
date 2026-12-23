@@ -465,6 +465,11 @@
       "decision": false,
       "kind": "setup"
     },
+    "Short-lived public trial at a random address; the relay terminates TLS and can read payloads.": {
+      "plain": "Temporary public address, new for each connection. tunnl.gg can read what passes through.",
+      "decision": false,
+      "kind": "setup"
+    },
     "Legacy effect replay capacity exhausted": {
       "plain": "Route setup check failed: Gozar could not complete the requested step.",
       "decision": false,
@@ -1057,6 +1062,11 @@
     },
     "The address is bound to an installation key; an announced address change withdraws the route.": {
       "plain": "The address depends on this installation key; Gozar stops sharing it if it changes.",
+      "decision": false,
+      "kind": "note"
+    },
+    "The address is random for each connection; an announced address change withdraws the route.": {
+      "plain": "The address is new for each connection; Gozar stops sharing it if it changes.",
       "decision": false,
       "kind": "note"
     },

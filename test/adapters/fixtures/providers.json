@@ -11,6 +11,11 @@
       "definition": "providers/tailscale-private/definition.json"
     },
     {
+      "id": "tunnl-gg-temporary",
+      "module": "providers/tunnl-gg-temporary/index.mjs",
+      "definition": "providers/tunnl-gg-temporary/definition.json"
+    },
+    {
       "id": "localhost-run",
       "module": "providers/localhost-run/index.mjs",
       "definition": "providers/localhost-run/definition.json"

@@ -98,6 +98,19 @@ test('tunnl.gg starts, proves, stops and cleans up through the generic operation
  assert.equal(keyDigest(retainedIdentity),run.seen.identityDigest,'retained installation key matches the full bytes of the temporary session copy');
 });
 
+test('the temporary tunnl.gg address starts without a key or account and leaves no key behind',async t=>{
+ const w=await world(t,{providerId:'tunnl-gg-temporary',announce:()=>EVENT('https://quiet-owl-1a2b3c4d.tunnl.gg')});
+ const c=await w.candidate();assert.equal(c.eligible,true,JSON.stringify(c.unmet));assert.equal(c.properties.needsAccount,false);
+ const route=await w.api.expose({...w.q,wait:'verified',approval:w.approval(c)});
+ assert.equal(route.published,'https://quiet-owl-1a2b3c4d.tunnl.gg');
+ const [run]=w.runs;
+ assert.ok(run.args.includes('random@proxy.tunnl.gg')&&run.args.includes('output=json')&&run.args.includes('IdentityFile=none'));
+ assert.equal(existsSync(join(w.home,'identities','ed25519')),false,'no installation key is made');
+ const closed=await w.api.closeRoute({home:w.home,handle:route.handle,mode:'remove'});
+ assert.equal(closed.cleanup.state,'confirmed');
+ assert.equal(existsSync(run.seen.knownHosts),false,'private files are removed with the session');
+});
+
 test('the invalid canned hostname of a generic fixture is refused: no route is published and nothing stays owned',async t=>{
  const w=await world(t,{announce:()=>'https://fixture.lhr.life\n'});
  const c=await w.candidate();assert.ok(c.candidateToken);

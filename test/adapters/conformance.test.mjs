@@ -185,7 +185,7 @@ export async function conform(adapter) {
 
 // --- Discovery: the registry is the only path ------------------------------------------------------------
 
-test('every adapter directory has exactly one registry entry and the ten load in registry order', async () => {
+test('every adapter directory has exactly one registry entry and all load in registry order', async () => {
   const manifest = JSON.parse(await readFile(tenManifest, 'utf8'));
   const directories = (await readdir(join(adaptersRoot, 'providers'))).filter(name => !name.startsWith('_')).sort(); // _shared holds code several providers import; it is not a provider
   assert.deepEqual(directories, manifest.providers.map(entry => entry.id).sort(), 'a directory without an entry (or an entry without a directory) is invisible or broken');

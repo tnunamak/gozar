@@ -53,9 +53,9 @@ function accepts(completion, rule) {
   try { return predicate(JSON.parse(completion.stdout), rule); } catch { return false; }
 }
 
-test('ten full mode definitions, each covered by concrete fixtures', () => {
-  assert.equal(definitions.length, 10);
-  assert.equal(new Set(definitions.map(item => item.id)).size, 10);
+test('eleven full mode definitions, each covered by concrete fixtures', () => {
+  assert.equal(definitions.length, 11);
+  assert.equal(new Set(definitions.map(item => item.id)).size, 11);
   for (const definition of definitions) {
     assert.ok(definition.label && definition.reason && definition.actions.length);
     assert.ok(definition.recipes.detect);
@@ -137,6 +137,20 @@ test('transport modes and named route remain distinct and owner-scoped', () => {
   assert.equal(named.transport.dnsMutation, false);
   assert.equal(named.transport.tunnelMutation, false);
   assert.ok(!named.recipes.create.args.includes('--token'));
+});
+
+test('temporary tunnl.gg needs no key and no account, and promises no stable address', async () => {
+  const shipped = manifest.providers.find(provider => provider.id === 'tunnl-gg-temporary');
+  const { adapter } = await json(`adapters/${shipped.definition}`);
+  const recipe = definitions.find(item => item.id === 'tunnl-gg-temporary').recipes.create;
+  assert.deepEqual(definitionErrors(adapter), []);
+  assert.equal(adapter.capabilities.needsAccount, false);
+  assert.equal(adapter.capabilities.address.stability, 'ephemeral');
+  assert.equal(adapter.capabilities.protocols.oauthDcr, false);
+  assert.ok(recipe.args.includes('random@proxy.tunnl.gg') && recipe.args.includes('IdentityFile=none'));
+  assert.ok(!recipe.args.some(arg => arg.startsWith('stable@') || arg.includes('installIdentityPath')));
+  const order = manifest.providers.map(provider => provider.id);
+  assert.ok(order.indexOf('tunnl-gg-temporary') < order.indexOf('localhost-run'), 'the relay that does not slow a trial down is tried first');
 });
 
 test('stable tunnl.gg requires account enrollment and keeps its session and TLS limits', async () => {
