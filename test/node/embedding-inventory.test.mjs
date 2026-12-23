@@ -221,6 +221,18 @@ test('admitted wrapper gates each supported kind without changing inventory pres
 
 // The approved ways table: the four sentences of each way and its first turn-on confirmation. `{app}` is where the app's name goes.
 const approvedWayCopy = {
+ "tunnl-gg-temporary": {
+  "title": "Temporary tunnl.gg address",
+  "sentenceName": "the temporary tunnl.gg address",
+  "address": "You get a public web address for a quick test. It is new each time you connect and ends after a day at most.",
+  "cost": "It is free and needs no account.",
+  "needs": "The ssh command must already be on this computer.",
+  "readers": "tunnl.gg carries everything that passes through and can read it.",
+  "confirm": {
+   "title": "Turn on a temporary tunnl.gg address?",
+   "body": "{app} will get a public web address from tunnl.gg. It is free and needs no account. tunnl.gg carries everything that passes through and can read it. The address is new each time."
+  }
+ },
  "localhost-run": {
   "title": "Temporary address",
   "sentenceName": "the temporary address",
@@ -396,6 +408,7 @@ test('built-in provider inventory and setup actions carry person-facing copy', a
   'ngrok-tcp-passthrough': 'Starting this type of address is unavailable in this release.',
   'ngrok-tls-passthrough': 'Starting this type of address is unavailable in this release.',
   'tunnl-gg': 'This app cannot guide tunnl.gg key registration yet.',
+  'tunnl-gg-temporary': 'This way is for quick tests from a terminal.',
  });
  for(const adapter of adapters) {
   for(const [id,{person}] of Object.entries(adapter.definition.setupCopy)) checkPerson(person,adapter.id+' '+id);

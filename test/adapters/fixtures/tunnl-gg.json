@@ -1,7 +1,8 @@
 {
   "provenance": "Sanitized tunnl.gg JSON event shape from a relay probe; no credentials.",
   "adapterIds": [
-    "tunnl-gg"
+    "tunnl-gg",
+    "tunnl-gg-temporary"
   ],
   "cases": [
     {

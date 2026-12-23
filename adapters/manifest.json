@@ -3,6 +3,7 @@
   "definitions": [
     "tailscale-funnel.definition.json",
     "tailscale-private.definition.json",
+    "tunnl-gg-temporary.definition.json",
     "localhost-run.definition.json",
     "lan.definition.json",
     "own-address.definition.json",
@@ -31,6 +32,7 @@
   "normalizedDefinitions": [
     "tailscale-funnel.definition.json",
     "tailscale-private.definition.json",
+    "tunnl-gg-temporary.definition.json",
     "localhost-run.definition.json",
     "lan.definition.json",
     "own-address.definition.json",
@@ -54,7 +56,8 @@
     "tailscale-private.definition.json",
     "lan.definition.json",
     "own-address.definition.json",
-    "tunnl-gg.definition.json"
+    "tunnl-gg.definition.json",
+    "tunnl-gg-temporary.definition.json"
   ],
   "nextDrop": [
     "ngrok-https-edge",
@@ -78,6 +81,11 @@
       "id": "tailscale-private",
       "module": "providers/tailscale-private/index.mjs",
       "definition": "providers/tailscale-private/definition.json"
+    },
+    {
+      "id": "tunnl-gg-temporary",
+      "module": "providers/tunnl-gg-temporary/index.mjs",
+      "definition": "providers/tunnl-gg-temporary/definition.json"
     },
     {
       "id": "localhost-run",
