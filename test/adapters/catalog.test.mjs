@@ -150,6 +150,7 @@ test('temporary tunnl.gg needs no key and no account, and promises no stable add
   assert.ok(recipe.args.includes('random@proxy.tunnl.gg') && recipe.args.includes('IdentityFile=none'));
   assert.ok(!recipe.args.some(arg => arg.startsWith('stable@') || arg.includes('installIdentityPath')));
   const order = manifest.providers.map(provider => provider.id);
+  assert.ok(definitions.find(item => item.id === 'tunnl-gg-temporary').capabilityRecords.every(row => row.capabilities.oauthDcr !== true), 'both definitions say that no lasting sign-in can be proved');
   assert.ok(order.indexOf('tunnl-gg-temporary') < order.indexOf('localhost-run'), 'the relay that does not slow a trial down is tried first');
 });
 
