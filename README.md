@@ -148,7 +148,7 @@ The examples below use npx with an explicit package, so they do not require a gl
 
 The npm package includes the compiled WASM core and JavaScript bindings. You do not need Rust or wasm-bindgen to use it.
 
-localhost.run needs OpenSSH. tunnl.gg needs `ssh`, `ssh-keygen`, and a registered installation key. Tailscale needs a signed-in client with permission for the selected route. Cloudflare named tunnels need `cloudflared` and `bash` on PATH.
+localhost.run needs OpenSSH. A temporary tunnl.gg address (`tunnl-gg-temporary`) needs only `ssh`; a stable one (`tunnl-gg`) also needs `ssh-keygen` and a registered installation key. Tailscale needs a signed-in client with permission for the selected route. Cloudflare named tunnels need `cloudflared` and `bash` on PATH.
 
 ## Share a local service
 
