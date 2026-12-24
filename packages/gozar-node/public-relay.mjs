@@ -67,14 +67,32 @@ function pinnedResponse(url, address, options = {}, evidence = []) {
   });
 }
 
+// One connection to the resolver can fail to open while another, made at the same moment, opens in milliseconds. Waiting
+// for it spends the whole probe limit, so a question with no answer yet is asked again on a second connection. The first
+// answer counts and ends the other. A question that fails at once is not asked again.
+const secondLookupAfterMs = 500;
+function askResolver(endpoint, { signal, timeoutMs }) {
+  const settled = new AbortController();
+  const ask = async () => {
+    const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
+    if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
+    try { return await response.json(); } catch { throw proofError('BAD_ANSWER', 'Public DNS response is invalid'); }
+  };
+  return new Promise((resolve,reject) => {
+    let open = 0, failure, second;
+    const end = () => { clearTimeout(second); settled.abort(); };
+    const run = () => { open++; ask().then(document => { end(); resolve(document); }, error => { failure ??= error; if (--open === 0) { end(); reject(failure); } }); };
+    second = setTimeout(run, secondLookupAfterMs);
+    run();
+  });
+}
+
 export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } = {}) {
   const origin = safeOrigin(value), url = new URL(origin);
   if (url.protocol !== 'https:' || isIP(url.hostname.replace(/^\[|\]$/g,''))) throw new Error('Public relay verification requires an HTTPS DNS hostname');
   const answers = await Promise.all([1,28].map(async type => {
     const endpoint = new URL(resolver); endpoint.searchParams.set('name',url.hostname); endpoint.searchParams.set('type',String(type));
-    const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal, timeoutMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
-    if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
-    let document; try { document = await response.json(); } catch { throw proofError('BAD_ANSWER', 'Public DNS response is invalid'); }
+    const document = await askResolver(endpoint,{ signal, timeoutMs });
     if (![0,3].includes(document.Status) || document.TC === true) throw proofError(Number.isInteger(document.Status) && document.TC !== true ? `DNS_STATUS_${document.Status}` : 'DNS_TRUNCATED', 'Public DNS answer failed or was truncated');
     const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
     if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
