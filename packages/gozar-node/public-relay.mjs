@@ -74,16 +74,18 @@ function pinnedResponse(url, address, options = {}, evidence = []) {
 const secondLookupAfterMs = 500;
 function askResolver(endpoint, read, { signal, timeoutMs }) {
   const settled = new AbortController(), began = performance.now();
+  let unusable;
   const ask = async () => {
     const leftMs = Math.max(1, timeoutMs - (performance.now() - began));
     const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs: leftMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
     if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
-    return read(await json(response, 'Public DNS response is invalid'));
+    const document = await json(response, 'Public DNS response is invalid');
+    try { return read(document); } catch (error) { unusable ??= error; throw error; }
   };
   return new Promise((resolve,reject) => {
     let open = 0, failure, second;
     const end = () => { clearTimeout(second); settled.abort(); };
-    const run = () => { open++; ask().then(answer => { end(); resolve(answer); }, error => { if (error.limit?.name === 'request') error.limit.ms = timeoutMs; failure ??= error; if (--open === 0) { end(); reject(failure); } }); };
+    const run = () => { open++; ask().then(answer => { end(); resolve(answer); }, error => { if (error.limit?.name === 'request') error.limit.ms = timeoutMs; failure ??= error; if (--open === 0) { end(); reject(unusable ?? failure); } }); };
     second = setTimeout(run, secondLookupAfterMs);
     run();
   });
@@ -92,6 +94,8 @@ function askResolver(endpoint, read, { signal, timeoutMs }) {
 export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } = {}) {
   const origin = safeOrigin(value), url = new URL(origin);
   if (url.protocol !== 'https:' || isIP(url.hostname.replace(/^\[|\]$/g,''))) throw new Error('Public relay verification requires an HTTPS DNS hostname');
+  // A failed question ends the other one too.
+  const ended = new AbortController(), either = AbortSignal.any([ended.signal, ...(signal ? [signal] : [])]);
   const answers = await Promise.all([1,28].map(async type => {
     const endpoint = new URL(resolver); endpoint.searchParams.set('name',url.hostname); endpoint.searchParams.set('type',String(type));
     return askResolver(endpoint,document => {
@@ -99,8 +103,8 @@ export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } =
       const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
       if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
       return addresses;
-    },{ signal, timeoutMs });
-  }));
+    },{ signal: either, timeoutMs });
+  })).finally(() => ended.abort());
   const addresses = [...new Set(answers.flat())];
   if (!addresses.length) throw proofError('DNS_NO_ADDRESS', 'Public DNS returned no usable public address');
   return { origin, hostname:url.hostname, resolver, resolvedIp:addresses[0], addresses, publicDns:true };
