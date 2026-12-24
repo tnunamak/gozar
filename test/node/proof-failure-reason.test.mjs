@@ -6,8 +6,12 @@ import https from 'node:https';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
+import net from 'node:net';
+import { writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { createGozar } from '@tnunamak/gozar';
 import { createTestingGozar, fakeRegistry } from '@tnunamak/gozar/testing';
+import { failedProof } from '../../packages/gozar-node/proof-failure.mjs';
 import { PublicRelayVerifier } from '../../packages/gozar-node/public-relay.mjs';
 import { prepareHost } from '../../packages/gozar-node/host.mjs';
 import { createGate } from '../../packages/gozar-node/gate.mjs';
@@ -63,6 +67,7 @@ async function publicProbe(t, { timeoutMs = 300, probeWaitMs = 20_000, during = 
 }
 
 const identity = handler => options => dns(options) ?? handler(options);
+const broken = () => { const stream = new Readable({ read() { this.destroy(systemError('ECONNRESET')); } }); return stream; };
 for (const [name, handler, expected] of [
   ['the name server is silent', () => null, { step: 'name-server', reason: 'TIMEOUT', request: null }],
   ['the name server has no address', options => dns(options, { Status: 3 }), { step: 'name-server', reason: 'DNS_NO_ADDRESS', request: null }],
@@ -73,6 +78,12 @@ for (const [name, handler, expected] of [
   ['the answer is late', identity(() => null), { step: 'request', reason: 'TIMEOUT', request: 'identity' }],
   ['the answer is an error page', identity(() => ({ status: 502 })), { step: 'answer', reason: 'HTTP_502', request: 'identity' }],
   ['the answer is from another instance', identity(() => ({ json: { nonce: 'someone-else' } })), { step: 'answer', reason: 'WRONG_INSTANCE', request: 'identity' }],
+  ['the name server’s answer is cut off', () => ({ chunks: broken() }), { step: 'name-server', reason: 'ECONNRESET', request: null }],
+  ['the name server’s answer is too large', () => ({ chunks: [Buffer.alloc(40_000)] }), { step: 'name-server', reason: 'TOO_LARGE', request: null }],
+  ['the name server’s answer is not JSON', () => ({ chunks: [Buffer.from('<html>')] }), { step: 'name-server', reason: 'BAD_ANSWER', request: null }],
+  ['the name server’s answer has no status', options => dns(options, {}), { step: 'name-server', reason: 'BAD_ANSWER', request: null }],
+  ['the name server’s answer is truncated', options => dns(options, { Status: 0, TC: true }), { step: 'name-server', reason: 'DNS_TRUNCATED', request: null }],
+  ['the instance’s answer is cut off', identity(() => ({ chunks: broken() })), { step: 'answer', reason: 'ECONNRESET', request: 'identity' }],
 ]) {
   test(`a failed public proof names the step when ${name}`, async t => {
     network(t, handler);
@@ -86,6 +97,14 @@ for (const [name, handler, expected] of [
     for (const secret of [gate.challenge().identityPath, gate.challenge().nonce, '.gozar-', 'made-up']) assert.ok(!said.includes(secret), said);
   });
 }
+
+test('a stream that skips a frame is a bad sequence, not a buffered stream', async t => {
+  const nonce = 'made-up-nonce';
+  network(t, identity(options => options.path === '/made-up/identity' ? { json: { nonce } }
+    : { headers: { 'content-type': 'text/event-stream' }, chunks: [Buffer.from(`data: ${JSON.stringify({ nonce, sequence: 1 })}\n\n`)] }));
+  await assert.rejects(new PublicRelayVerifier().verify({ origin, vantage: 'public', authorization: { allowPublicRelay: true, expiresAtMs: Date.now() + 5000 },
+    challenge: { identityPath: '/made-up/identity', streamPath: '/made-up/stream', nonce }, requirements: { sse: true }, signal: AbortSignal.timeout(3000) }), { proofReason: 'BAD_SEQUENCE' });
+});
 
 test('a probe that is cancelled still says which request was waiting', async t => {
   let asked;
@@ -161,4 +180,109 @@ test('a re-check that fails carries the reason, and a re-check that passes drops
   assert.equal(again.verification.status, 'verified');
   assert.equal(again.verification.failure, undefined);
   await api.closeRoute({ home, handle: route.handle, mode: 'remove' });
+});
+
+// ---- an adapter's own proof -------------------------------------------------------------------------------------------
+// The echo fixture, given a re-check whose answer the test chooses through a file beside the provider.
+const REFRESHING = `
+import provider from './index.mjs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const file = name => new URL('./' + name, import.meta.url);
+export default {...provider,
+  async plan(ctx, request) {
+    if (existsSync(file('broken'))) throw Object.assign(new Error('made-up later fault'), { code: 'EPIPE' });
+    return provider.plan(ctx, request);
+  },
+  async prepareProof(ctx, request, attempt) {
+    const proof = await provider.prepareProof(ctx, request, attempt);
+    return {...proof, async refresh({ origin, attempt: current }) {
+      const mode = existsSync(file('mode')) ? readFileSync(file('mode'), 'utf8') : 'ok';
+      if (mode === 'throws') { await new Promise(resolve => setTimeout(resolve, 60)); throw Object.assign(new Error('made-up refusal'), { code: 'ECONNRESET' }); }
+      if (mode === 'resume') { writeFileSync(file('mode'), 'ok'); const real = Date.now; Date.now = () => real() + 3_600_000; }
+      const answer = { status: 'verified', attemptId: current.id, endpoint: origin, checkedAt: new Date(Date.now()).toISOString(),
+        validUntil: new Date(Date.now() + 5000).toISOString(), vantage: 'this-device', checks: ['nonce'], facts: [] };
+      const failure = { step: 'connect', request: 'identity', reason: 'ECONNREFUSED', elapsedMs: 5, limit: null };
+      if (mode === 'stated') return {...answer, status: 'unverified', failure };
+      if (mode === 'stated-then-broken') { writeFileSync(file('broken'), ''); return {...answer, status: 'unverified', failure }; }
+      if (mode === 'unsaid') return {...answer, status: 'unverified' };
+      if (mode === 'junk') return {...answer, status: 'unverified', failure: { step: '/made-up/path', request: 'made-up', reason: 'see https://made-up', elapsedMs: 'soon', limit: { name: 'made-up', ms: -1 }, note: 'made-up' } };
+      return answer;
+    }};
+  },
+};
+`;
+
+async function refreshing(t) {
+  const clock = Date.now;
+  t.after(() => { Date.now = clock; });
+  const removeHome = [];
+  const home = await scratch({ after: remove => removeHome.push(remove) }), id = 'own-proof', owner = 'own-proof-owner';
+  const registry = await fakeRegistry({ dir: `${home}/registry`, id, kinds: ['attached', 'session'], reach: 'this-device', transport: 'tcp', protocols: [], proofProtocol: 'echo' });
+  // Closed in the order the fixture needs: the route, then the app, then the provider it was opened through.
+  let route, api, app;
+  const sockets = new Set();
+  t.after(async () => {
+    if (route) await api.closeRoute({ home, handle: route.handle, mode: 'remove' });
+    for (const socket of sockets) socket.destroy();
+    if (app) await new Promise(resolve => app.close(resolve));
+    await registry.cleanup();
+    for (const remove of removeHome) await remove();
+  });
+  const folder = `${registry.root}/providers/${id}`;
+  await writeFile(`${folder}/observed.mjs`, REFRESHING);
+  const manifest = structuredClone(registry.manifest);
+  manifest.providers[0].module = `providers/${id}/observed.mjs`;
+  app = net.createServer(socket => { sockets.add(socket); socket.on('error', () => {}); socket.pipe(socket); });
+  await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
+  api = createGozar({ manifest, root: registry.root, identity: { instanceId: randomUUID(), bootId: randomUUID() } });
+  const wanted = query({ home, owner, target: `127.0.0.1:${app.address().port}`, providerId: id, usage: { kind: 'session', lifetimeMs: 60_000 }, requirements: { reach: 'this-device', transport: 'any', payloadAccess: 'allow-provider', address: 'any', setup: 'allow', protocols: [] } });
+  const choice = (await api.catalogRoutes(wanted)).candidates[0];
+  assert.ok(choice?.candidateToken, JSON.stringify(choice));
+  route = await api.expose({ ...wanted, operationId: 'own-proof', wait: 'verified', approval: { kind: 'route', candidateToken: choice.candidateToken, disclosureRevision: choice.disclosure.revision, consentFactsDigest: choice.consent.consentFactsDigest } });
+  const recheck = async mode => {
+    await writeFile(`${folder}/mode`, mode);
+    return (await api.routeStatus({ home, handle: route.handle })).verification;
+  };
+  return { recheck };
+}
+const stated = { step: 'connect', request: 'identity', reason: 'ECONNREFUSED', elapsedMs: 5, limit: null };
+
+test('a re-check by the adapter records its reason, and a passing one forgets it', async t => {
+  const { recheck } = await refreshing(t);
+  assert.deepEqual((await recheck('stated')).failure, stated);
+  const passed = await recheck('ok');
+  assert.equal(passed.status, 'verified');
+  assert.equal(passed.failure, undefined);
+  const unsaid = (await recheck('unsaid')).failure;
+  assert.deepEqual([unsaid?.step, unsaid?.reason], ['check', 'NOT_VERIFIED']);
+});
+
+test('a re-check that throws says what was thrown and how long it took', async t => {
+  const { recheck } = await refreshing(t);
+  await recheck('stated');
+  const { failure } = await recheck('throws');
+  assert.deepEqual([failure?.step, failure?.reason], ['check', 'ECONNRESET']);
+  assert.ok(failure.elapsedMs >= 50, String(failure.elapsedMs));
+});
+
+test('a reason already recorded is kept when something later in the same re-check throws', async t => {
+  const { recheck } = await refreshing(t);
+  assert.deepEqual((await recheck('stated-then-broken')).failure, stated);
+});
+
+test('a passing re-check that a resume sets aside says so', async t => {
+  const { recheck } = await refreshing(t);
+  const verification = await recheck('resume');
+  assert.equal(verification.status, 'unverified');
+  assert.deepEqual([verification.failure?.step, verification.failure?.reason], ['check', 'OBSERVATION_DISCARDED']);
+});
+
+test('a reason an adapter states is taken field by field', async t => {
+  const { recheck } = await refreshing(t);
+  assert.deepEqual((await recheck('junk')).failure, { step: 'check', request: null, reason: 'ERROR', elapsedMs: 0, limit: null });
+});
+
+test('a reason an outside validator states is taken field by field', () => {
+  const error = Object.assign(new Error('x'), { proof: { step: '/made-up', request: 'made-up', reason: 'made-up text', limit: { name: 'made-up', ms: 1 } }, code: 'ECONNRESET' });
+  assert.deepEqual(failedProof(error, { elapsedMs: 3 }), { step: 'request', request: null, reason: 'ECONNRESET', elapsedMs: 3, limit: null });
 });

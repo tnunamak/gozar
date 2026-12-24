@@ -10,7 +10,7 @@
 // openSessionRoute is the same redemption over the existing session machinery. A session holds the same heartbeat lease only when
 // its request says `ownerLease: true`. The expiry counts awake time on one boot (lease-clock.mjs), and a restarted owner takes a
 // held lease back with adoptRouteLease. Helpers the detached controller starts end with it (startHelperLifeline).
-import { failedProof } from './proof-failure.mjs';
+import { failedProof, statedFailure } from './proof-failure.mjs';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -1126,16 +1126,18 @@ export async function runAttachedController(directory, runtime = {}) {
     return true;
   }
 
+  // The reason the view shows for a route that is not verified. A passing result that is set aside says so too.
+  function noteProof(verified, checked, started) {
+    if (verified) delete lease.proofFailure;
+    else lease.proofFailure = checked.failure ? statedFailure(checked.failure) : { step: 'check', request: null, reason: checked.status === 'verified' ? 'OBSERVATION_DISCARDED' : 'NOT_VERIFIED', elapsedMs: Math.max(0, Math.round(now() - started)), limit: null };
+  }
+
   async function checkProof(sse) {
     const endpoint = lease.origin ?? receipt.origin;
     const started=now(),activeAttempt=attempt,epoch=clock.resumes;
     const checked = proofSession ? await proofSession.verify({ origin: endpoint, receipt, attempt })
       : await adapter.verify(gated ? { ...read, verifyChallenge: gateChecked(sse) } : read, receipt);
-    // The reason the view shows for a route that is not verified. A passing result that is set aside says so too.
-    const outcome = verified => {
-      if (verified) delete lease.proofFailure;
-      else lease.proofFailure = checked.failure ?? { step: 'check', request: null, reason: checked.status === 'verified' ? 'OBSERVATION_DISCARDED' : 'NOT_VERIFIED', elapsedMs: Math.max(0, Math.round(now() - started)), limit: null };
-    };
+    const outcome = verified => noteProof(verified, checked, started);
     if (proofSession) {
       if (checked.attemptId !== attempt.id || checked.endpoint !== endpoint || attempt.signal.aborted || now() >= attempt.deadlineMs || releasing || ownerLost) {
         outcome(false);
@@ -1216,7 +1218,7 @@ export async function runAttachedController(directory, runtime = {}) {
   function observeClock(){
     const {awake,resumed}=clock.sample();
     if(resumed&&lease.state==='usable'&&!ownerLost&&!releasing&&initialSettled&&!failure){
-      lease.state='unverified';void save().catch(()=>{});
+      lease.state='unverified';noteProof(false,{status:'verified'},now());void save().catch(()=>{});
       reproveAfterResume=true;void verify().catch(()=>{});
     }
     return awake;
@@ -1230,6 +1232,7 @@ export async function runAttachedController(directory, runtime = {}) {
     await refreshRuntimeFacts();
     if(!await enforceConsent())return;
     if (proofAuthorityLost() || (proofSession && !proofSession.refresh)) return;
+    const before=lease.proofFailure, began=now();
     try {
       const epoch=clock.resumes;
       attempt={id:randomUUID(),nonce:randomBytes(32).toString('hex'),deadlineMs:session?Math.min(bootstrap.expiresAtMs,now()+120000):now()+120000,signal:proofAbort.signal};
@@ -1240,21 +1243,29 @@ export async function runAttachedController(directory, runtime = {}) {
         : await checkProof(false);
       if(proofAuthorityLost())return;
       if (proofSession) {
-        if (verification.attemptId !== attempt.id || verification.endpoint !== lease.origin || attempt.signal.aborted || now() >= attempt.deadlineMs || releasing) return;
+        if (verification.attemptId !== attempt.id || verification.endpoint !== lease.origin || attempt.signal.aborted || now() >= attempt.deadlineMs || releasing) { noteProof(false, verification, started); return; }
         if (!proofObservedDuring(verification, started, now())) {
           // Retain the original evidence, but withdraw readiness on invalid time.
           lease.state = 'unverified';
+          noteProof(false, verification, started);
           await save();
           return;
         }
         lease.proof = verification;
         lease.facts = [...(adapter.definition.facts ?? []), ...(verification.facts ?? [])];
+        noteProof(verification.status === 'verified', verification, started);
       }
       if(!await enforceConsent()||proofAuthorityLost())return;
       // A proof attempt that spans a resume may have been observed before it.
-      if(resumedSince(epoch)){lease.state='unverified';reproveAfterResume=true;await save();return;}
+      if(resumedSince(epoch)){lease.state='unverified';if(verification.status==='verified')noteProof(false,verification,started);reproveAfterResume=true;await save();return;}
       lease.state = verification.status === 'verified' ? 'usable' : 'unverified'; lease.checkedAtMs = Date.parse(verification.checkedAt); lease.sseChecked = false; await save();
-    } catch (error) { if (!proofAuthorityLost()) { lease.state = 'unverified'; lease.proofFailure = failedProof(error, { progress: { step: 'check' }, elapsedMs: 0 }); await save(); } }
+    } catch (error) {
+      if (proofAuthorityLost()) return;
+      lease.state = 'unverified';
+      // A reason this attempt already recorded says more than what was thrown after it.
+      if (!lease.proofFailure || lease.proofFailure === before) lease.proofFailure = failedProof(error, { progress: { step: 'check' }, elapsedMs: now() - began });
+      await save();
+    }
   }
   async function removeRoute() {
     let observed;
@@ -1311,7 +1322,7 @@ export async function runAttachedController(directory, runtime = {}) {
       if (checked.status !== 'verified') throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn');
       if(!await enforceConsent()||proofAuthorityLost())return;
       // The first proof is not published when the machine slept after it was taken; it fails like any other first proof.
-      if (resumedSince(proofEpoch)) throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn');
+      if (resumedSince(proofEpoch)) { noteProof(false, checked, now()); throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn'); }
       lease.state = 'usable'; lease.checkedAtMs = Date.parse(checked.checkedAt); lease.sseChecked = gated && claimsSse;
       await save();
     } catch (cause) {

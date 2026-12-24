@@ -76,7 +76,7 @@ function askResolver(endpoint, { signal, timeoutMs }) {
   const ask = async () => {
     const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
     if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
-    try { return await response.json(); } catch { throw proofError('BAD_ANSWER', 'Public DNS response is invalid'); }
+    return json(response, 'Public DNS response is invalid');
   };
   return new Promise((resolve,reject) => {
     let open = 0, failure, second;
@@ -93,7 +93,7 @@ export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } =
   const answers = await Promise.all([1,28].map(async type => {
     const endpoint = new URL(resolver); endpoint.searchParams.set('name',url.hostname); endpoint.searchParams.set('type',String(type));
     const document = await askResolver(endpoint,{ signal, timeoutMs });
-    if (![0,3].includes(document.Status) || document.TC === true) throw proofError(Number.isInteger(document.Status) && document.TC !== true ? `DNS_STATUS_${document.Status}` : 'DNS_TRUNCATED', 'Public DNS answer failed or was truncated');
+    if (![0,3].includes(document?.Status) || document.TC === true) throw proofError(document?.TC === true ? 'DNS_TRUNCATED' : Number.isInteger(document?.Status) ? `DNS_STATUS_${document.Status}` : 'BAD_ANSWER', 'Public DNS answer failed or was truncated');
     const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
     if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
     return addresses;
@@ -125,9 +125,9 @@ export async function createPublicRelayTransport(origin,options = {}) {
   return { ...resolution, networkPath:'public-relay', tlsServername:resolution.hostname, request, evidence:request.evidence };
 }
 
-async function json(response) {
-  if (response.status !== 200) throw proofError(`HTTP_${response.status}`, `Public endpoint returned HTTP ${response.status}`);
-  try { return await response.json(); } catch (error) { throw error.proofReason ? error : proofError('BAD_ANSWER', 'Public endpoint returned invalid JSON'); }
+// Only text that is not JSON is a bad answer. A body that was cut off, too large or late keeps its own reason and limit.
+async function json(response, invalid) {
+  try { return await response.json(); } catch (error) { throw error instanceof SyntaxError ? proofError('BAD_ANSWER', invalid) : error; }
 }
 
 export class PublicRelayVerifier {
@@ -138,7 +138,9 @@ export class PublicRelayVerifier {
     const transport = await createPublicRelayTransport(origin,{ signal, timeoutMs:networkTimeoutMs, progress });
     const request = transport.request;
     Object.assign(progress, { step: 'connect', request: 'identity' });
-    const identity = await json(await request(origin+challenge.identityPath));
+    const answer = await request(origin+challenge.identityPath);
+    if (answer.status !== 200) throw proofError(`HTTP_${answer.status}`, `Public endpoint returned HTTP ${answer.status}`);
+    const identity = await json(answer, 'Public endpoint returned invalid JSON');
     if (identity.nonce !== challenge.nonce) throw proofError('WRONG_INSTANCE', 'Public route points to a different instance');
     let sse = false;
     const events = [];
@@ -154,7 +156,7 @@ export class PublicRelayVerifier {
           if (!frame.startsWith('data: ')) throw proofError('BAD_FRAME', 'Public SSE frame is invalid');
           let event; try { event=JSON.parse(frame.slice(6)); } catch { throw proofError('BAD_FRAME', 'Public SSE JSON is invalid'); }
           const at=performance.now();
-          if (event.nonce !== challenge.nonce || event.sequence !== events.length || (events.length && at-events.at(-1)<80)) throw proofError(event.nonce !== challenge.nonce ? 'WRONG_INSTANCE' : 'FRAMES_BUFFERED', 'Public SSE instance changed or frames were buffered');
+          if (event.nonce !== challenge.nonce || event.sequence !== events.length || (events.length && at-events.at(-1)<80)) throw proofError(event.nonce !== challenge.nonce ? 'WRONG_INSTANCE' : event.sequence !== events.length ? 'BAD_SEQUENCE' : 'FRAMES_BUFFERED', 'Public SSE instance changed or frames were buffered');
           events.push(at);
         }
       }
