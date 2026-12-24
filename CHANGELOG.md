@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.2
 
 ### Added
 
@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **One stuck name lookup no longer fails the check of a public address.** The check asks a public name server for the address. Sometimes one connection to it never opens, and the check waited for it until its 5 s limit. A question with no answer after 500 ms is now asked again on a second connection, and the first answer counts. No limit changed.
+- **One stuck name lookup no longer fails the check of a public address.** The check asks a public name server for the address. Sometimes one connection to it never opens, and the check waited for it until its 5 s limit. A question with no answer after 500 ms is now asked again on a second connection, and the first usable answer counts. No limit changed.
 
 ## 0.7.0
 
