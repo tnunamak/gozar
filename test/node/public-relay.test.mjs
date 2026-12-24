@@ -10,11 +10,16 @@ function network(t,handler) {
   t.mock.method(https,'request',(options,onResponse)=>{
     const request=new EventEmitter();let response;
     request.end=body=>{
-      calls.push({options,body});
-      queueMicrotask(()=>{
+      const call={options,body};calls.push(call);
+      // As https.request does, an aborted signal ends the request. An answer of null never comes.
+      options.signal?.addEventListener('abort',()=>request.destroy(Object.assign(new Error('aborted'),{code:'ABORT_ERR'})),{once:true});
+      queueMicrotask(async()=>{
         const answer=handler(options,body);
+        if(answer===null)return;
+        if(answer.afterMs)await new Promise(resolve=>setTimeout(resolve,answer.afterMs));
         const stream=answer.chunks ?? [Buffer.from(JSON.stringify(answer.json ?? {}))];
         response=Readable.from(stream,{objectMode:false});
+        call.response=response;
         response.statusCode=answer.status ?? 200;
         response.headers=answer.headers ?? {'content-type':'application/json'};
         let peer=options.hostname;
@@ -62,6 +67,65 @@ test('private DNS answers, peer mismatch, TLS failure and redirects fail closed'
     network(t,()=>answer);
     const request=createPinnedPublicRequest({origin:'https://service.example',resolvedIp:'8.8.8.8'});
     await assert.rejects(request('/'),/mismatch|redirects/);
+    t.mock.restoreAll();
+  }
+});
+
+const lookups=calls=>calls.filter(call=>call.options.hostname==='1.1.1.1');
+const asksA=options=>options.hostname==='1.1.1.1'&&new URL(options.path,'https://1.1.1.1').searchParams.get('type')==='1';
+
+test('a name lookup whose connection never opens is asked again on a second connection, and the stalled one is closed',async t=>{
+  let asked=0;
+  const calls=network(t,options=>asksA(options)&&asked++===0 ? null : dns(options));
+  const started=Date.now();
+  const resolution=await resolvePublicOrigin('https://service.example',{signal:AbortSignal.timeout(5000),timeoutMs:5000});
+  assert.equal(resolution.resolvedIp,'8.8.8.8');
+  assert.ok(Date.now()-started<2000,'well inside the limit of the proof');
+  assert.equal(lookups(calls).length,3);
+  const stalled=lookups(calls).find(call=>asksA(call.options));
+  assert.equal(stalled.options.signal.aborted,true);
+});
+
+test('a name lookup that is answered in time, or fails at once, is not asked twice',async t=>{
+  const calls=network(t,options=>dns(options));
+  await resolvePublicOrigin('https://service.example');
+  await new Promise(resolve=>setTimeout(resolve,700));
+  assert.equal(lookups(calls).length,2);
+  t.mock.restoreAll();
+  const failed=network(t,()=>({status:503}));
+  await assert.rejects(resolvePublicOrigin('https://service.example'),{proofReason:'HTTP_503'});
+  await new Promise(resolve=>setTimeout(resolve,700));
+  assert.equal(lookups(failed).length,2);
+});
+
+test('a name server that answers neither connection ends at the request limit',async t=>{
+  const calls=network(t,()=>null),started=Date.now();
+  await assert.rejects(resolvePublicOrigin('https://service.example',{timeoutMs:900}),{proofReason:'TIMEOUT',limit:{name:'request',ms:900}});
+  assert.ok(Date.now()-started<1300,'the second connection adds no time');
+  assert.equal(lookups(calls).length,4);
+});
+
+test('an unusable answer on one connection does not end the other, and counts when nothing better comes',async t=>{
+  const bad=[{json:{Status:2}},{json:{Status:0,TC:true}},{status:503},dns({hostname:'1.1.1.1',path:'/?type=1'},'10.0.0.1')];
+  for(const answer of bad){
+    let asked=0;
+    network(t,options=>asksA(options) ? asked++===0 ? {...dns(options),afterMs:650} : answer : dns(options));
+    assert.equal((await resolvePublicOrigin('https://service.example')).resolvedIp,'8.8.8.8');
+    t.mock.restoreAll();
+  }
+  let asked=0;
+  network(t,options=>asksA(options) ? asked++===0 ? null : bad[0] : dns(options));
+  await assert.rejects(resolvePublicOrigin('https://service.example',{timeoutMs:900}),{proofReason:'DNS_STATUS_2'});
+});
+
+test('an answer that ends the proof early is closed, not left to its time limit',async t=>{
+  for(const [badPath,requirements] of [['/id',{}],['/stream',{sse:true}]]){
+    const calls=network(t,options=>dns(options) ?? (options.path===badPath ? {status:500} : {json:{nonce:'n'}}));
+    await assert.rejects(new PublicRelayVerifier().verify({origin:'https://service.example',vantage:'public',authorization:{allowPublicRelay:true},
+      challenge:{identityPath:'/id',streamPath:'/stream',nonce:'n'},requirements}),{proofReason:'HTTP_500'});
+    const {response}=calls.find(call=>call.options.path===badPath);
+    if(!response.destroyed)await new Promise(resolve=>response.once('close',resolve));
+    assert.equal(response.destroyed,true);
     t.mock.restoreAll();
   }
 });

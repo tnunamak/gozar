@@ -3,6 +3,7 @@ import { BlockList, isIP } from 'node:net';
 import { Readable, Transform } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { safeOrigin } from './catalog.mjs';
+import { proofError } from './proof-failure.mjs';
 
 const resolver = 'https://1.1.1.1/dns-query';
 const ipv4Denied = new BlockList();
@@ -29,19 +30,22 @@ function pinnedResponse(url, address, options = {}, evidence = []) {
   return new Promise((resolve,reject) => {
     const limit = Math.min(options.maxResponseBytes ?? 65536,1048576);
     let received = 0, responseStarted = false, bodyStream;
+    const reached = step => { if (options.progress?.request) options.progress.step = step; };
+    reached('connect');
     const request = https.request({ hostname: url.hostname, port: url.port || 443, path: url.pathname + url.search,
       method: options.method ?? 'GET', headers: options.headers, servername: isIP(url.hostname) ? undefined : url.hostname,
       rejectUnauthorized: true, agent: false, signal: options.signal,
       lookup: (_name, lookupOptions, callback) => lookupOptions.all ? callback(null,[{address,family:isIP(address)}]) : callback(null,address,isIP(address)),
     }, response => {
       responseStarted = true;
-      if (response.socket.remoteAddress !== address || !response.socket.authorized) { clearTimeout(deadline); response.destroy(); request.destroy(); reject(new Error('Pinned TLS peer or certificate validation mismatch')); return; }
-      if (response.statusCode >= 300 && response.statusCode < 400) { clearTimeout(deadline); response.destroy(); request.destroy(); reject(new Error('Public relay redirects are not admitted')); return; }
+      reached('answer');
+      if (response.socket.remoteAddress !== address || !response.socket.authorized) { clearTimeout(deadline); response.destroy(); request.destroy(); reject(proofError('PEER_MISMATCH', 'Pinned TLS peer or certificate validation mismatch')); return; }
+      if (response.statusCode >= 300 && response.statusCode < 400) { clearTimeout(deadline); response.destroy(); request.destroy(); reject(proofError('REDIRECT', 'Public relay redirects are not admitted')); return; }
       evidence.push({ resolvedIp: address, tlsServername: url.hostname, tlsProtocol: response.socket.getProtocol(), status: response.statusCode,
         relayHeaders: headersForEvidence(response.headers), observedAtMs: Date.now() });
       const bounded = new Transform({ transform(chunk,_encoding,callback) {
         received += chunk.length;
-        callback(received > limit ? new Error('Public response exceeds byte limit') : null, received > limit ? undefined : chunk);
+        callback(received > limit ? proofError('TOO_LARGE', 'Public response exceeds byte limit') : null, received > limit ? undefined : chunk);
       } });
       bodyStream = bounded;
       response.once('end',()=>clearTimeout(deadline));
@@ -55,31 +59,58 @@ function pinnedResponse(url, address, options = {}, evidence = []) {
       if ([204,205].includes(response.statusCode)) { response.resume(); bounded.resume(); resolve(new Response(null,{ status: response.statusCode, headers })); }
       else resolve(new Response(Readable.toWeb(bounded),{ status: response.statusCode, headers }));
     });
-    const deadline = setTimeout(() => request.destroy(new Error('Public network request timed out')),options.timeoutMs ?? 10000);
+    const timeoutMs = options.timeoutMs ?? 10000;
+    const deadline = setTimeout(() => request.destroy(Object.assign(proofError('TIMEOUT', 'Public network request timed out'), { limit: { name: 'request', ms: timeoutMs } })),timeoutMs);
+    request.on('socket', socket => { socket.once('connect', () => reached('tls')); socket.once('secureConnect', () => reached('request')); });
     request.on('error',error => { clearTimeout(deadline); if (bodyStream) bodyStream.destroy(error); else if (!responseStarted) reject(error); });
     request.end(options.body);
+  });
+}
+
+// One connection to the resolver can fail to open while another, made at the same moment, opens in milliseconds. Waiting
+// for it spends the whole probe limit, so a question with no answer yet is asked again on a second connection. The first
+// usable answer counts and ends the other; an unusable one counts only when no other can still come. A question that fails
+// at once is not asked again. Both connections share one time limit.
+const secondLookupAfterMs = 500;
+function askResolver(endpoint, read, { signal, timeoutMs }) {
+  const settled = new AbortController(), began = performance.now();
+  let unusable;
+  const ask = async () => {
+    const leftMs = Math.max(1, timeoutMs - (performance.now() - began));
+    const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs: leftMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
+    if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
+    const document = await json(response, 'Public DNS response is invalid');
+    try { return read(document); } catch (error) { unusable ??= error; throw error; }
+  };
+  return new Promise((resolve,reject) => {
+    let open = 0, failure, second;
+    const end = () => { clearTimeout(second); settled.abort(); };
+    const run = () => { open++; ask().then(answer => { end(); resolve(answer); }, error => { if (error.limit?.name === 'request') error.limit.ms = timeoutMs; failure ??= error; if (--open === 0) { end(); reject(unusable ?? failure); } }); };
+    second = setTimeout(run, secondLookupAfterMs);
+    run();
   });
 }
 
 export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } = {}) {
   const origin = safeOrigin(value), url = new URL(origin);
   if (url.protocol !== 'https:' || isIP(url.hostname.replace(/^\[|\]$/g,''))) throw new Error('Public relay verification requires an HTTPS DNS hostname');
+  // A failed question ends the other one too.
+  const ended = new AbortController(), either = AbortSignal.any([ended.signal, ...(signal ? [signal] : [])]);
   const answers = await Promise.all([1,28].map(async type => {
     const endpoint = new URL(resolver); endpoint.searchParams.set('name',url.hostname); endpoint.searchParams.set('type',String(type));
-    const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal, timeoutMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
-    if (response.status !== 200) throw new Error('Public DNS resolver failed');
-    let document; try { document = await response.json(); } catch { throw new Error('Public DNS response is invalid'); }
-    if (![0,3].includes(document.Status) || document.TC === true) throw new Error('Public DNS answer failed or was truncated');
-    const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
-    if (addresses.some(address => !isPublicIp(address))) throw new Error('Public DNS returned a nonpublic IP address');
-    return addresses;
-  }));
+    return askResolver(endpoint,document => {
+      if (![0,3].includes(document?.Status) || document.TC === true) throw proofError(document?.TC === true ? 'DNS_TRUNCATED' : Number.isInteger(document?.Status) ? `DNS_STATUS_${document.Status}` : 'BAD_ANSWER', 'Public DNS answer failed or was truncated');
+      const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
+      if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
+      return addresses;
+    },{ signal: either, timeoutMs });
+  })).finally(() => ended.abort());
   const addresses = [...new Set(answers.flat())];
-  if (!addresses.length) throw new Error('Public DNS returned no usable public address');
+  if (!addresses.length) throw proofError('DNS_NO_ADDRESS', 'Public DNS returned no usable public address');
   return { origin, hostname:url.hostname, resolver, resolvedIp:addresses[0], addresses, publicDns:true };
 }
 
-export function createPinnedPublicRequest({ origin: value, resolvedIp, timeoutMs = 10000, signal } = {}) {
+export function createPinnedPublicRequest({ origin: value, resolvedIp, timeoutMs = 10000, signal, progress } = {}) {
   const origin = safeOrigin(value);
   if (!origin.startsWith('https:') || !isPublicIp(resolvedIp)) throw new Error('An HTTPS origin and approved public IP are required');
   const evidence = [];
@@ -88,7 +119,7 @@ export function createPinnedPublicRequest({ origin: value, resolvedIp, timeoutMs
     if (url.origin !== origin || url.username || url.password || url.hash) throw new Error('Request is outside the approved public origin');
     const declaredHost = Object.entries(options.headers ?? {}).find(([name]) => name.toLowerCase() === 'host');
     if (declaredHost && declaredHost[1] !== url.host) throw new Error('Host header differs from approved TLS origin');
-    return pinnedResponse(url,resolvedIp,{ timeoutMs, signal, ...options },evidence);
+    return pinnedResponse(url,resolvedIp,{ timeoutMs, signal, progress, ...options },evidence);
   };
   request.evidence = evidence;
   request.origin = origin; request.resolvedIp = resolvedIp; request.tlsServername = new URL(origin).hostname;
@@ -97,45 +128,54 @@ export function createPinnedPublicRequest({ origin: value, resolvedIp, timeoutMs
 
 export async function createPublicRelayTransport(origin,options = {}) {
   const resolution = await resolvePublicOrigin(origin,options);
-  const request = createPinnedPublicRequest({ ...resolution, timeoutMs:options.timeoutMs, signal:options.signal });
+  const request = createPinnedPublicRequest({ ...resolution, timeoutMs:options.timeoutMs, signal:options.signal, progress:options.progress });
   return { ...resolution, networkPath:'public-relay', tlsServername:resolution.hostname, request, evidence:request.evidence };
 }
 
-async function json(response) {
-  if (response.status !== 200) throw new Error(`Public endpoint returned HTTP ${response.status}`);
-  try { return await response.json(); } catch { throw new Error('Public endpoint returned invalid JSON'); }
+// An answer nobody will read must not hold its connection until the time limit.
+const closeBody = response => { response.body?.cancel?.()?.catch(() => {}); };
+
+// Only text that is not JSON is a bad answer. A body that was cut off, too large or late keeps its own reason and limit.
+async function json(response, invalid) {
+  try { return await response.json(); } catch (error) { throw error instanceof SyntaxError ? proofError('BAD_ANSWER', invalid) : error; }
 }
 
 export class PublicRelayVerifier {
   constructor({ protocolProbe, now = () => Math.floor(performance.timeOrigin + performance.now()) } = {}) { this.vantages = ['public']; this.protocolProbe = protocolProbe; this.now = now; }
-  async verify({ origin, vantage, authorization, challenge, requirements, signal, networkTimeoutMs = 10000 }) {
+  async verify({ origin, vantage, authorization, challenge, requirements, signal, networkTimeoutMs = 10000, progress = {} }) {
     if (vantage !== 'public' || authorization.allowPublicRelay !== true) throw new Error('Public relay authority is not enabled');
-    const transport = await createPublicRelayTransport(origin,{ signal, timeoutMs:networkTimeoutMs });
+    Object.assign(progress, { step: 'name-server', request: null });
+    const transport = await createPublicRelayTransport(origin,{ signal, timeoutMs:networkTimeoutMs, progress });
     const request = transport.request;
-    const identity = await json(await request(origin+challenge.identityPath));
-    if (identity.nonce !== challenge.nonce) throw new Error('Public route points to a different instance');
+    Object.assign(progress, { step: 'connect', request: 'identity' });
+    const answer = await request(origin+challenge.identityPath);
+    if (answer.status !== 200) { closeBody(answer); throw proofError(`HTTP_${answer.status}`, `Public endpoint returned HTTP ${answer.status}`); }
+    const identity = await json(answer, 'Public endpoint returned invalid JSON');
+    if (identity.nonce !== challenge.nonce) throw proofError('WRONG_INSTANCE', 'Public route points to a different instance');
     let sse = false;
     const events = [];
     if (requirements.sse) {
+      Object.assign(progress, { step: 'connect', request: 'stream' });
       const response = await request(origin+challenge.streamPath,{ headers:{accept:'text/event-stream'},maxResponseBytes:4096 });
-      if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('text/event-stream')) throw new Error('Public timed SSE endpoint unavailable');
+      if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('text/event-stream')) { closeBody(response); throw proofError(response.status === 200 ? 'NOT_A_STREAM' : `HTTP_${response.status}`, 'Public timed SSE endpoint unavailable'); }
       let buffer = '';
       for await (const chunk of response.body) {
         buffer += new TextDecoder().decode(chunk);
         while (buffer.includes('\n\n')) {
           const end = buffer.indexOf('\n\n'), frame=buffer.slice(0,end); buffer=buffer.slice(end+2);
-          if (!frame.startsWith('data: ')) throw new Error('Public SSE frame is invalid');
-          let event; try { event=JSON.parse(frame.slice(6)); } catch { throw new Error('Public SSE JSON is invalid'); }
+          if (!frame.startsWith('data: ')) throw proofError('BAD_FRAME', 'Public SSE frame is invalid');
+          let event; try { event=JSON.parse(frame.slice(6)); } catch { throw proofError('BAD_FRAME', 'Public SSE JSON is invalid'); }
           const at=performance.now();
-          if (event.nonce !== challenge.nonce || event.sequence !== events.length || (events.length && at-events.at(-1)<80)) throw new Error('Public SSE instance changed or frames were buffered');
+          if (event.nonce !== challenge.nonce || event.sequence !== events.length || (events.length && at-events.at(-1)<80)) throw proofError(event.nonce !== challenge.nonce ? 'WRONG_INSTANCE' : event.sequence !== events.length ? 'BAD_SEQUENCE' : 'FRAMES_BUFFERED', 'Public SSE instance changed or frames were buffered');
           events.push(at);
         }
       }
-      if (events.length !== 3) throw new Error('Public timed SSE sequence incomplete');
+      if (events.length !== 3) throw proofError('STREAM_INCOMPLETE', 'Public timed SSE sequence incomplete');
       sse=true;
     }
     let protocols = { streamableHttp:false, oauthDcr:false };
     if (requirements.streamableHttp || requirements.oauthDcr) {
+      Object.assign(progress, { step: 'connect', request: 'application' });
       if (!this.protocolProbe) throw new Error('Requested application protocol checks need a trusted probe profile');
       protocols = await this.protocolProbe({ origin, request, requirements, signal });
       if ((requirements.streamableHttp && protocols.streamableHttp !== true) || (requirements.oauthDcr && protocols.oauthDcr !== true)) throw new Error('Requested application protocol verification failed');

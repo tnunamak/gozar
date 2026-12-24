@@ -130,6 +130,7 @@ export function projectAttached(lease, { handle, now = Date.now() }) {
     : verificationOf(state, lease.checkedAtMs ?? null, checksFor(lease.properties?.proof?.checks, { sse: lease.sseChecked === true, origin: lease.origin ?? null }));
   verification.observedAt=verification.checkedAt??null;
   verification.subject=lease.proofSubject??null;
+  if(verification.status!=='verified'&&lease.proofFailure)verification.failure=lease.proofFailure;
   return view({binding:lease.binding, target: lease.target, bindTarget: lease.bindTarget, expiresAt: lease.expiresAt ?? (Number.isFinite(lease.expiresAtMs) ? iso(lease.expiresAtMs) : undefined), validUntil: lease.proof?.validUntil ?? lease.ingress?.validUntil, facts: lease.facts, now, handle, origin: lease.origin ?? null, published: state === 'usable' ? lease.origin ?? null : null, state, ownership: 'gozar-owned',
     properties: lease.properties ? completeProperties(lease.properties) : lease.properties, ingress: lease.ingress ?? null, verification,
     limits: limitsOf(lease.limits, 5_000), cleanup: lease.cleanup?.state === 'debt' ? { ...lease.cleanup, state: 'unconfirmed' } : lease.cleanup ?? { state: 'none' } });
@@ -167,7 +168,9 @@ export function recoveryHistory(last, message) {
 export function releasedView(last, handle) {
   const base = last ?? view({ handle, origin: null, published: null, state: 'released', ownership: handle.kind === 'external' ? 'external-owned' : 'gozar-owned',
     properties: unknownProperties(), verification: proven('unverified', null, []), limits: { recommendedPollIntervalMs: 60_000, idleTimeoutMs: null } });
-  return enrichRoute({ ...base, state: 'released', published: null, ingress: null, cleanup: { state: 'confirmed' }, verification: proven('unverified', base.verification.checkedAt, []) });
+  return enrichRoute({ ...base, state: 'released', published: null, ingress: null, cleanup: { state: 'confirmed' },
+    // A route refused at its first proof is already released when its error is read: the reason stays with it.
+    verification: { ...proven('unverified', base.verification.checkedAt, []), ...(base.verification.failure ? { failure: base.verification.failure } : {}) } });
 }
 
 // --- Dispatch -----------------------------------------------------------------------------------

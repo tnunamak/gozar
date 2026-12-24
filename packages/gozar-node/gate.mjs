@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { proofError } from './proof-failure.mjs';
 import { gozarError } from './error-normalizer.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -115,45 +116,50 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
       return { nonceRef, verifierRef };
     },
     // `fetchImpl` is a test seam: the global fetch is the only one production uses.
-    async verify(origin, { sse = false, signal, fetch: fetchImpl = fetch } = {}) {
+    // `progress` says which request is out, and that it was answered once it is; `fetch` tells no more than that.
+    async verify(origin, { sse = false, signal, fetch: fetchImpl = fetch, progress = {} } = {}) {
+      Object.assign(progress, { step: null, request: 'identity' });
       const identity = await fetchImpl(`${origin}${secretPath}/identity`, { redirect: 'error', signal });
-      if (!identity.ok || !identity.headers.get('content-type')?.startsWith('application/json')) throw new Error('Instance identity endpoint unavailable');
+      progress.step = 'answer';
+      if (!identity.ok || !identity.headers.get('content-type')?.startsWith('application/json')) throw proofError(identity.ok ? 'BAD_CONTENT_TYPE' : `HTTP_${identity.status}`, 'Instance identity endpoint unavailable');
       const reader = identity.body.getReader();
       let body = '';
       try {
         for (;;) {
           const { value, done } = await reader.read(); if (done) break;
-          if (Buffer.byteLength(body) + value.length > 1024) throw new Error('Identity probe output limit exceeded');
+          if (Buffer.byteLength(body) + value.length > 1024) throw proofError('TOO_LARGE', 'Identity probe output limit exceeded');
           body += new TextDecoder().decode(value);
         }
       } finally { await reader.cancel().catch(() => {}); }
       let identityValue;
-      try { identityValue = JSON.parse(body); } catch { throw new Error('Invalid instance proof response'); }
-      if (body.length > 1024 || !matches(identityValue.nonce)) throw new Error('Origin points to a different instance');
+      try { identityValue = JSON.parse(body); } catch { throw proofError('BAD_ANSWER', 'Invalid instance proof response'); }
+      if (body.length > 1024 || !matches(identityValue.nonce)) throw proofError('WRONG_INSTANCE', 'Origin points to a different instance');
       let streaming = false;
       if (sse) {
+        Object.assign(progress, { step: null, request: 'stream' });
         const response = await fetchImpl(`${origin}${secretPath}/stream`, { redirect: 'error', signal, headers: { accept: 'text/event-stream' } });
-        if (!response.ok || !response.headers.get('content-type')?.startsWith('text/event-stream')) throw new Error('Timed SSE endpoint unavailable');
+        progress.step = 'answer';
+        if (!response.ok || !response.headers.get('content-type')?.startsWith('text/event-stream')) throw proofError(response.ok ? 'NOT_A_STREAM' : `HTTP_${response.status}`, 'Timed SSE endpoint unavailable');
         const reader = response.body.getReader();
         let buffer = '', bytes = 0, sequence = 0, lastAt;
         try {
           for (;;) {
             const chunk = await reader.read(); if (chunk.done) break;
             bytes += chunk.value.length;
-            if (bytes > 4096) throw new Error('Timed SSE output limit exceeded');
+            if (bytes > 4096) throw proofError('TOO_LARGE', 'Timed SSE output limit exceeded');
             buffer += new TextDecoder().decode(chunk.value, { stream: true });
             while (buffer.includes('\n\n')) {
               const split = buffer.indexOf('\n\n'), frame = buffer.slice(0, split); buffer = buffer.slice(split + 2);
-              if (!frame.startsWith('data: ')) throw new Error('Unexpected SSE frame');
+              if (!frame.startsWith('data: ')) throw proofError('BAD_FRAME', 'Unexpected SSE frame');
               let event;
-              try { event = JSON.parse(frame.slice(6)); } catch { throw new Error('Invalid timed SSE proof frame'); }
+              try { event = JSON.parse(frame.slice(6)); } catch { throw proofError('BAD_FRAME', 'Invalid timed SSE proof frame'); }
               const at = performance.now();
-              if (!matches(event.nonce) || event.sequence !== sequence++ || (lastAt !== undefined && at - lastAt < 80)) throw new Error('Timed SSE frames buffered or instance changed');
+              if (!matches(event.nonce) || event.sequence !== sequence++ || (lastAt !== undefined && at - lastAt < 80)) throw proofError(!matches(event.nonce) ? 'WRONG_INSTANCE' : 'FRAMES_BUFFERED', 'Timed SSE frames buffered or instance changed');
               lastAt = at;
             }
           }
           streaming = sequence === 3;
-          if (!streaming) throw new Error('Timed SSE sequence incomplete');
+          if (!streaming) throw proofError('STREAM_INCOMPLETE', 'Timed SSE sequence incomplete');
         } finally { await reader.cancel().catch(() => {}); }
       }
       return { tls: new URL(origin).protocol === 'https:', instanceMatched: true, sse: streaming, streaming,

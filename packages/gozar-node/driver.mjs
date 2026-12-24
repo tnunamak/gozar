@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { failedProof } from './proof-failure.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -635,16 +636,24 @@ export class EffectDriver {
   }
   async verifyProbe(effect) {
     const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(new Error('Probe timed out')), bounded(effect.vantage && effect.vantage !== 'local' ? this.probeWaitMs ?? effect.timeoutMs : effect.timeoutMs, 5000, 600000));
+    const limitMs = bounded(effect.vantage && effect.vantage !== 'local' ? this.probeWaitMs ?? effect.timeoutMs : effect.timeoutMs, 5000, 600000);
+    const deadline = setTimeout(() => controller.abort(new Error('Probe timed out')), limitMs);
     this.probeControllers.add(controller);
-    try { return await this.verifyProbeBounded(effect, controller.signal); }
+    try { return await this.verifyProbeBounded(effect, controller.signal, limitMs); }
     finally { clearTimeout(deadline); this.probeControllers.delete(controller); }
   }
   cancelProbes() {
     for (const controller of this.probeControllers) controller.abort(new Error('Probe cancelled'));
     for (const request of this.activeRequests) request.destroy(new Error('Probe cancelled'));
   }
-  async verifyProbeBounded(effect, signal) {
+  async verifyProbeBounded(effect, signal, limitMs) {
+    // What the verifier says it is doing, kept so that a probe ended from outside can still say where it was.
+    const progress = {}, started = performance.now();
+    const reasonFor = error => {
+      const proof = failedProof(error, { progress, elapsedMs: performance.now() - started });
+      if (!signal.aborted) return proof;
+      return signal.reason?.message === 'Probe timed out' ? { ...proof, reason: 'TIMEOUT', limit: { name: 'probe', ms: limitMs } } : { ...proof, reason: 'CANCELLED', limit: null };
+    };
     const authorization = effect.probe ?? this.host.probe;
     const nowMs = this.nowMs();
     const origin = safeOrigin(effect.url ?? effect.origin);
@@ -659,23 +668,26 @@ export class EffectDriver {
       }
       let result;
       try { result = await Promise.race([this.probeExecutor.verify({ signal, origin, vantage, authorization: { ...authorization },
-        challenge: this.gate.challenge(), networkTimeoutMs: bounded(effect.timeoutMs, 5000, 120000), requirements: { httpsRequired: effect.tls === true || origin.startsWith('https:'), sse: Boolean(effect.sse), streamableHttp: Boolean(effect.streamableHttp), oauthDcr: Boolean(effect.oauthDcr) } }), new Promise((resolve, reject) => {
+        challenge: this.gate.challenge(), progress, networkTimeoutMs: bounded(effect.timeoutMs, 5000, 120000), requirements: { httpsRequired: effect.tls === true || origin.startsWith('https:'), sse: Boolean(effect.sse), streamableHttp: Boolean(effect.streamableHttp), oauthDcr: Boolean(effect.oauthDcr) } }), new Promise((resolve, reject) => {
         if (signal.aborted) reject(new Error('Probe cancelled'));
         else signal.addEventListener('abort', () => reject(new Error('Probe cancelled')), { once: true });
-      })]); } catch (error) { throw Object.assign(new Error('Trusted outside validation pending or failed'), { code: error.code ?? 'needs-validation' }); }
+      })]); } catch (error) { throw Object.assign(new Error('Trusted outside validation pending or failed'), { code: error.code ?? 'needs-validation', proof: reasonFor(error) }); }
       let receipt = result?.probeReceipt;
       const receivedAt = this.nowMs();
       const publicRelay = this.publicRelay === true && authorization.allowPublicRelay === true && vantage === 'public' && receipt?.networkPath === 'public-relay' && receipt.remote === false && receipt.publicDns === true && isPublicIp(receipt.resolvedIp) && receipt.tlsServername === new URL(origin).hostname;
       if (!receipt || receipt.nonceRef !== authorization.nonceRef || receipt.verifierRef !== authorization.verifierRef || receipt.origin !== origin ||
           receipt.vantage !== vantage || (!publicRelay && receipt.remote !== true) || receipt.observedAtMs < nowMs || receipt.observedAtMs > receivedAt || receipt.expiresAtMs <= receivedAt ||
           receipt.instanceMatched !== true || (origin.startsWith('https:') && receipt.tls !== true) ||
-          (effect.sse && receipt.sse !== true) || (effect.streamableHttp && receipt.streamableHttp !== true) || (effect.oauthDcr && receipt.oauthDcr !== true)) throw new Error('Trusted remote probe returned an invalid or incomplete receipt');
+          (effect.sse && receipt.sse !== true) || (effect.streamableHttp && receipt.streamableHttp !== true) || (effect.oauthDcr && receipt.oauthDcr !== true)) {
+        throw Object.assign(new Error('Trusted remote probe returned an invalid or incomplete receipt'), { proof: { ...reasonFor(), step: 'answer', request: null, reason: 'INVALID_RECEIPT' } });
+      }
       receipt = Object.fromEntries(['nonceRef', 'verifierRef', 'origin', 'vantage', 'remote', 'observedAtMs', 'expiresAtMs', 'tls', 'instanceMatched', 'sse', 'streamableHttp', 'oauthDcr', 'networkPath', 'publicDns', 'resolvedIp', 'resolver', 'tlsServername', 'relayHeaders'].map(key => [key, receipt[key]]));
       this.acceptedProbeReceipt = receipt; this.proofGeneration = effect.generation; this.proofProvenance = result.provenance;
       this.proofExpiries.set(effect.generation, Math.min(receipt.expiresAtMs, authorization.expiresAtMs));
       return { status: 200, vantage, probeReceipt: receipt, streaming: receipt.sse === true, streamableHttp: receipt.streamableHttp === true, oauthDcr: receipt.oauthDcr === true };
     }
-    const checked = await this.gate.verify(origin, { sse: Boolean(effect.sse), signal });
+    const checked = await this.gate.verify(origin, { sse: Boolean(effect.sse), signal, progress })
+      .catch(error => { throw Object.assign(error, { proof: reasonFor(error) }); });
     const observedAtMs = this.nowMs();
     const probeReceipt = { nonceRef: authorization.nonceRef, verifierRef: authorization.verifierRef, origin, vantage: 'local',
       observedAtMs, expiresAtMs: Math.min(observedAtMs + 15000, authorization.expiresAtMs), tls: checked.tls,

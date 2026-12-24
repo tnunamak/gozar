@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.2
+
+### Added
+
+- **Why a route is not verified.** A session or attached route view has `verification.failure` while its last proof did not pass: `{ step, request, reason, elapsedMs, limit }`. `step` says how far the proof got (name server, connecting, TLS, the request, the answer), and `limit` which time limit ended it. A route refused at its first proof carries it on `error.route`. It holds no messages, only short fixed words, and nothing is decided from it.
+
+### Fixed
+
+- **One stuck name lookup no longer fails the check of a public address.** The check asks a public name server for the address. Sometimes one connection to it never opens, and the check waited for it until its 5 s limit. A question with no answer after 500 ms is now asked again on a second connection, and the first usable answer counts. No limit changed.
+
 ## 0.7.0
 
 ### Added
