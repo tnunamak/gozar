@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Why a route is not verified.** A session or attached route view has `verification.failure` while its last proof did not pass: `{ step, request, reason, elapsedMs, limit }`. `step` says how far the proof got (name server, connecting, TLS, the request, the answer), and `limit` which time limit ended it. A route refused at its first proof carries it on `error.route`. It holds no messages, only short fixed words, and nothing is decided from it.
+
 ## 0.7.0
 
 ### Added

@@ -273,6 +273,17 @@ export type Ingress = {
       };
 };
 
+export interface ProofFailure {
+  /** `check` is a proof that was set aside or did not reach the network. */
+  step: 'name-server' | 'connect' | 'tls' | 'request' | 'answer' | 'check';
+  /** Which request of the proof was out; `null` before the first and for a step that is no request. */
+  request: 'identity' | 'stream' | 'application' | null;
+  /** A system error code or Gozar's own word for it, such as `ECONNREFUSED`, `TIMEOUT`, `HTTP_502` or `DNS_NO_ADDRESS`. Not a `GozarErrorCode`. */
+  reason: string;
+  elapsedMs: number;
+  /** The time limit that ended it: one request's, the probe's, or the whole proof's. */
+  limit: { name: 'request' | 'probe' | 'proof'; ms: number } | null;
+}
 export type RouteView = {
   consentFactsDigest?:string|null;
   consentChange?:{oldDigest:string;newDigest:string;nextAction:Action|null;reason:string};
@@ -292,7 +303,9 @@ export type RouteView = {
   properties: Properties;
   ingress: Ingress | null;
   /** `vantage` is where the last check actually ran from; a check made from this computer is 'this-device'. `checks` lists what that check made. */
-  verification: { status: 'verified' | 'unverified'; observedAt:string|null;subject:ProofSubject|null;checkedAt: string | null; vantage: ProofVantage; checks: ProofCheck[]; validUntil: Observation<string>; results: {check: ProofCheck; status: 'passed' | 'failed' | 'unknown'}[] };
+  verification: { status: 'verified' | 'unverified'; observedAt:string|null;subject:ProofSubject|null;checkedAt: string | null; vantage: ProofVantage; checks: ProofCheck[]; validUntil: Observation<string>; results: {check: ProofCheck; status: 'passed' | 'failed' | 'unknown'}[];
+    /** Why the last proof of a session or attached route did not pass. Absent while verified; for people and logs, no decision reads it. */
+    failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };
   cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; message?: string;nextAction:Action|null };
 };

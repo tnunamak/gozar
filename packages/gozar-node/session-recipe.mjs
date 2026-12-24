@@ -122,8 +122,8 @@ export function sessionProbeExecutor({ runtime, gate, now }) {
   if (runtime.probeExecutor) return runtime.probeExecutor;
   if (!runtime.dispatchEffect) return new PublicRelayVerifier();
   return { vantages: ['public', 'tailnet', 'lan'],
-    async verify({ origin, vantage, authorization, requirements, signal }) {
-      const checked = await gate.verify(origin, { sse: requirements.sse, signal, fetch: runtime.fetch });
+    async verify({ origin, vantage, authorization, requirements, signal, progress }) {
+      const checked = await gate.verify(origin, { sse: requirements.sse, signal, fetch: runtime.fetch, progress });
       const observedAtMs = now();
       return { probeReceipt: { nonceRef: authorization.nonceRef, verifierRef: authorization.verifierRef, origin, vantage, remote: true, observedAtMs,
         expiresAtMs: Math.min(observedAtMs + 15000, authorization.expiresAtMs), tls: checked.tls, instanceMatched: checked.instanceMatched, sse: checked.sse,

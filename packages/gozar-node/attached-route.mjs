@@ -10,6 +10,7 @@
 // openSessionRoute is the same redemption over the existing session machinery. A session holds the same heartbeat lease only when
 // its request says `ownerLease: true`. The expiry counts awake time on one boot (lease-clock.mjs), and a restarted owner takes a
 // held lease back with adoptRouteLease. Helpers the detached controller starts end with it (startHelperLifeline).
+import { failedProof } from './proof-failure.mjs';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -1059,16 +1060,21 @@ export async function runAttachedController(directory, runtime = {}) {
     ? adapter.definition.capabilities?.protocols?.sse === true && bootstrap.request.requirements?.protocols?.includes('sse') === true
     : adapter.definition.capabilities?.protocols?.sse === true;
   const gateChecked = sse => async origin => {
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), sse ? 15_000 : 5_000);
+    const limitMs = sse ? 15_000 : 5_000, progress = {}, started = performance.now();
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), limitMs);
     try {
       // A recipe session is proven through the driver's authorized-vantage probe (exact origin, the vantage the core asked for, this attempt's nonce, SSE,
       // protocols). Every other route is proven from this device through the gate.
       const vantage = recipeSession
         ? (await admitted.prove({ origin, signal: controller.signal, deadlineMs: bootstrap.expiresAtMs })).vantage
-        : (await gate.verify(origin, { sse, signal: controller.signal, fetch: runtime.fetch }), 'this-device');
+        : (await gate.verify(origin, { sse, signal: controller.signal, fetch: runtime.fetch, progress }), 'this-device');
       return { status: 'verified', checkedAt: new Date(now()).toISOString(), vantage };
     }
-    catch { return { status: 'unverified', checkedAt: new Date(now()).toISOString() }; }
+    catch (error) {
+      const failure = failedProof(error, { progress, elapsedMs: performance.now() - started });
+      if (controller.signal.aborted) Object.assign(failure, { reason: 'TIMEOUT', limit: { name: 'proof', ms: limitMs } });
+      return { status: 'unverified', checkedAt: new Date(now()).toISOString(), failure };
+    }
     finally { clearTimeout(timer); }
   };
   const gated = runtime.validation !== 'none';
@@ -1125,13 +1131,20 @@ export async function runAttachedController(directory, runtime = {}) {
     const started=now(),activeAttempt=attempt,epoch=clock.resumes;
     const checked = proofSession ? await proofSession.verify({ origin: endpoint, receipt, attempt })
       : await adapter.verify(gated ? { ...read, verifyChallenge: gateChecked(sse) } : read, receipt);
+    // The reason the view shows for a route that is not verified. A passing result that is set aside says so too.
+    const outcome = verified => {
+      if (verified) delete lease.proofFailure;
+      else lease.proofFailure = checked.failure ?? { step: 'check', request: null, reason: checked.status === 'verified' ? 'OBSERVATION_DISCARDED' : 'NOT_VERIFIED', elapsedMs: Math.max(0, Math.round(now() - started)), limit: null };
+    };
     if (proofSession) {
       if (checked.attemptId !== attempt.id || checked.endpoint !== endpoint || attempt.signal.aborted || now() >= attempt.deadlineMs || releasing || ownerLost) {
+        outcome(false);
         return { ...checked, status: 'unverified' };
       }
     }
     const observed=Date.parse(checked.checkedAt);
-    if(resolverLost||activeAttempt!==attempt||attempt.signal.aborted||releasing||ownerLost||now()>=attempt.deadlineMs||!proofObservedDuring(checked,started,now())||resumedSince(epoch))return {...checked,status:'unverified'};
+    if(resolverLost||activeAttempt!==attempt||attempt.signal.aborted||releasing||ownerLost||now()>=attempt.deadlineMs||!proofObservedDuring(checked,started,now())||resumedSince(epoch)){outcome(false);return {...checked,status:'unverified'};}
+    outcome(checked.status==='verified');
     // The observation is staged until every common guard has passed: a stale, malformed or out-of-window observation leaves the prior proof and facts as they were.
     if (proofSession) {
       lease.proof = checked;
@@ -1241,7 +1254,7 @@ export async function runAttachedController(directory, runtime = {}) {
       // A proof attempt that spans a resume may have been observed before it.
       if(resumedSince(epoch)){lease.state='unverified';reproveAfterResume=true;await save();return;}
       lease.state = verification.status === 'verified' ? 'usable' : 'unverified'; lease.checkedAtMs = Date.parse(verification.checkedAt); lease.sseChecked = false; await save();
-    } catch { if (!proofAuthorityLost()) { lease.state = 'unverified'; await save(); } }
+    } catch (error) { if (!proofAuthorityLost()) { lease.state = 'unverified'; lease.proofFailure = failedProof(error, { progress: { step: 'check' }, elapsedMs: 0 }); await save(); } }
   }
   async function removeRoute() {
     let observed;
