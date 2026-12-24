@@ -69,19 +69,21 @@ function pinnedResponse(url, address, options = {}, evidence = []) {
 
 // One connection to the resolver can fail to open while another, made at the same moment, opens in milliseconds. Waiting
 // for it spends the whole probe limit, so a question with no answer yet is asked again on a second connection. The first
-// answer counts and ends the other. A question that fails at once is not asked again.
+// usable answer counts and ends the other; an unusable one counts only when no other can still come. A question that fails
+// at once is not asked again. Both connections share one time limit.
 const secondLookupAfterMs = 500;
-function askResolver(endpoint, { signal, timeoutMs }) {
-  const settled = new AbortController();
+function askResolver(endpoint, read, { signal, timeoutMs }) {
+  const settled = new AbortController(), began = performance.now();
   const ask = async () => {
-    const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
+    const leftMs = Math.max(1, timeoutMs - (performance.now() - began));
+    const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs: leftMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
     if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
-    return json(response, 'Public DNS response is invalid');
+    return read(await json(response, 'Public DNS response is invalid'));
   };
   return new Promise((resolve,reject) => {
     let open = 0, failure, second;
     const end = () => { clearTimeout(second); settled.abort(); };
-    const run = () => { open++; ask().then(document => { end(); resolve(document); }, error => { failure ??= error; if (--open === 0) { end(); reject(failure); } }); };
+    const run = () => { open++; ask().then(answer => { end(); resolve(answer); }, error => { if (error.limit?.name === 'request') error.limit.ms = timeoutMs; failure ??= error; if (--open === 0) { end(); reject(failure); } }); };
     second = setTimeout(run, secondLookupAfterMs);
     run();
   });
@@ -92,11 +94,12 @@ export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } =
   if (url.protocol !== 'https:' || isIP(url.hostname.replace(/^\[|\]$/g,''))) throw new Error('Public relay verification requires an HTTPS DNS hostname');
   const answers = await Promise.all([1,28].map(async type => {
     const endpoint = new URL(resolver); endpoint.searchParams.set('name',url.hostname); endpoint.searchParams.set('type',String(type));
-    const document = await askResolver(endpoint,{ signal, timeoutMs });
-    if (![0,3].includes(document?.Status) || document.TC === true) throw proofError(document?.TC === true ? 'DNS_TRUNCATED' : Number.isInteger(document?.Status) ? `DNS_STATUS_${document.Status}` : 'BAD_ANSWER', 'Public DNS answer failed or was truncated');
-    const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
-    if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
-    return addresses;
+    return askResolver(endpoint,document => {
+      if (![0,3].includes(document?.Status) || document.TC === true) throw proofError(document?.TC === true ? 'DNS_TRUNCATED' : Number.isInteger(document?.Status) ? `DNS_STATUS_${document.Status}` : 'BAD_ANSWER', 'Public DNS answer failed or was truncated');
+      const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
+      if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
+      return addresses;
+    },{ signal, timeoutMs });
   }));
   const addresses = [...new Set(answers.flat())];
   if (!addresses.length) throw proofError('DNS_NO_ADDRESS', 'Public DNS returned no usable public address');
@@ -125,6 +128,9 @@ export async function createPublicRelayTransport(origin,options = {}) {
   return { ...resolution, networkPath:'public-relay', tlsServername:resolution.hostname, request, evidence:request.evidence };
 }
 
+// An answer nobody will read must not hold its connection until the time limit.
+const closeBody = response => { response.body?.cancel?.()?.catch(() => {}); };
+
 // Only text that is not JSON is a bad answer. A body that was cut off, too large or late keeps its own reason and limit.
 async function json(response, invalid) {
   try { return await response.json(); } catch (error) { throw error instanceof SyntaxError ? proofError('BAD_ANSWER', invalid) : error; }
@@ -139,7 +145,7 @@ export class PublicRelayVerifier {
     const request = transport.request;
     Object.assign(progress, { step: 'connect', request: 'identity' });
     const answer = await request(origin+challenge.identityPath);
-    if (answer.status !== 200) throw proofError(`HTTP_${answer.status}`, `Public endpoint returned HTTP ${answer.status}`);
+    if (answer.status !== 200) { closeBody(answer); throw proofError(`HTTP_${answer.status}`, `Public endpoint returned HTTP ${answer.status}`); }
     const identity = await json(answer, 'Public endpoint returned invalid JSON');
     if (identity.nonce !== challenge.nonce) throw proofError('WRONG_INSTANCE', 'Public route points to a different instance');
     let sse = false;
@@ -147,7 +153,7 @@ export class PublicRelayVerifier {
     if (requirements.sse) {
       Object.assign(progress, { step: 'connect', request: 'stream' });
       const response = await request(origin+challenge.streamPath,{ headers:{accept:'text/event-stream'},maxResponseBytes:4096 });
-      if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('text/event-stream')) throw proofError(response.status === 200 ? 'NOT_A_STREAM' : `HTTP_${response.status}`, 'Public timed SSE endpoint unavailable');
+      if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('text/event-stream')) { closeBody(response); throw proofError(response.status === 200 ? 'NOT_A_STREAM' : `HTTP_${response.status}`, 'Public timed SSE endpoint unavailable'); }
       let buffer = '';
       for await (const chunk of response.body) {
         buffer += new TextDecoder().decode(chunk);

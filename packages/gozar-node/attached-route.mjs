@@ -1317,12 +1317,12 @@ export async function runAttachedController(directory, runtime = {}) {
         throw gozarError('verification_failed', 'The host did not acknowledge the allocated origin; the route was withdrawn');
       // Nothing is reported published until the validation passes; a failed check withdraws the route.
       const proofEpoch = clock.resumes;
-      const checked = await checkProof(claimsSse);
+      const proofStarted = now(), checked = await checkProof(claimsSse);
       if(proofAuthorityLost())return;
       if (checked.status !== 'verified') throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn');
       if(!await enforceConsent()||proofAuthorityLost())return;
       // The first proof is not published when the machine slept after it was taken; it fails like any other first proof.
-      if (resumedSince(proofEpoch)) { noteProof(false, checked, now()); throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn'); }
+      if (resumedSince(proofEpoch)) { noteProof(false, checked, proofStarted); throw gozarError('verification_failed', 'The route did not pass publication validation and was withdrawn'); }
       lease.state = 'usable'; lease.checkedAtMs = Date.parse(checked.checkedAt); lease.sseChecked = gated && claimsSse;
       await save();
     } catch (cause) {
