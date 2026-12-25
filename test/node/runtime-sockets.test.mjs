@@ -158,4 +158,26 @@ test('short runtime socket foundation', unixOnly, async t => {
     served[0].end('closed');
     assert.equal(String((await answer)[0]), 'closed', 'the waiting caller still gets its answer');
   });
+
+  await t.test('two callers that close at the same late moment are both answered', { timeout: 20_000 }, async t => {
+    const served = [];
+    const server = net.createServer(socket => { served.push(socket); socket.on('error', () => {}); });
+    t.after(() => { for (const socket of served) socket.destroy(); return closeServer(server); });
+    const endpoint = await allocateRuntimeSocket(await disposable(t));
+    const { path } = await endpoint.bind(server);
+    const clients = [];
+    for (let i = 0; i < 2; i++) {
+      const accepted = once(server, 'connection'), client = net.createConnection(path);
+      clients.push(client); t.after(() => client.destroy());
+      await once(client, 'connect'); await accepted;
+    }
+    const ending = endpoint.retire();
+    while (server.listening) await new Promise(resolve => setTimeout(resolve, 5));
+    const closes = await Promise.all([endpoint.retire({ leaveConnected: true }), endpoint.retire({ leaveConnected: true })]);
+    assert.deepEqual([...closes, await ending].map(result => result.state), ['confirmed', 'confirmed', 'confirmed']);
+    const answers = clients.map(client => once(client, 'data'));
+    for (const socket of served) socket.end('closed');
+    assert.deepEqual((await Promise.all(answers)).map(([data]) => String(data)), ['closed', 'closed']);
+    await assert.rejects(lstat(dirname(path)), { code: 'ENOENT' });
+  });
 });
