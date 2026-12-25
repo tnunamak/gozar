@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -74,6 +75,31 @@ test('upstream close before response returns a terminal 502', async t => {
   });
   assert.equal(response.status, 502);
   assert.equal(await response.text(), '');
+});
+
+test('an app that really accepts a WebSocket request leaves its visitor a 502, no open connection and a working address', async t => {
+  let accepted, closed;
+  const appClosed = new Promise(resolve => { closed = resolve; });
+  const app = http.createServer((request, response) => { response.end('still here'); });
+  app.on('upgrade', (request, socket) => {
+    accepted = request.headers.upgrade;
+    socket.on('error', () => {}); socket.on('close', closed);
+    // An upgraded connection stays open on the app's side until the app reads its end.
+    socket.on('end', () => socket.end()); socket.resume();
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n');
+  });
+  app.listen(0, '127.0.0.1'); await once(app, 'listening');
+  t.after(() => { app.closeAllConnections(); app.close(); });
+  const gate = await createGate(app.address().port); t.after(() => gate.close());
+  const visitor = http.request({ hostname: '127.0.0.1', port: gate.port, path: '/live', signal: AbortSignal.timeout(5000),
+    headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } });
+  visitor.end();
+  const [answer] = await once(visitor, 'response'); answer.resume();
+  assert.equal(accepted, 'websocket', 'the app accepted the request');
+  assert.equal(answer.statusCode, 502);
+  await appClosed;
+  const next = await fetch(gate.target, { signal: AbortSignal.timeout(5000) });
+  assert.deepEqual([next.status, await next.text()], [200, 'still here']);
 });
 
 test('upstream request close after response starts leaves the body intact', async t => {
