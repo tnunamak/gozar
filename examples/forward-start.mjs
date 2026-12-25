@@ -1,7 +1,7 @@
 // Copyright The PDP-Connect Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Install: npm install @tnunamak/gozar@^0.6.0
+// Install: npm install @tnunamak/gozar@^0.7.0
 // Run in a terminal: node examples/forward-start.mjs
 
 import { randomUUID } from 'node:crypto';

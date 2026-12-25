@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadCore } from '../../packages/gozar-node/core.mjs';
 import { SessionAllocation } from '../../packages/gozar-node/session-allocation.mjs';
@@ -36,15 +36,24 @@ async function world(t) {
   controller.driver.host.features.push('client-vantage-probe'); // the core asks for a public-vantage proof; this test never runs it
   t.after(() => controller.shutdown());
   const started = await controller.command({ type: 'start', adapterId: adapter.id, consent: true });
-  const settle = () => new Promise(resolve => setTimeout(resolve, 400));
-  const print = async line => { await writeFile(say, line + '\n'); await settle(); };
-  return { controller, started, lost, print };
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // The line appears whole (the fixture process could otherwise read the file before it is written), and it has left the file before the
+  // next one is written, so the process prints every line, in order.
+  const print = async line => {
+    await writeFile(say + '.next', line + '\n'); await rename(say + '.next', say);
+    for (const end = Date.now() + 20_000; existsSync(say);) { assert.ok(Date.now() < end, 'the fixture process took the line'); await pause(20); }
+    await pause(400);
+  };
+  // For a line that must end the route: wait for the loss, not for a fixed time.
+  const lostOnce = async () => { for (const end = Date.now() + 20_000; !lost.length && Date.now() < end;) await pause(20); };
+  return { controller, started, lost, print, lostOnce };
 }
 
 test('a relay that gives a live tunnel a new name ends the route; the new name is never adopted', async t => {
-  const { controller, started, lost, print } = await world(t);
+  const { controller, started, lost, print, lostOnce } = await world(t);
   assert.equal(started.snapshot.candidate, 'https://aaaa.lhr.life', JSON.stringify(started.snapshot));
   await print('Connection established, https://bbbb.lhr.life tunneled with tls termination');
+  await lostOnce();
   assert.equal(lost.length, 1, 'the loss reached the session controller once');
   assert.equal(controller.last.snapshot.candidate, 'https://aaaa.lhr.life');
   assert.equal(JSON.stringify([controller.state, controller.last.snapshot]).includes('bbbb'), false, 'the new name is never held, published or probed');
@@ -52,7 +61,7 @@ test('a relay that gives a live tunnel a new name ends the route; the new name i
 });
 
 test('printing the same origin again, or a name the recipe refuses, changes nothing', async t => {
-  const { controller, lost, print } = await world(t);
+  const { controller, lost, print, lostOnce } = await world(t);
   await print('https://aaaa.lhr.life');
   await print('https://evil.example.com');
   await print('https://cccc.lhr.life/extra https://dddd.lhr.life.evil.example');
@@ -60,5 +69,6 @@ test('printing the same origin again, or a name the recipe refuses, changes noth
   assert.equal(controller.last.snapshot.candidate, 'https://aaaa.lhr.life');
   // The observer was live all along: a real new name still ends the route.
   await print('https://bbbb.lhr.life');
+  await lostOnce();
   assert.equal(lost.length, 1);
 });

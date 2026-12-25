@@ -110,6 +110,10 @@ export async function allocateRuntimeSocket(directory){
  const rootIdentity=identity(rootEntry);
  let server,boundIdentity,retiring,bindInFlight;
  let listenerRetired=true,directoryAbsent=false,retirementRequested=false;
+ // A retirement waits for the last connection to end, unless a caller must still answer on one. That caller may join a retirement
+ // already waiting for its connection; without this they would wait for each other.
+ let connectionMayStay;
+ const staysConnected=new Promise(resolve=>{connectionMayStay=resolve;});
  const rootStatus=async()=>{
   const current=await entry(root);
   if(!current)return 'absent';
@@ -146,7 +150,7 @@ export async function allocateRuntimeSocket(directory){
   return bindInFlight;
  };
 
- const retireOnce=async(leaveConnected)=>{
+ const retireOnce=async()=>{
   if(bindInFlight)await bindInFlight.catch(()=>{});
   if(directoryAbsent&&listenerRetired)return status();
   if(!listenerRetired){
@@ -163,8 +167,8 @@ export async function allocateRuntimeSocket(directory){
    try{
     // A controller may need to send the retirement receipt on its existing connection.
     // Stop accepting before checking directory absence; no unconditional pathname unlink.
-    if(leaveConnected)server.close();
-    else await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+    const closed=new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+    await Promise.race([staysConnected,closed]);
     if(server.listening)return status('server-close-failed');
    }catch{return status('server-close-failed');}
    listenerRetired=true;
@@ -184,7 +188,8 @@ export async function allocateRuntimeSocket(directory){
  const endpoint={path,bind,retire};
  function retire({leaveConnected=false}={}){
   retirementRequested=true;
-  if(!retiring)retiring=retireOnce(leaveConnected).finally(()=>{retiring=undefined;});
+  if(leaveConnected)connectionMayStay();
+  if(!retiring)retiring=retireOnce().finally(()=>{retiring=undefined;});
   return retiring;
  }
  return endpoint;

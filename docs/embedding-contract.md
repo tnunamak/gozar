@@ -1,4 +1,4 @@
-# Host embedding in Gozar 0.5
+# Host embedding in Gozar 0.7
 
 Create one configured factory for each trusted registry. Pass `secretBackend`,
 `hostCapabilities`, and supervisor `identity` to `createGozar`. Keep this factory
@@ -38,8 +38,10 @@ reason written for the person choosing a way. The adapter's declared usage
 availability determines which ways this release offers. An adapter can set
 `notOfferedReason` to withhold the way from the chooser and explain why. For
 tunnl.gg, this declaration covers the missing key registration step. Use
-`availability` to show setup and device readiness. The four `person`
-observations supply the title, short description, sentence name and reader.
+`availability` to show setup and device readiness. The `person` observations
+supply `title`, `sentenceName`, `address`, `cost`, `needs`, `readers`
+and `confirm` (the latter contains a title and body).
+Each observation is unknown when the definition gives none.
 Built-in setup actions and input requirements carry `person.title`, `person.obtainHelp` and
 `person.fieldLabel`. Use `obtainUrl` for the link when present. A custom adapter
 can omit its person-facing copy.

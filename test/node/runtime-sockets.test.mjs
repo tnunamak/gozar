@@ -136,4 +136,26 @@ test('short runtime socket foundation', unixOnly, async t => {
     assert.equal(server.listening, false);
     await assert.rejects(lstat(dirname(endpoint.path)), { code: 'ENOENT' });
   });
+
+  // A controller that ends by itself retires its endpoint while a close command is still waiting for its answer on a connection.
+  await t.test('a caller that must still answer joins a retirement that waits for its connection', { timeout: 20_000 }, async t => {
+    const served = [];
+    const server = net.createServer(socket => { served.push(socket); socket.on('error', () => {}); });
+    t.after(() => { for (const socket of served) socket.destroy(); return closeServer(server); });
+    const endpoint = await allocateRuntimeSocket(await disposable(t));
+    const { path } = await endpoint.bind(server);
+    const client = net.createConnection(path); t.after(() => client.destroy());
+    const accepted = once(server, 'connection');
+    await once(client, 'connect'); await accepted;
+    let ended = false;
+    const ending = endpoint.retire().then(result => { ended = true; return result; });
+    while (server.listening) await new Promise(resolve => setTimeout(resolve, 5));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(ended, false, 'an ordinary retirement waits for the open connection');
+    assert.equal((await endpoint.retire({ leaveConnected: true })).state, 'confirmed');
+    assert.equal((await ending).state, 'confirmed');
+    const answer = once(client, 'data');
+    served[0].end('closed');
+    assert.equal(String((await answer)[0]), 'closed', 'the waiting caller still gets its answer');
+  });
 });

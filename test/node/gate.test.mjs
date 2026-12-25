@@ -61,6 +61,41 @@ test('a failed upstream response cannot complete a partially forwarded body', as
   await assert.rejects(response.text(), error => error instanceof TypeError && error.cause?.code === 'UND_ERR_SOCKET');
 });
 
+test('upstream close before response returns a terminal 502', async t => {
+  t.mock.method(http, 'request', () => {
+    const upstream = new PassThrough();
+    queueMicrotask(() => upstream.destroy());
+    return upstream;
+  });
+  const gate = await createGate(1);
+  t.after(() => gate.close());
+  const response = await fetch(gate.target, { signal: AbortSignal.timeout(1500) }).catch(error => {
+    assert.fail(`upstream closed before response: expected 502, got ${error.name}`);
+  });
+  assert.equal(response.status, 502);
+  assert.equal(await response.text(), '');
+});
+
+test('upstream request close after response starts leaves the body intact', async t => {
+  const incoming = new PassThrough();
+  incoming.statusCode = 200;
+  incoming.headers = {};
+  t.mock.method(http, 'request', (_options, onResponse) => {
+    const upstream = new PassThrough();
+    queueMicrotask(() => {
+      onResponse(incoming);
+      upstream.emit('close');
+      incoming.end('complete');
+    });
+    return upstream;
+  });
+  const gate = await createGate(1);
+  t.after(() => gate.close());
+  const response = await fetch(gate.target, { signal: AbortSignal.timeout(1500) });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'complete');
+});
+
 test('gate verifier rejects wrong instance, buffered SSE and oversized identity body', async t => {
   const gate = await createGate(1); t.after(() => gate.close());
   const buffered = http.createServer((request, response) => {
