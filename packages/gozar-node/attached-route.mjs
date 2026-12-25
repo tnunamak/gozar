@@ -42,6 +42,7 @@ import {currentRouteReview} from './route-consent.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
 import { awakeClock, bootEnded, currentBoot } from './lease-clock.mjs';
+import { proofPatience } from './proof-patience.mjs';
 
 export const HEARTBEAT_MS = 5_000;
 // Shared by initial verification and custom proof refresh; a previous or future
@@ -1207,6 +1208,7 @@ export async function runAttachedController(directory, runtime = {}) {
     }
   }
   let verification, reproveAfterResume=false;
+  const patience=proofPatience();
   function verify(){
     if(verification)return verification;
     reproveAfterResume=false;
@@ -1218,7 +1220,7 @@ export async function runAttachedController(directory, runtime = {}) {
   function observeClock(){
     const {awake,resumed}=clock.sample();
     if(resumed&&lease.state==='usable'&&!ownerLost&&!releasing&&initialSettled&&!failure){
-      lease.state='unverified';noteProof(false,{status:'verified'},now());void save().catch(()=>{});
+      lease.state='unverified';patience.reset();noteProof(false,{status:'verified'},now());void save().catch(()=>{});
       reproveAfterResume=true;void verify().catch(()=>{});
     }
     return awake;
@@ -1233,6 +1235,17 @@ export async function runAttachedController(directory, runtime = {}) {
     if(!await enforceConsent())return;
     if (proofAuthorityLost() || (proofSession && !proofSession.refresh)) return;
     const before=lease.proofFailure, began=now();
+    // The evidence the published address stands on. A failed check that leaves the address in doubt puts it back.
+    const held={proof:lease.proof,proofSubject:lease.proofSubject,facts:lease.facts};
+    let kept=false;
+    const keepAddress=()=>{
+      const awake=observeClock();
+      if(lease.state!=='usable'||!patience.failed(lease.proofFailure,awake)){patience.reset();return false;}
+      Object.assign(lease,held);
+      const until=now()+patience.validFor(awake);
+      if(held.proof&&!(Date.parse(held.proof.validUntil)>=until))lease.proof={...held.proof,validUntil:new Date(until).toISOString()};
+      return true;
+    };
     try {
       const epoch=clock.resumes;
       attempt={id:randomUUID(),nonce:randomBytes(32).toString('hex'),deadlineMs:session?Math.min(bootstrap.expiresAtMs,now()+120000):now()+120000,signal:proofAbort.signal};
@@ -1247,6 +1260,7 @@ export async function runAttachedController(directory, runtime = {}) {
         if (!proofObservedDuring(verification, started, now())) {
           // Retain the original evidence, but withdraw readiness on invalid time.
           lease.state = 'unverified';
+          patience.reset();
           noteProof(false, verification, started);
           await save();
           return;
@@ -1255,15 +1269,18 @@ export async function runAttachedController(directory, runtime = {}) {
         lease.facts = [...(adapter.definition.facts ?? []), ...(verification.facts ?? [])];
         noteProof(verification.status === 'verified', verification, started);
       }
+      if(verification.status==='verified')patience.reset();else kept=keepAddress();
       if(!await enforceConsent()||proofAuthorityLost())return;
       // A proof attempt that spans a resume may have been observed before it.
-      if(resumedSince(epoch)){lease.state='unverified';if(verification.status==='verified')noteProof(false,verification,started);reproveAfterResume=true;await save();return;}
+      if(resumedSince(epoch)){lease.state='unverified';patience.reset();if(verification.status==='verified')noteProof(false,verification,started);reproveAfterResume=true;await save();return;}
+      if(kept){await save();return;}
       lease.state = verification.status === 'verified' ? 'usable' : 'unverified'; lease.checkedAtMs = Date.parse(verification.checkedAt); lease.sseChecked = false; await save();
     } catch (error) {
       if (proofAuthorityLost()) return;
-      lease.state = 'unverified';
       // A reason this attempt already recorded says more than what was thrown after it.
       if (!lease.proofFailure || lease.proofFailure === before) lease.proofFailure = failedProof(error, { progress: { step: 'check' }, elapsedMs: now() - began });
+      // A fault after the check was already weighed is not another look at the address.
+      if (kept || !keepAddress()) { patience.reset(); lease.state = 'unverified'; }
       await save();
     }
   }
@@ -1363,6 +1380,7 @@ export async function runAttachedController(directory, runtime = {}) {
 
   function release() {
     proofAbort.abort();
+    patience.reset();
     if(!releasing)releasingAt=observeClock();
     releasing ??= (async () => {
       await creation;
@@ -1493,9 +1511,11 @@ export async function runAttachedController(directory, runtime = {}) {
         }
         if(command.type==='resolver-lost'){resolverLost=true;lease.state='unverified';proofAbort.abort();await save();return reply({ok:true});}
         if (command.generation !== undefined && command.generation !== handle.generation) throw gozarError('route_conflict', 'The route was replaced; this handle is stale');
-        if (command.type === 'status') { if (command.fresh) await verify(); return reply({ view: lastView(),startupComplete:initialSettled }); }
+        // While the address is in doubt the controller looks again by itself (proof-patience.mjs); a caller that asks often must not use up those looks.
+        if (command.type === 'status') { if (command.fresh && !patience.waiting) await verify(); return reply({ view: lastView(),startupComplete:initialSettled }); }
         if(command.type==='review-consent'){
           if(!consentObservationCurrent(consentObservation()))throw gozarError('consent_mismatch','The route authority changed; request a current review');
+          patience.reset();
           lease.state='unverified';lease.consentChange={reason:safeRefresh()?'review-requested':'proof-refresh-unsupported',nextAction:safeRefresh()?instructionAction('review-route-consent','Review route consent','Approve the current review before publication can resume.'):null};await save();
           if(!safeRefresh())throw gozarError('proof_refresh_unsupported','This initial-only proof cannot safely refresh; stop the withdrawn route');
           if(receipt&&!resourceRemoval&&!releasing&&initialSettled&&!failure)await refreshRuntimeFacts();
@@ -1580,8 +1600,12 @@ export async function runAttachedController(directory, runtime = {}) {
   const monitor = setInterval(() => {
     const awake = observeClock();
     if (ownerLost) return;
-    if (session && !releasing && expired()) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
-    if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) void abandonOwnerless();
+    // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
+    if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
+    if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) { void abandonOwnerless(); return; }
+    const next = patience.tick(awake, Boolean(verification));
+    if (next === 'check') void verify().catch(() => {});
+    else if (next === 'withdraw' && lease.state === 'usable') { lease.state = 'unverified'; void save().catch(() => {}); }
   }, tickMs);
   // A stop request (the detached controller was signalled) ends the route the way a lost owner does.
   const stopRequested = () => void abandonOwnerless();

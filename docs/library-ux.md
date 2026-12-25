@@ -210,8 +210,11 @@ An address that only this computer can open never turns the route on, whatever t
 neither does an address of another reach than the one asked for (a local network address when the
 app asked for `'internet'`, say). While the app holds the route, Gozar keeps that proof current:
 before the proof runs out it checks the route again through its address. A provider can drop an address without warning while its own process
-keeps running; the address then fails that check. The route is `down` from the first failed
-check. Gozar records `down.cause: 'provider'` when the first outage observation is a typed
+keeps running; the address then fails that check. For a session or attached route, a check that got no
+usable answer (a time-out, a broken connection, an error page of the relay) does not take the address away yet: Gozar looks
+again after 1, 2 and 4 seconds, and withdraws the address when all of these fail, about 22 seconds after the first failure
+at the latest. When something other than the app answers, it is withdrawn at once. The route is `down` when its address is
+withdrawn. A lasting (durable) route is `down` from its first failed check. Gozar records `down.cause: 'provider'` when the first outage observation is a typed
 `unverified` route status, unless it already has a specific cause such as a network outage.
 A failed check or ended watch without that status can leave the cause `'unknown'`; a later
 observation doesn't rewrite the first cause. After two failed proof checks Gozar normally

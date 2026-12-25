@@ -1,10 +1,18 @@
 # Changelog
 
+## 0.7.4
+
+### Fixed
+
+- **One failed check no longer takes away a working address.** Gozar checks a public address again and again while it is in use. Until now a single check that got no answer, for example because of one lost connection, withdrew the address of a session or attached route, and the next look came up to a minute later. Gozar now looks again after 1, 2 and 4 seconds and withdraws the address only when all of these fail, about 22 seconds after the first failure at the latest. While it looks again, the view keeps `published`, and `verification.failure` says why the last check failed. An address where something other than the app answers is still withdrawn at once. That includes an error 500, which can come from someone else's app; only a relay's own 429, 502, 503 or 504 counts as no answer.
+- **A withdrawn address comes back sooner.** `watchRoutes` without `intervalMs` waited the provider's full interval, a minute on some, also while a route was not verified. It now looks after 1, 2, 4 and more seconds, up to that interval. Healthy routes are looked at as rarely as before.
+- **Nothing stays behind when a session ends while the computer sleeps.** When a session's time ran out during a sleep, its address was removed after waking, but its background process could go on running. It now ends as well.
+
 ## 0.7.3
 
 ### Fixed
 
-- **A visitor gets an answer when the app closes a request without one.** When the app behind a session or attached route closed the connection before it answered, as it can for a WebSocket request, the visitor waited without end. The visitor now gets a 502 at once. An answer that has started is not touched. Gozar still does not carry WebSocket connections.
+- **A visitor gets an answer when the app accepts a WebSocket request.** When the app behind a session or attached route accepted a WebSocket request, which Gozar does not carry, the visitor waited without end. The visitor now gets a 502 at once.
 - **A start that fails no longer keeps the app waiting for a minute.** When a route did not pass its first check, the app's request to close it could arrive just as the route's own process was ending. Each then waited for the other, and the app heard the failure only after 60 seconds. It now hears it at once. The route itself was already removed in both cases.
 
 ### Documentation

@@ -141,3 +141,14 @@ test('bad requests are invalid_input before any poll', () => {
   assert.throws(() => watchRoutes({ home: '/x', handle: { kind: 'nope' }, signal: ctl().signal }), error => error.code === 'invalid_input');
   assert.throws(() => watchRoutes({ home: '/x', handle, signal: ctl().signal, intervalMs: -1 }), error => error.code === 'invalid_input');
 });
+
+test('the slow rhythm is for a healthy route: a doubted one is read each second, a withdrawn one after a growing pause', async () => {
+  const slow = { limits: { recommendedPollIntervalMs: 20_000, idleTimeoutMs: null } }, { verification } = view();
+  const healthy = view(slow), doubted = view({ ...slow, verification: { ...verification, failure: { step: 'connect', request: null, reason: 'TIMEOUT', elapsedMs: 5_000, limit: null } } });
+  const withdrawn = view({ ...slow, state: 'unverified', published: null, verification: { ...verification, status: 'unverified' } });
+  const s = script(healthy, doubted, doubted, withdrawn, withdrawn, withdrawn, withdrawn, withdrawn, withdrawn, withdrawn, healthy, withdrawn, view({ state: 'released' }));
+  const pauses = [];
+  const events = await collect(watchRoutes({ home: '/nonexistent', handle, signal: ctl().signal }, { routeStatus: s.routeStatus, sleep: async ms => { pauses.push(ms); } }));
+  assert.deepEqual(pauses, [20_000, 1_000, 1_000, 1_000, 2_000, 4_000, 8_000, 16_000, 20_000, 20_000, 20_000, 1_000]);
+  assert.deepEqual(events.map(event => event.type), ['snapshot', 'changed', 'changed', 'changed', 'terminal'], 'a doubt is not a change');
+});

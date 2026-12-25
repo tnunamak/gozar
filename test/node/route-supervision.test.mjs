@@ -433,3 +433,141 @@ for (const [second, expected] of [['ok', 'confirmed'], ['refuse', 'unconfirmed']
     }
   });
 }
+
+// --- A re-check without a usable answer -------------------------------------------------------------------
+
+// A published session whose later checks answer as `relay.answer` says. The clocks move only in `pass`, 100 ms at a time.
+async function doubted(t) {
+  const relay = { answer: 'ok', held: null }, lost = { step: 'name-server', request: null, reason: 'TIMEOUT', elapsedMs: 5_000, limit: { name: 'proof', ms: 5_000 } };
+  const c = await controller(t, { kind: 'session', verify: async clock => {
+    if (relay.answer === 'hangs') await new Promise(() => {});
+    if (relay.held) await relay.held.promise;
+    const checkedAt = new Date(clock.t).toISOString();
+    return relay.answer === 'ok' ? { status: 'verified', checkedAt } : { status: 'unverified', checkedAt, failure: relay.answer === 'lost' ? lost : { ...lost, step: 'answer', reason: relay.answer, limit: null } };
+  } });
+  const look = async () => (await controlAttached(c.directory, { type: 'status', fresh: true, handleId: c.handle.id, generation: 1 })).view;
+  // Every command samples the clocks, so no two samples lie further apart than one step. A pause lets the controller's own tick run.
+  const pass = async (ms, { ticks = true, each = () => {} } = {}) => {
+    for (let moved = 0; moved < ms; moved += 100) {
+      c.clock.t += 100; c.clock.mono += 100;
+      each(await c.status(), moved + 100);
+      if (ticks) await sleep(TICK_MS + 5);
+    }
+  };
+  // The record says 'usable' a moment before the start is over, and no route is checked again before that.
+  await until(() => controlAttached(c.directory, { type: 'status', handleId: c.handle.id, generation: 1 }), reply => reply.startupComplete);
+  // The slow rhythm: the last proof is older than its own 15 s when the next check fails.
+  await pass(16_000, { ticks: false });
+  return { ...c, relay, look, pass };
+}
+const ADDRESS = 'https://example.invalid';
+// One good check brings the address back. A failed check is over only when its record is written, a moment after its failure can be
+// read; a look asked for in that moment joins it and gets its answer. So this asks until the address is back, and counts the checks.
+async function comesBack(c) {
+  const before = c.seen.verifies;
+  c.relay.answer = 'ok';
+  await until(c.look, view => view.published === ADDRESS);
+  assert.equal(c.seen.verifies, before + 1, 'the first good check was enough');
+}
+
+test('one failed look and then a good one never withdraws the address, also when the last proof is old', async t => {
+  const c = await doubted(t), before = c.seen.verifies;
+  c.relay.answer = 'lost';
+  const first = await c.look();
+  assert.deepEqual([first.state, first.published, first.routeState, first.verification.failure?.reason], ['usable', ADDRESS, 'verified', 'TIMEOUT']);
+  assert.ok(Date.parse(first.verification.validUntil.value) - c.clock.t >= 22_000, 'the address says until when it counts');
+  assert.ok(c.clock.t - Date.parse(first.verification.checkedAt) >= 16_000, 'the proof keeps the time it was taken');
+  assert.equal((await c.look()).published, ADDRESS);
+  assert.equal(c.seen.verifies, before + 1, 'asking again does not use up a look');
+  c.relay.answer = 'ok';
+  await c.pass(1_500, { each: view => assert.deepEqual([view.state, view.published, view.routeState], ['usable', ADDRESS, 'verified']) });
+  await until(c.status, view => !view.verification.failure);
+  assert.equal(c.seen.verifies, before + 2, 'one quick look settled it');
+});
+
+test('a dead address is withdrawn after four failed looks, and a later good look brings it back', async t => {
+  const c = await doubted(t), before = c.seen.verifies;
+  c.relay.answer = 'lost';
+  await c.look();
+  let withdrawnAfter = null;
+  await c.pass(8_500, { each: (view, passed) => { if (view.published === null) withdrawnAfter ??= passed; } });
+  assert.ok(withdrawnAfter >= 7_000 && withdrawnAfter <= 8_500, `withdrawn after ${withdrawnAfter} ms`);
+  assert.equal(c.seen.verifies, before + 4);
+  const gone = await c.status();
+  assert.deepEqual([gone.state, gone.routeState, gone.verification.failure?.reason], ['unverified', 'detected', 'TIMEOUT'], 'withdrawn, not over');
+  await comesBack(c);
+});
+
+test('a look that hangs cannot keep the address past the bound', async t => {
+  const c = await doubted(t);
+  c.relay.answer = 'lost';
+  await c.look();
+  c.relay.answer = 'hangs';
+  await c.pass(21_500, { ticks: false, each: view => assert.equal(view.published, ADDRESS) });
+  await c.pass(1_000);
+  const gone = await until(c.status, view => view.published === null);
+  assert.deepEqual([gone.state, gone.routeState], ['unverified', 'detected']);
+});
+
+test('something else that answers between two quick looks withdraws the address at the next look, not after the count', async t => {
+  const c = await doubted(t), before = c.seen.verifies;
+  c.relay.answer = 'lost';
+  await c.look();
+  c.relay.answer = 'WRONG_INSTANCE';
+  await c.pass(1_500);
+  const gone = await until(c.status, view => view.published === null);
+  assert.deepEqual([gone.state, gone.verification.failure?.reason, c.seen.verifies], ['unverified', 'WRONG_INSTANCE', before + 2]);
+  await c.pass(5_000);
+  assert.equal(c.seen.verifies, before + 2, 'the controller plans no more looks once the address is withdrawn');
+});
+
+test('a close during the quick looks ends them, and a look already under way cannot bring the address back', async t => {
+  const c = await doubted(t), before = c.seen.verifies;
+  c.relay.answer = 'lost';
+  await c.look();
+  c.relay.answer = 'ok'; c.relay.held = deferred();
+  await c.pass(1_500);
+  await until(async () => c.seen.verifies, count => count === before + 2);
+  const closed = (await bounded(controlAttached(c.directory, { type: 'close', handleId: c.handle.id, generation: 1 }), 5_000, 'close during a look')).view;
+  assert.deepEqual([closed.published, closed.cleanup.state], [null, 'confirmed']);
+  c.relay.held.resolve();
+  const ended = await bounded(c.run, 5_000, 'closed controller');
+  assert.equal(ended.published, null, 'the good answer came too late to count');
+  assert.equal((await json(join(c.directory, 'state.json'))).lastView.published, null);
+  assert.deepEqual([c.seen.verifies, c.adapter.calls.remove], [before + 2, 1]);
+});
+
+// The fixture's session lives one hour, so this sleep ends well inside its lifetime.
+for (const [platform, jump] of [['linux', { wall: 600_000, mono: 10 }], ['darwin', { wall: 600_000, mono: 600_000 }]]) {
+  test(`a sleep during the quick looks withdraws the address; the first look after waking decides (${platform})`, async t => {
+    const c = await doubted(t);
+    c.relay.answer = 'lost';
+    assert.equal((await c.look()).published, ADDRESS);
+    c.relay.held = deferred();
+    c.sleepMachine(jump);
+    assert.equal((await c.status()).published, null, 'nothing is published before the look after waking');
+    const before = c.seen.verifies;
+    c.relay.held.resolve(); c.relay.held = null;
+    const failed = await until(c.status, view => view.verification.failure?.reason === 'TIMEOUT');
+    assert.deepEqual([failed.state, failed.published], ['unverified', null], 'a failed look after waking gets no second chance');
+    assert.ok(c.seen.verifies - before <= 1);
+    await comesBack(c);
+    assert.equal(c.adapter.calls.remove, 0, 'withdrawn for a moment, never given up');
+  });
+}
+
+test('a sleep past the end of the session itself ends the route: its lifetime counts by the wall clock', async t => {
+  const c = await doubted(t);
+  c.relay.answer = 'lost';
+  assert.equal((await c.look()).published, ADDRESS);
+  c.relay.answer = 'ok';
+  c.sleepMachine({ wall: 3_600_000, mono: 10 });
+  const ended = await bounded(c.run, 5_000, 'expired session');
+  assert.deepEqual([ended.state, ended.published, c.adapter.calls.remove], ['released', null, 1]);
+});
+
+test('an answer from something else withdraws the address at once', async t => {
+  const c = await doubted(t);
+  c.relay.answer = 'WRONG_INSTANCE';
+  assert.deepEqual([(await c.look()).state, (await c.status()).published], ['unverified', null]);
+});

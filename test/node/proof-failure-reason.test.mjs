@@ -120,6 +120,15 @@ test('the probe’s own time limit is named', async t => {
   assert.deepEqual([error.proof?.step, error.proof?.reason, error.proof?.limit], ['request', 'TIMEOUT', { name: 'probe', ms: 5000 }]);
 });
 
+// The controller looks again by itself a second or two after a check without a usable answer.
+async function lookedAgain(status) {
+  for (const end = Date.now() + 30_000; ;) {
+    const view = await status();
+    if (!view.verification.failure) return view;
+    assert.ok(Date.now() < end, 'the controller looked again'); await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
 // ---- the route view ---------------------------------------------------------------------------------------------------
 // A session route through Gozar's own controller, with the relay answering as `relay.mode` says.
 async function session(t, mode) {
@@ -173,10 +182,11 @@ test('a re-check that fails carries the reason, and a re-check that passes drops
   assert.equal(route.verification.failure, undefined);
   relay.mode = 'bad gateway';
   const failed = await api.routeStatus({ home, handle: route.handle });
-  assert.equal(failed.state, 'unverified');
+  assert.deepEqual([failed.state, failed.published], ['usable', route.published], 'one failed look does not withdraw the address');
   assert.deepEqual([failed.verification.failure?.step, failed.verification.failure?.reason], ['answer', 'HTTP_502']);
   relay.mode = 'ok';
-  const again = await api.routeStatus({ home, handle: route.handle });
+  const again = await lookedAgain(() => api.routeStatus({ home, handle: route.handle }));
+  assert.equal(again.published, route.published);
   assert.equal(again.verification.status, 'verified');
   assert.equal(again.verification.failure, undefined);
   await api.closeRoute({ home, handle: route.handle, mode: 'remove' });
@@ -243,14 +253,18 @@ async function refreshing(t) {
     await writeFile(`${folder}/mode`, mode);
     return (await api.routeStatus({ home, handle: route.handle })).verification;
   };
-  return { recheck };
+  const settled = async mode => {
+    await writeFile(`${folder}/mode`, mode);
+    return (await lookedAgain(() => api.routeStatus({ home, handle: route.handle }))).verification;
+  };
+  return { recheck, settled };
 }
 const stated = { step: 'connect', request: 'identity', reason: 'ECONNREFUSED', elapsedMs: 5, limit: null };
 
 test('a re-check by the adapter records its reason, and a passing one forgets it', async t => {
-  const { recheck } = await refreshing(t);
+  const { recheck, settled } = await refreshing(t);
   assert.deepEqual((await recheck('stated')).failure, stated);
-  const passed = await recheck('ok');
+  const passed = await settled('ok');
   assert.equal(passed.status, 'verified');
   assert.equal(passed.failure, undefined);
   const unsaid = (await recheck('unsaid')).failure;
@@ -259,7 +273,7 @@ test('a re-check by the adapter records its reason, and a passing one forgets it
 
 test('a re-check that throws says what was thrown and how long it took', async t => {
   const { recheck } = await refreshing(t);
-  await recheck('stated');
+  await recheck('unsaid');
   const { failure } = await recheck('throws');
   assert.deepEqual([failure?.step, failure?.reason], ['check', 'ECONNRESET']);
   assert.ok(failure.elapsedMs >= 50, String(failure.elapsedMs));

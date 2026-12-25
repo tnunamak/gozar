@@ -304,7 +304,12 @@ export type RouteView = {
   ingress: Ingress | null;
   /** `vantage` is where the last check actually ran from; a check made from this computer is 'this-device'. `checks` lists what that check made. */
   verification: { status: 'verified' | 'unverified'; observedAt:string|null;subject:ProofSubject|null;checkedAt: string | null; vantage: ProofVantage; checks: ProofCheck[]; validUntil: Observation<string>; results: {check: ProofCheck; status: 'passed' | 'failed' | 'unknown'}[];
-    /** Why the last proof of a session or attached route did not pass. Absent while verified; for people and logs, no decision reads it. */
+    /**
+     * Why the last proof of a session or attached route did not pass; for people and logs. Beside status 'verified' the address is in
+     * doubt: a re-check got no usable answer, the address stays published on its last proof, and Gozar is looking again. It is
+     * withdrawn about 22 s after the first such failure at the latest (`validUntil` ends just after that), or at once when something
+     * other than this app answers.
+     */
     failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };
   cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; message?: string;nextAction:Action|null };
