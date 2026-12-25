@@ -18,8 +18,9 @@ const END_AFTER_MS = 3_000;
 // The reasons (proof-failure.mjs) that mean "no usable answer".
 const NO_ANSWER = new Set(['TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'ENETDOWN', 'ENETUNREACH', 'EHOSTDOWN',
   'EHOSTUNREACH', 'EADDRNOTAVAIL', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
-  // The relay answered for itself: it cannot reach the tunnel now, or asks to slow down.
-  'HTTP_429', 'HTTP_500', 'HTTP_502', 'HTTP_503', 'HTTP_504',
+  // The relay answered for itself: it cannot reach the tunnel now, or asks to slow down. A 500 is an app's own error, and this app's gate
+  // never gives it to a check, so it may be someone else's app.
+  'HTTP_429', 'HTTP_502', 'HTTP_503', 'HTTP_504',
   // This app answered, but its timed stream came late or was cut off.
   'FRAMES_BUFFERED', 'STREAM_INCOMPLETE']);
 

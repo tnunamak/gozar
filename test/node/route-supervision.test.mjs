@@ -438,9 +438,10 @@ for (const [second, expected] of [['ok', 'confirmed'], ['refuse', 'unconfirmed']
 
 // A published session whose later checks answer as `relay.answer` says. The clocks move only in `pass`, 100 ms at a time.
 async function doubted(t) {
-  const relay = { answer: 'ok' }, lost = { step: 'name-server', request: null, reason: 'TIMEOUT', elapsedMs: 5_000, limit: { name: 'proof', ms: 5_000 } };
+  const relay = { answer: 'ok', held: null }, lost = { step: 'name-server', request: null, reason: 'TIMEOUT', elapsedMs: 5_000, limit: { name: 'proof', ms: 5_000 } };
   const c = await controller(t, { kind: 'session', verify: async clock => {
     if (relay.answer === 'hangs') await new Promise(() => {});
+    if (relay.held) await relay.held.promise;
     const checkedAt = new Date(clock.t).toISOString();
     return relay.answer === 'ok' ? { status: 'verified', checkedAt } : { status: 'unverified', checkedAt, failure: relay.answer === 'lost' ? lost : { ...lost, step: 'answer', reason: relay.answer, limit: null } };
   } });
@@ -498,6 +499,52 @@ test('a look that hangs cannot keep the address past the bound', async t => {
   const gone = await until(c.status, view => view.published === null);
   assert.deepEqual([gone.state, gone.routeState], ['unverified', 'detected']);
 });
+
+test('something else that answers between two quick looks withdraws the address at the next look, not after the count', async t => {
+  const c = await doubted(t), before = c.seen.verifies;
+  c.relay.answer = 'lost';
+  await c.look();
+  c.relay.answer = 'WRONG_INSTANCE';
+  await c.pass(1_500);
+  const gone = await until(c.status, view => view.published === null);
+  assert.deepEqual([gone.state, gone.verification.failure?.reason, c.seen.verifies], ['unverified', 'WRONG_INSTANCE', before + 2]);
+  await c.pass(5_000);
+  assert.equal(c.seen.verifies, before + 2, 'the controller plans no more looks once the address is withdrawn');
+});
+
+test('a close during the quick looks ends them, and a look already under way cannot bring the address back', async t => {
+  const c = await doubted(t), before = c.seen.verifies;
+  c.relay.answer = 'lost';
+  await c.look();
+  c.relay.answer = 'ok'; c.relay.held = deferred();
+  await c.pass(1_500);
+  await until(async () => c.seen.verifies, count => count === before + 2);
+  const closed = (await bounded(controlAttached(c.directory, { type: 'close', handleId: c.handle.id, generation: 1 }), 5_000, 'close during a look')).view;
+  assert.deepEqual([closed.published, closed.cleanup.state], [null, 'confirmed']);
+  c.relay.held.resolve();
+  const ended = await bounded(c.run, 5_000, 'closed controller');
+  assert.equal(ended.published, null, 'the good answer came too late to count');
+  assert.equal((await json(join(c.directory, 'state.json'))).lastView.published, null);
+  assert.deepEqual([c.seen.verifies, c.adapter.calls.remove], [before + 2, 1]);
+});
+
+for (const [platform, jump] of [['linux', { wall: 3_600_000, mono: 10 }], ['darwin', { wall: 3_600_000, mono: 3_600_000 }]]) {
+  test(`a sleep during the quick looks withdraws the address; the first look after waking decides (${platform})`, async t => {
+    const c = await doubted(t);
+    c.relay.answer = 'lost';
+    assert.equal((await c.look()).published, ADDRESS);
+    c.relay.held = deferred();
+    c.sleepMachine(jump);
+    assert.equal((await c.status()).published, null, 'nothing is published before the look after waking');
+    const before = c.seen.verifies;
+    c.relay.held.resolve(); c.relay.held = null;
+    const failed = await until(c.status, view => view.verification.failure?.reason === 'TIMEOUT');
+    assert.deepEqual([failed.state, failed.published], ['unverified', null], 'a failed look after waking gets no second chance');
+    assert.ok(c.seen.verifies - before <= 1);
+    c.relay.answer = 'ok';
+    assert.equal((await c.look()).published, ADDRESS);
+  });
+}
 
 test('an answer from something else withdraws the address at once', async t => {
   const c = await doubted(t);

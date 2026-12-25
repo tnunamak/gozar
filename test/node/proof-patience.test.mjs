@@ -60,7 +60,7 @@ test('which failures leave the address in doubt', () => {
   for (const [step, reason] of [['name-server', 'TIMEOUT'], ['name-server', 'DNS_NO_ADDRESS'], ['name-server', 'CERT_HAS_EXPIRED'], ['connect', 'ECONNREFUSED'],
     ['request', 'TIMEOUT'], ['request', 'ECONNRESET'], ['answer', 'HTTP_502'], ['answer', 'HTTP_429'], ['answer', 'FRAMES_BUFFERED']])
     assert.equal(inconclusive({ step, reason }), true, `${step} ${reason}`);
-  for (const [step, reason] of [['name-server', 'DNS_PRIVATE_ADDRESS'], ['tls', 'CERT_HAS_EXPIRED'], ['tls', 'PEER_MISMATCH'], ['answer', 'REDIRECT'], ['answer', 'HTTP_404'],
+  for (const [step, reason] of [['name-server', 'DNS_PRIVATE_ADDRESS'], ['tls', 'CERT_HAS_EXPIRED'], ['tls', 'PEER_MISMATCH'], ['answer', 'REDIRECT'], ['answer', 'HTTP_404'], ['answer', 'HTTP_500'],
     ['answer', 'WRONG_INSTANCE'], ['answer', 'BAD_CONTENT_TYPE'], ['check', 'NOT_VERIFIED'], ['check', 'OBSERVATION_DISCARDED'], ['check', 'ERROR']])
     assert.equal(inconclusive({ step, reason }), false, `${step} ${reason}`);
   assert.equal(inconclusive(undefined), false, 'a failure without a reason is not a doubt');

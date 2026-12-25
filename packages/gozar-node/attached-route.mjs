@@ -1380,6 +1380,7 @@ export async function runAttachedController(directory, runtime = {}) {
 
   function release() {
     proofAbort.abort();
+    patience.reset();
     if(!releasing)releasingAt=observeClock();
     releasing ??= (async () => {
       await creation;
@@ -1514,6 +1515,7 @@ export async function runAttachedController(directory, runtime = {}) {
         if (command.type === 'status') { if (command.fresh && !patience.waiting) await verify(); return reply({ view: lastView(),startupComplete:initialSettled }); }
         if(command.type==='review-consent'){
           if(!consentObservationCurrent(consentObservation()))throw gozarError('consent_mismatch','The route authority changed; request a current review');
+          patience.reset();
           lease.state='unverified';lease.consentChange={reason:safeRefresh()?'review-requested':'proof-refresh-unsupported',nextAction:safeRefresh()?instructionAction('review-route-consent','Review route consent','Approve the current review before publication can resume.'):null};await save();
           if(!safeRefresh())throw gozarError('proof_refresh_unsupported','This initial-only proof cannot safely refresh; stop the withdrawn route');
           if(receipt&&!resourceRemoval&&!releasing&&initialSettled&&!failure)await refreshRuntimeFacts();
