@@ -69,24 +69,37 @@ function pinnedResponse(url, address, options = {}, evidence = []) {
 
 // One connection to the resolver can fail to open while another, made at the same moment, opens in milliseconds. Waiting
 // for it spends the whole probe limit, so a question with no answer yet is asked again on a second connection. The first
-// usable answer counts and ends the other; an unusable one counts only when no other can still come. A question that fails
-// at once is not asked again. Both connections share one time limit.
+// usable answer counts and ends the other; when both fail, the reason that says most counts. A question that fails at once
+// is not asked again. Both connections share one time limit.
 const secondLookupAfterMs = 500;
+
+// Which of two failures a person reads must not depend on which came first. From most to least useful to them: the address
+// itself is wrong, the name server refuses the name, the name server gives no proper answer, no connection to it, no time left.
+const says = error => {
+  const reason = String(error.proofReason ?? error.cause?.code ?? error.code ?? '');
+  const rank = reason === 'DNS_PRIVATE_ADDRESS' ? 0 : reason.startsWith('DNS_') ? 1 : ['', 'TIMEOUT', 'ABORT_ERR'].includes(reason) ? 4 : error.proofReason ? 2 : 3;
+  return [rank, reason];
+};
+const clearest = failures => failures.reduce((best, error) => {
+  const [a, b] = [says(error), says(best)];
+  return a[0] < b[0] || a[0] === b[0] && a[1] < b[1] ? error : best;
+});
+
 function askResolver(endpoint, read, { signal, timeoutMs }) {
   const settled = new AbortController(), began = performance.now();
-  let unusable;
   const ask = async () => {
     const leftMs = Math.max(1, timeoutMs - (performance.now() - began));
     const response = await pinnedResponse(endpoint,'1.1.1.1',{ signal: AbortSignal.any([settled.signal, ...(signal ? [signal] : [])]), timeoutMs: leftMs, maxResponseBytes: 32768, headers: { accept:'application/dns-json' } });
     if (response.status !== 200) throw proofError(`HTTP_${response.status}`, 'Public DNS resolver failed');
     const document = await json(response, 'Public DNS response is invalid');
-    try { return read(document); } catch (error) { unusable ??= error; throw error; }
+    return read(document);
   };
   return new Promise((resolve,reject) => {
-    let open = 0, failure, second;
+    const failures = []; let open = 0, second;
     const end = () => { clearTimeout(second); settled.abort(); };
-    const run = () => { open++; ask().then(answer => { end(); resolve(answer); }, error => { if (error.limit?.name === 'request') error.limit.ms = timeoutMs; failure ??= error; if (--open === 0) { end(); reject(unusable ?? failure); } }); };
+    const run = () => { open++; ask().then(answer => { end(); resolve(answer); }, error => { if (error.limit?.name === 'request') error.limit.ms = timeoutMs; failures.push(error); if (--open === 0) { end(); reject(clearest(failures)); } }); };
     second = setTimeout(run, secondLookupAfterMs);
+    signal?.addEventListener('abort', end, { once: true });
     run();
   });
 }
@@ -100,11 +113,14 @@ export async function resolvePublicOrigin(value, { signal, timeoutMs = 10000 } =
     const endpoint = new URL(resolver); endpoint.searchParams.set('name',url.hostname); endpoint.searchParams.set('type',String(type));
     return askResolver(endpoint,document => {
       if (![0,3].includes(document?.Status) || document.TC === true) throw proofError(document?.TC === true ? 'DNS_TRUNCATED' : Number.isInteger(document?.Status) ? `DNS_STATUS_${document.Status}` : 'BAD_ANSWER', 'Public DNS answer failed or was truncated');
-      const addresses = (document.Answer ?? []).filter(answer => answer.type === type).map(answer => answer.data);
+      const listed = document.Answer ?? [];
+      if (!Array.isArray(listed) || listed.some(answer => !answer || typeof answer !== 'object')) throw proofError('BAD_ANSWER', 'Public DNS answer is not a list of records');
+      const addresses = listed.filter(answer => answer.type === type).map(answer => answer.data);
       if (addresses.some(address => !isPublicIp(address))) throw proofError('DNS_PRIVATE_ADDRESS', 'Public DNS returned a nonpublic IP address');
       return addresses;
     },{ signal: either, timeoutMs });
-  })).finally(() => ended.abort());
+  })).catch(error => { throw signal?.aborted && signal.reason instanceof Error ? signal.reason : error; }) // a caller who gave up reads that
+    .finally(() => ended.abort());
   const addresses = [...new Set(answers.flat())];
   if (!addresses.length) throw proofError('DNS_NO_ADDRESS', 'Public DNS returned no usable public address');
   return { origin, hostname:url.hostname, resolver, resolvedIp:addresses[0], addresses, publicDns:true };

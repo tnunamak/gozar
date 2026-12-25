@@ -118,6 +118,38 @@ test('an unusable answer on one connection does not end the other, and counts wh
   await assert.rejects(resolvePublicOrigin('https://service.example',{timeoutMs:900}),{proofReason:'DNS_STATUS_2'});
 });
 
+test('of two failed lookups the clearer reason counts, whichever comes first',async t=>{
+  const failures=[['DNS_PRIVATE_ADDRESS',dns({hostname:'1.1.1.1',path:'/?type=1'},'10.0.0.1')],['DNS_STATUS_2',{json:{Status:2}}],
+    ['HTTP_503',{status:503}],['BAD_ANSWER',{chunks:[Buffer.from('not JSON')]}],['BAD_ANSWER',{json:{Status:0,Answer:'8.8.8.8'}}],['BAD_ANSWER',{json:{Status:0,Answer:[null]}}]];
+  const wins=[['DNS_PRIVATE_ADDRESS','HTTP_503'],['DNS_PRIVATE_ADDRESS','DNS_STATUS_2'],['DNS_STATUS_2','HTTP_503'],['DNS_STATUS_2','BAD_ANSWER'],['BAD_ANSWER','HTTP_503']];
+  const answer=reason=>failures.find(([name])=>name===reason)[1];
+  for(const [clearer,other] of wins)for(const [first,second] of [[clearer,other],[other,clearer]]){
+    let asked=0;
+    network(t,options=>asksA(options) ? asked++===0 ? {...answer(first),afterMs:700} : {...answer(second),afterMs:400} : dns(options));
+    await assert.rejects(resolvePublicOrigin('https://service.example'),{proofReason:clearer},`${first}, then ${second}`);
+    t.mock.restoreAll();
+  }
+  for(const [reason,only] of failures){
+    network(t,()=>only);
+    await assert.rejects(resolvePublicOrigin('https://service.example'),{proofReason:reason});
+    t.mock.restoreAll();
+  }
+});
+
+test('a caller who gives up after an unusable answer reads that, and nothing goes on',async t=>{
+  let asked=0;
+  const stop=new AbortController(),gaveUp=new Error('the caller gave up');
+  const calls=network(t,options=>asksA(options) ? asked++===0 ? null : {status:503} : dns(options));
+  setTimeout(()=>stop.abort(gaveUp),700);
+  await assert.rejects(resolvePublicOrigin('https://service.example',{signal:stop.signal}),error=>error===gaveUp);
+  assert.ok(lookups(calls).every(call=>call.options.signal.aborted));
+  t.mock.restoreAll();
+  const other=network(t,options=>asksA(options) ? {status:503} : null);
+  await assert.rejects(resolvePublicOrigin('https://service.example'),{proofReason:'HTTP_503'});
+  await new Promise(resolve=>setTimeout(resolve,600));
+  assert.equal(lookups(other).length,2,'the other question is not asked again after the end');
+});
+
 test('an answer that ends the proof early is closed, not left to its time limit',async t=>{
   for(const [badPath,requirements] of [['/id',{}],['/stream',{sse:true}]]){
     const calls=network(t,options=>dns(options) ?? (options.path===badPath ? {status:500} : {json:{nonce:'n'}}));
