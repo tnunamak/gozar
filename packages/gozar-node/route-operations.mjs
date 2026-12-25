@@ -404,16 +404,26 @@ export async function retainedOperationView({home,handle,owner}={}){
  return structuredClone(matches[0].view);
 }
 
+/**
+ * Whether `view` is the confirmed end of an earlier opening of a durable address that has a record again.
+ * A new record starts at generation 1, so the generation alone cannot order two openings; the operation can.
+ */
+function endedBefore(view,standing){
+ if(!standing||view.state!=='released'||view.cleanup?.state!=='confirmed')return false;
+ return view.operationId&&standing.operationId?view.operationId!==standing.operationId:view.handle.generation!==standing.handle.generation;
+}
+
 /** Read current cached controller evidence only; never refresh proof or invoke providers. */
 export async function listRecordedRoutes({home,owner}={},deps={}){
  if(owner!==undefined&&(typeof owner!=='string'||!owner))throw gozarError('invalid_input','owner must be a non-empty string');
  home=await canonicalHome(home,false);
- const routes=new Map(),priorities=new Map(),current=new Map();
+ const routes=new Map(),priorities=new Map(),current=new Map(),standing=new Map();
  const routeKey=handle=>JSON.stringify([handle.kind,handle.id]);
  const history=view=>view.state==='released'&&view.cleanup?.state==='confirmed'?view:
   recoveryHistory(view,'Current cached authority unavailable; retained evidence only.');
  const put=(view,priority=0)=>{
   const key=routeKey(view.handle),previous=routes.get(key);
+  if(endedBefore(view,standing.get(key)))return;
   if(previous&&(previous.handle.generation>view.handle.generation||
    previous.handle.generation===view.handle.generation&&(priorities.get(key)??0)>priority))return;
   routes.set(key,{...view,operationId:view.operationId??null});priorities.set(key,priority);
@@ -475,7 +485,10 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   if(record?.schemaVersion!==1||typeof record.routeId!=='string'||!record.routeId||record.ownership!=='gozar-owned'||typeof record.owner!=='string'||!record.owner||!Number.isSafeInteger(record.generation)||record.generation<1||entry.name!==hash(record.routeId)+'.json')throw gozarError('provider_unavailable','The durable route record is unreadable');
   if(owner!==undefined&&record.owner!==owner)continue;
   const handle={kind:'durable',id:record.routeId,generation:record.generation};
-  put(history({...projectDurable(record,{handle,properties:unknownProperties()}),operationId:record.operationId??null}),10);
+  const view=history({...projectDurable(record,{handle,properties:unknownProperties()}),operationId:record.operationId??null});
+  const key=routeKey(handle);standing.set(key,view);
+  if(routes.has(key)&&endedBefore(routes.get(key),view))routes.delete(key);
+  put(view,10);
  }
  for(const entry of await names(home)){
   if(!entry.isDirectory()||!/^port-[0-9]+$/.test(entry.name))continue;
