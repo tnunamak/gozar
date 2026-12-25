@@ -190,9 +190,9 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `address` | The only address to give other programs, or `null`. `address.expiresAt` is when the route itself ends (a session route's lifetime, UTC ISO-8601), so an app can say when a temporary address stops; the address is not offered past it. It is `null` for a lasting route or one that does not say |
 | `way` | The provider and route kind in use, or `null`. `way.words.name` names it for a person |
 | `step` | The one step waiting for the person, or `null` |
-| `progress` | What a start is doing now (`checking`, `opening`, `proving`), or `null` |
-| `down` | Since when the route is down, whether Gozar is still retrying, and words to show |
-| `cleanup` | `'none'`, `'unconfirmed'` or `'confirmed'` |
+| `progress` | What a start is doing now: `stage` (`'checking'`, `'opening'` or `'proving'`) and `words` to show, or `null` |
+| `down` | Since when the route is down, whether Gozar is still retrying, and words to show, or `null` |
+| `cleanup` | `state` (`'none'`, `'unconfirmed'` or `'confirmed'`) and `next`: what Gozar does next (`words`, `retrying`), or `null` |
 | `protection` | What guards the target, as the app stated it |
 | `operationId` | The operation id of the current start or rebuild, as the host's own origin acknowledgment receives it |
 | `error` | Why a start ended, with its typed code, or `null` |
@@ -489,8 +489,8 @@ promise, release or live deployment follows merely from this note.
 
 ## Testing managed forward
 
-`createTestingGozar({ effects, forwardHome? })` from `@tnunamak/gozar/testing` returns a
-fixture API with `gozar.forward`, `gozar.plan`, `gozar.settle` and `gozar.exposure`. They
+`await createTestingGozar({ effects, forwardHome? })` from `@tnunamak/gozar/testing` gives a
+harness with `gozar`, `events` and `close()`. Its fixture API has `gozar.forward`, `gozar.plan`, `gozar.settle` and `gozar.exposure`. They
 use the harness's fixture route methods, not the ambient production API. Omit `forwardHome`
 for a temporary fixture home, or pass an absolute scratch path to simulate a restart.
 Stop any started routes before closing the harness. On successful close, the harness removes
