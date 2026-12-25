@@ -8,7 +8,7 @@ import {createServiceVerifier} from '@tnunamak/gozar';
 import {createTestingGozar} from '@tnunamak/gozar/testing';
 import {scratch,query} from './route-schema-check.mjs';
 const expectedReach = {'tailscale-funnel':'internet','tailscale-private':'tailnet'};
-export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJournal=false,terminalInventory=false,transitionEvidence=false,removeWhileSuspended=false,terminalReplay=false,pendingReplay=false,onlyProvider}={}){
+export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJournal=false,terminalInventory=false,transitionEvidence=false,removeWhileSuspended=false,terminalReplay=false,pendingReplay=false,reopened=false,onlyProvider}={}){
  let harness,app;t.after(async()=>{try{await harness?.close();}finally{if(app)await new Promise(resolve=>app.close(resolve));}});
  const home=await scratch(t),owner='durable-effects';
  const verifier=createServiceVerifier();app=http.createServer((req,res)=>{if(!verifier(req,res))res.end('app');});await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
@@ -213,6 +213,23 @@ export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJ
   const afterResume=writes;assert.deepEqual((await api.ensureRoute(request)).handle,resumed.handle);assert.equal(writes,afterResume,'replay reconciles the existing generation without another allocation');
   const recovery=(await api.listRoutes({home,owner})).routes.filter(row=>row.handle.kind==='durable'&&row.handle.id===resumed.handle.id);assert.equal(recovery.length,1);assert.deepEqual(recovery[0].handle,resumed.handle);assert.equal(recovery[0].published,null);
   assert.equal((await api.closeRoute({home,handle:resumed.handle,mode:'remove'})).cleanup.state,'confirmed');
+  if(reopened){
+   // Each new record starts at generation 1: first below the closed one that the resume had raised, then beside an equal one.
+   for(const round of ['after a resume','after a plain close']){
+    const again={...q,operationId:`${q.operationId} ${round}`},offer=(await api.catalogRoutes(again)).candidates[0];
+    const open=await api.ensureRoute({...again,approval:{kind:'route',candidateToken:offer.candidateToken,disclosureRevision:offer.disclosure.revision,consentFactsDigest:offer.consentFactsDigest}});
+    assert.equal(open.verification.status,'verified');assert.equal(open.handle.generation,1);
+    const fresh=await createTestingGozar({effects});
+    try{for(const [reader,name]of [[api,'same'],[fresh.gozar,'fresh']]){
+     const rows=(await reader.listRoutes({home,owner})).routes.filter(row=>row.handle.id===open.handle.id);
+     assert.deepEqual(rows.map(row=>[row.handle,row.operationId,row.state==='released']),[[open.handle,again.operationId,false]],`${round}, ${name} reader: the list shows the open address and not the closed one`);
+    }}finally{await fresh.close();}
+    assert.equal((await api.closeRoute({home,handle:open.handle,mode:'remove'})).cleanup.state,'confirmed');
+    const rows=(await api.listRoutes({home,owner})).routes.filter(row=>row.handle.id===open.handle.id);
+    assert.deepEqual(rows.map(row=>row.state),['released'],`${round}: a closed address stays in the list as closed`);
+   }
+   continue;
+  }
   const terminalName=createHash('sha256').update(JSON.stringify([owner,q.operationId])).digest('hex')+'.json';
   const terminalJournal=JSON.parse(await readFile(join(home,'operations',terminalName),'utf8'));
   assert.equal(terminalJournal.owner,owner);
@@ -291,3 +308,6 @@ test('suspend hides publication and resume proves the new generation for both du
 test('explicit removal while suspended is terminal without further writes for both durable providers',t=>exercise(t,{removeWhileSuspended:true}));
 test('fresh facade replays restored terminal operations without changing either provider',t=>exercise(t,{terminalReplay:true}));
 test('an in-process retry during a held durable provider reply does not allocate twice',t=>exercise(t,{pendingReplay:true}));
+test('an address that is opened again under its old name is the one in the list',async t=>{
+ for(const onlyProvider of Object.keys(expectedReach))await t.test(onlyProvider,sub=>exercise(sub,{reopened:true,onlyProvider}));
+});
