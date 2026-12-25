@@ -454,11 +454,21 @@ async function doubted(t) {
       if (ticks) await sleep(TICK_MS + 5);
     }
   };
+  // The record says 'usable' a moment before the start is over, and no route is checked again before that.
+  await until(() => controlAttached(c.directory, { type: 'status', handleId: c.handle.id, generation: 1 }), reply => reply.startupComplete);
   // The slow rhythm: the last proof is older than its own 15 s when the next check fails.
   await pass(16_000, { ticks: false });
   return { ...c, relay, look, pass };
 }
 const ADDRESS = 'https://example.invalid';
+// One good check brings the address back. A failed check is over only when its record is written, a moment after its failure can be
+// read; a look asked for in that moment joins it and gets its answer. So this asks until the address is back, and counts the checks.
+async function comesBack(c) {
+  const before = c.seen.verifies;
+  c.relay.answer = 'ok';
+  await until(c.look, view => view.published === ADDRESS);
+  assert.equal(c.seen.verifies, before + 1, 'the first good check was enough');
+}
 
 test('one failed look and then a good one never withdraws the address, also when the last proof is old', async t => {
   const c = await doubted(t), before = c.seen.verifies;
@@ -485,8 +495,7 @@ test('a dead address is withdrawn after four failed looks, and a later good look
   assert.equal(c.seen.verifies, before + 4);
   const gone = await c.status();
   assert.deepEqual([gone.state, gone.routeState, gone.verification.failure?.reason], ['unverified', 'detected', 'TIMEOUT'], 'withdrawn, not over');
-  c.relay.answer = 'ok';
-  assert.equal((await c.look()).published, ADDRESS);
+  await comesBack(c);
 });
 
 test('a look that hangs cannot keep the address past the bound', async t => {
@@ -542,8 +551,7 @@ for (const [platform, jump] of [['linux', { wall: 600_000, mono: 10 }], ['darwin
     const failed = await until(c.status, view => view.verification.failure?.reason === 'TIMEOUT');
     assert.deepEqual([failed.state, failed.published], ['unverified', null], 'a failed look after waking gets no second chance');
     assert.ok(c.seen.verifies - before <= 1);
-    c.relay.answer = 'ok';
-    assert.equal((await c.look()).published, ADDRESS);
+    await comesBack(c);
     assert.equal(c.adapter.calls.remove, 0, 'withdrawn for a moment, never given up');
   });
 }

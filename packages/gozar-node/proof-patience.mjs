@@ -44,11 +44,14 @@ export function proofPatience() {
     },
     /** How long from `awake` the kept proof may still count. */
     validFor: awake => since === null ? 0 : Math.max(0, since + WITHDRAW_WITHIN_MS + END_AFTER_MS - awake),
-    /** What is due now: 'check' (once per planned look), 'withdraw' (the bound has passed, even if a check still hangs) or null. */
-    tick(awake) {
+    /**
+     * What is due now: 'check' (once per planned look), 'withdraw' (the bound has passed, even if a check still hangs) or null.
+     * `busy`: a check is still ending. A look asked for now would only join it, so the planned look waits for the next tick.
+     */
+    tick(awake, busy = false) {
       if (since === null) return null;
       if (awake - since >= WITHDRAW_WITHIN_MS) { reset(); return 'withdraw'; }
-      if (due === null || awake < due) return null;
+      if (due === null || awake < due || busy) return null;
       due = null;
       return 'check';
     },

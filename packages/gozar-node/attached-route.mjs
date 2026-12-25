@@ -1603,7 +1603,7 @@ export async function runAttachedController(directory, runtime = {}) {
     // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
     if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
     if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) { void abandonOwnerless(); return; }
-    const next = patience.tick(awake);
+    const next = patience.tick(awake, Boolean(verification));
     if (next === 'check') void verify().catch(() => {});
     else if (next === 'withdraw' && lease.state === 'usable') { lease.state = 'unverified'; void save().catch(() => {}); }
   }, tickMs);

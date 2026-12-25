@@ -37,6 +37,16 @@ test('a check that never comes back cannot keep the address past the bound', () 
   assert.deepEqual(run(() => 'hangs'), { published: false, at: WITHDRAW_WITHIN_MS, looks: [1_000] });
 });
 
+test('a planned look is not used up while the check before it is still ending', () => {
+  const patience = proofPatience();
+  patience.failed(timeout, 0);
+  assert.equal(patience.tick(1_000, true), null);
+  assert.equal(patience.tick(3_000, true), null);
+  assert.equal(patience.tick(4_000), 'check', 'it comes as soon as that check is over');
+  assert.equal(patience.tick(5_000), null, 'and only once');
+  assert.equal(patience.tick(WITHDRAW_WITHIN_MS, true), 'withdraw', 'the bound does not wait for anything');
+});
+
 test('the bound leaves room for three checks that each use their whole 5 s', () => {
   assert.equal(RECHECK_PAUSES_MS.reduce((sum, ms) => sum + ms, 0) + 3 * 5_000, WITHDRAW_WITHIN_MS);
 });
