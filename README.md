@@ -13,7 +13,7 @@ raw TCP or TLS rather than an HTTP service.
 ## Use it from an app
 
 ```sh
-npm install @tnunamak/gozar@^0.6.0
+npm install @tnunamak/gozar@^0.7.0
 ```
 
 `forward.start` returns the route at once. A person must approve the route; a
@@ -139,7 +139,7 @@ npx --package=@tnunamak/gozar@0.7.3 gozar --help
 For a project or an embedded integration:
 
 ```sh
-npm install @tnunamak/gozar@^0.6.0
+npm install @tnunamak/gozar@^0.7.0
 ```
 
 The ngrok SDK is optional. To use the ngrok HTTPS edge, install it in your app with `npm install @ngrok/ngrok@1.7.0`; without it, Gozar reports the ngrok candidate as needing setup.
@@ -360,14 +360,14 @@ Use `routeStatus` to recheck a route and `closeRoute` (or `gozar stop --port N`)
 
 ### Which versions to accept
 
-For the 0.6.0 release, depend on `^0.6.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate, route or snapshot already has. New providers and new optional fields ship as 0.N.x releases, so an app with `^0.6.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. Apps that stay on the 0.5 line keep `^0.5.0`. Each 0.N line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
+For the 0.7 release line, depend on `^0.7.0`. Within one 0.N line, Gozar keeps the route contract an app codes against: the public error codes, the query fields an app must send, and every field a candidate, route or snapshot already has. New providers and new optional fields ship as 0.N.x releases, so an app with `^0.7.0` offers a new provider without a code change, because it reads every choice from the catalog. A change that breaks the contract requires a separately adopted release line. A wider range such as `<1.0.0` would also accept those breaking lines. Apps that stay on the 0.5 line keep `^0.5.0`. Each 0.N line is an early integration boundary, not a promise of future providers or releases. Qualify the library, CLI and installed host together; Linux/macOS support and offline fixtures do not establish live acceptance for every provider, account or architecture.
 
 ## JavaScript API
 
 Install into your Node.js 22.13+ project:
 
 ```sh
-npm install @tnunamak/gozar@^0.6.0
+npm install @tnunamak/gozar@^0.7.0
 ```
 
 For a new embedding, use `createGozar({secretBackend?,hostCapabilities?,identity?})`.
@@ -497,7 +497,7 @@ Press Ctrl+C to stop the demo server. The demo is not a safe template for a real
 
 To inspect available providers without creating anything, ask the catalog with the same request an `expose` would use (`gozar catalog --query-file FILE --json`). Set `reach` to `internet` for a hosted client, `tailnet` for an authorized Tailscale client, or `lan` for a client on a local network. The catalog lists every candidate with its eligibility, its disclosure and any setup step still needed; ordering follows the user's provider preference (`gozar preference`).
 
-tunnl.gg needs OpenSSH (`ssh` and `ssh-keygen`). Gozar creates an Ed25519 identity under its home directory (`GOZAR_HOME`, or `~/.local/state/gozar`) on first approved use and reuses it for later sessions. Register that key with a free tunnl.gg account for stable mode; Gozar does not enroll it automatically. A relay host-key change can rotate the URL. See the [provider policy](https://tunnl.gg/stable-urls). Anonymous random URLs are a different mode and are not used by this connector. The key-bound relay permits one active route per installation key. Gozar refuses a second start that uses the same key and reports the holding port and its stop command. Retry after that session has stopped and its owned process cleanup is confirmed; Gozar does not queue the start. Gozar coordinates sessions in the same home. If you copy the key into another home, those processes cannot coordinate and a new route can interrupt the existing one. An announced address change withdraws this route.
+Stable tunnl.gg needs OpenSSH (`ssh` and `ssh-keygen`). Gozar creates an Ed25519 identity under its home directory (`GOZAR_HOME`, or `~/.local/state/gozar`) on first approved use and reuses it for later sessions. Register that key with a free tunnl.gg account for stable mode; Gozar does not enroll it automatically. A relay host-key change can rotate the URL. See the [provider policy](https://tunnl.gg/stable-urls). Anonymous random URLs are a different mode. The key-bound relay permits one active route per installation key. Gozar refuses a second start that uses the same key and reports the holding port and its stop command. Retry after that session has stopped and its owned process cleanup is confirmed; Gozar does not queue the start. Gozar coordinates sessions in the same home. If you copy the key into another home, those processes cannot coordinate and a new route can interrupt the existing one. An announced address change withdraws this route.
 
 For your own HTTPS proxy, register a [service route](#keep-an-existing-service-address). A temporary session through an external origin is no longer a separate command.
 
@@ -579,7 +579,7 @@ Share only the current verified `published` address for Gozar-managed routes. If
 
 ## Contributing
 
-**Source-checkout-only instructions. npm users do not need Rust or a source build.** The npm archive includes the compiled core and these guides, not the Rust sources, build scripts or test suites. To contribute, first get a source checkout below. Building the WASM core there needs Rust and wasm-bindgen 0.2.105; `scripts/build-wasm.sh` is a source-checkout-only command:
+**Source-checkout-only instructions. npm users do not need Rust or a source build.** The npm archive includes the compiled core and selected guides, not the Rust sources, build scripts or test suites. To contribute, first get a source checkout below. Building the WASM core there needs Rust and wasm-bindgen 0.2.105; `scripts/build-wasm.sh` is a source-checkout-only command:
 
 ```sh
 git clone https://github.com/tnunamak/gozar.git
