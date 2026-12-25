@@ -1600,7 +1600,8 @@ export async function runAttachedController(directory, runtime = {}) {
   const monitor = setInterval(() => {
     const awake = observeClock();
     if (ownerLost) return;
-    if (session && !releasing && expired()) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
+    // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
+    if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
     if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) { void abandonOwnerless(); return; }
     const next = patience.tick(awake);
     if (next === 'check') void verify().catch(() => {});

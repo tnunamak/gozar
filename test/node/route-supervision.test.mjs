@@ -528,7 +528,8 @@ test('a close during the quick looks ends them, and a look already under way can
   assert.deepEqual([c.seen.verifies, c.adapter.calls.remove], [before + 2, 1]);
 });
 
-for (const [platform, jump] of [['linux', { wall: 3_600_000, mono: 10 }], ['darwin', { wall: 3_600_000, mono: 3_600_000 }]]) {
+// The fixture's session lives one hour, so this sleep ends well inside its lifetime.
+for (const [platform, jump] of [['linux', { wall: 600_000, mono: 10 }], ['darwin', { wall: 600_000, mono: 600_000 }]]) {
   test(`a sleep during the quick looks withdraws the address; the first look after waking decides (${platform})`, async t => {
     const c = await doubted(t);
     c.relay.answer = 'lost';
@@ -543,8 +544,19 @@ for (const [platform, jump] of [['linux', { wall: 3_600_000, mono: 10 }], ['darw
     assert.ok(c.seen.verifies - before <= 1);
     c.relay.answer = 'ok';
     assert.equal((await c.look()).published, ADDRESS);
+    assert.equal(c.adapter.calls.remove, 0, 'withdrawn for a moment, never given up');
   });
 }
+
+test('a sleep past the end of the session itself ends the route: its lifetime counts by the wall clock', async t => {
+  const c = await doubted(t);
+  c.relay.answer = 'lost';
+  assert.equal((await c.look()).published, ADDRESS);
+  c.relay.answer = 'ok';
+  c.sleepMachine({ wall: 3_600_000, mono: 10 });
+  const ended = await bounded(c.run, 5_000, 'expired session');
+  assert.deepEqual([ended.state, ended.published, c.adapter.calls.remove], ['released', null, 1]);
+});
 
 test('an answer from something else withdraws the address at once', async t => {
   const c = await doubted(t);

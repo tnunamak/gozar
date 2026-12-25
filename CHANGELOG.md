@@ -6,6 +6,7 @@
 
 - **One failed check no longer takes away a working address.** Gozar checks a public address again and again while it is in use. Until now a single check that got no answer, for example because of one lost connection, withdrew the address of a session or attached route, and the next look came up to a minute later. Gozar now looks again after 1, 2 and 4 seconds and withdraws the address only when all of these fail, about 22 seconds after the first failure at the latest. While it looks again, the view keeps `published`, and `verification.failure` says why the last check failed. An address where something other than the app answers is still withdrawn at once. That includes an error 500, which can come from someone else's app; only a relay's own 429, 502, 503 or 504 counts as no answer.
 - **A withdrawn address comes back sooner.** `watchRoutes` without `intervalMs` waited the provider's full interval, a minute on some, also while a route was not verified. It now looks after 1, 2, 4 and more seconds, up to that interval. Healthy routes are looked at as rarely as before.
+- **Nothing stays behind when a session ends while the computer sleeps.** When a session's time ran out during a sleep, its address was removed after waking, but its background process could go on running. It now ends as well.
 
 ## 0.7.3
 
