@@ -66,7 +66,8 @@ const waitFirstOutput = child => new Promise(resolve => {
  * `options.before`       an async hook `(effect, input)` run before each declared fixture effect handler (to cut the world at an exact effect)
  * `options.hold`         an async hook run when the library's proof request arrives (after the acknowledgment).
  */
-export async function providerWorld(t, providerId, { acknowledge, hold, tailscale = {}, lifetimeMs = 60_000, originAckTimeoutMs, routeDeps, before, operationId = `unified-${providerId}-${randomUUID().slice(0, 8)}` } = {}) {
+// A test that is not about expiry must not meet it: a loaded machine can take over 60 s, so sessions live 10 minutes by default.
+export async function providerWorld(t, providerId, { acknowledge, hold, tailscale = {}, lifetimeMs = 600_000, originAckTimeoutMs, routeDeps, before, operationId = `unified-${providerId}-${randomUUID().slice(0, 8)}` } = {}) {
   const closing = {}; t.after(async () => { await closing.harness?.close(); for (const child of closing.children ?? []) child.kill(); });
   closing.children = [];
   const home = await scratch(t), owner = 'consumer-owner', events = [], owned = new Map();

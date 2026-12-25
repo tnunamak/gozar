@@ -5,6 +5,7 @@
 ### Fixed
 
 - **A visitor gets an answer when the app closes a request without one.** When the app behind a session or attached route closed the connection before it answered, as it can for a WebSocket request, the visitor waited without end. The visitor now gets a 502 at once. An answer that has started is not touched. Gozar still does not carry WebSocket connections.
+- **A start that fails no longer keeps the app waiting for a minute.** When a route did not pass its first check, the app's request to close it could arrive just as the route's own process was ending. Each then waited for the other, and the app heard the failure only after 60 seconds. It now hears it at once. The route itself was already removed in both cases.
 
 ### Documentation
 

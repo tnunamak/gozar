@@ -24,7 +24,7 @@ npm install @ngrok/ngrok@1.7.0
 
 For a named connector, install the official `cloudflared` executable instead of
 the optional SDK.
-Public raw TCP/TLS profiles are detect-only; this walk exercises HTTP(S).
+Public raw TCP/TLS profiles are detect-only in 0.7.3; this walk exercises HTTP(S).
 Gozar reports missing local
 prerequisites as data and never runs an installer.
 

@@ -1019,6 +1019,7 @@ test('stand-in: re-establishment attempts are bounded; a persistently failing pr
   s.world.routes.delete('s-1');
   s.world.queue.push({ type: 'terminal', route: view({ handle, state: 'released', published: null, cleanup: { state: 'confirmed' } }) });
   assert.ok(await waitFor(() => s.world.allocations >= 1 + FAST.attempts, 6000));
+  assert.ok(await waitFor(() => halted.length > 0, 20_000), 'the host learns that bounded recovery ended');
   await waitFor(() => false, 300);
   assert.ok(s.world.allocations <= 1 + FAST.attempts, `bounded retries (${s.world.allocations})`);
   assert.equal(resource.url, null);
