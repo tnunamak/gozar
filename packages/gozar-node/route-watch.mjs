@@ -4,6 +4,15 @@ import { gozarError, normalizeError } from './error-normalizer.mjs';
 import { routeStatus as defaultStatus, checkRef, releasedView } from './route-view.mjs';
 
 const MIN_INTERVAL_MS = 250;
+const LOOK_AGAIN_MS = 1000;
+
+/** The recommended (slow) rhythm is for a healthy route. `misses` counts the polls since the route was last published. */
+function pauseAfter(view, misses) {
+  const slow = view.limits.recommendedPollIntervalMs ?? LOOK_AGAIN_MS;
+  if (view.verification.status !== 'verified') return Math.min(slow, LOOK_AGAIN_MS * 2 ** Math.min(misses, 16));
+  // In doubt: the route's controller is looking again by itself, so this only reads what it found.
+  return view.verification.failure ? Math.min(slow, LOOK_AGAIN_MS) : slow;
+}
 
 // Everything a person would act on. Proof timestamps move on every poll and are not a change.
 const fingerprint = view => JSON.stringify([view.handle, view.origin, view.published, view.state, view.ownership, view.properties,
@@ -34,9 +43,9 @@ export function watchRoutes(request, deps = {}) {
   if (!(signal instanceof AbortSignal)) throw gozarError('invalid_input', 'watchRoutes needs an AbortSignal');
   if (request.intervalMs !== undefined && !(Number.isFinite(request.intervalMs) && request.intervalMs > 0)) throw gozarError('invalid_input', 'intervalMs must be a positive number');
   const status = deps.routeStatus ?? defaultStatus;
-  const floor = deps.minIntervalMs ?? MIN_INTERVAL_MS;
+  const floor = deps.minIntervalMs ?? MIN_INTERVAL_MS, pause = deps.sleep ?? sleep;
   return (async function* watch() {
-    let sequence = 0, last = null, key = null, intervalMs = null,consentDigest=null;
+    let sequence = 0, last = null, key = null, intervalMs = null, misses = 0, consentDigest = null;
     while (!signal.aborted) {
       let view, terminal = false;
       try {
@@ -62,9 +71,10 @@ export function watchRoutes(request, deps = {}) {
           yield { schemaVersion: 1, sequence: sequence++, type: 'consent_changed', route: view, ...consent };
         }
         last = view; key = next;
-        intervalMs ??= request.intervalMs ?? view.limits.recommendedPollIntervalMs ?? 1000;
+        intervalMs = request.intervalMs ?? pauseAfter(view, misses);
+        misses = view.verification.status === 'verified' ? 0 : misses + 1;
       }
-      await sleep(Math.max(intervalMs ?? request.intervalMs ?? 1000, floor), signal);
+      await pause(Math.max(intervalMs ?? request.intervalMs ?? LOOK_AGAIN_MS, floor), signal);
     }
   })();
 }
