@@ -119,7 +119,7 @@ The rest of this page also covers the **lower-level route API** (`catalogRoutes`
 **Try the lower-level route API with the built-in echo demo, or your own service.** Start the demo in one terminal:
 
 ```sh
-npx --package=@tnunamak/gozar@0.7.2 gozar demo-server --port 18765
+npx --package=@tnunamak/gozar@0.7.3 gozar demo-server --port 18765
 ```
 
 Then, in a second terminal, run the [route example](#route-by-requirement) (replace `18765` with your own service's port). It asks the catalog for a route that meets the app's requirements (`reach: 'internet'`, `'tailnet'` or `'lan'`), shows the chosen provider's disclosure and the exact local target, and creates the route only after you approve it. Every provider, including the temporary localhost.run, tunnl.gg, LAN and Tailscale sessions, runs on the same session runtime. A provider that needs setup reports it in the catalog; it is never reported as unable to start. Only share an address once Gozar verifies it; the address can change or expire. **Gozar does not add authentication to your app.** The route checks do not test your app's sign-in or requests. For your own HTTPS address, you keep responsibility for the proxy, DNS, TLS and their cleanup.
@@ -133,7 +133,7 @@ Use Linux or macOS with Node.js 22.13 or newer. On any other platform, such as W
 For a one-off command, use the scoped package explicitly:
 
 ```sh
-npx --package=@tnunamak/gozar@0.7.2 gozar --help
+npx --package=@tnunamak/gozar@0.7.3 gozar --help
 ```
 
 For a project or an embedded integration:
@@ -152,11 +152,11 @@ localhost.run needs OpenSSH. A temporary tunnl.gg address (`tunnl-gg-temporary`)
 
 ## Share a local service
 
-Start your service on port 3000 and request a session with the [route example](#route-by-requirement) or with `npx --package=@tnunamak/gozar@0.7.2 gozar expose --query-file FILE --approval-file FILE`. Review the displayed provider and exact local target before approving. localhost.run, tunnl.gg and the ngrok HTTPS edge terminate TLS and can read your traffic. Tailscale Funnel terminates TLS on this computer. Gozar allocates the route when its provider is ready, announces the exact address to the host, waits for acknowledgment if the host requires it, and checks that address before publishing it. Outside-client verification can require additional setup.
+Start your service on port 3000 and request a session with the [route example](#route-by-requirement) or with `npx --package=@tnunamak/gozar@0.7.3 gozar expose --query-file FILE --approval-file FILE`. Review the displayed provider and exact local target before approving. localhost.run, tunnl.gg and the ngrok HTTPS edge terminate TLS and can read your traffic. Tailscale Funnel terminates TLS on this computer. Gozar allocates the route when its provider is ready, announces the exact address to the host, waits for acknowledgment if the host requires it, and checks that address before publishing it. Outside-client verification can require additional setup.
 
 ```sh
-npx --package=@tnunamak/gozar@0.7.2 gozar status --port 3000
-npx --package=@tnunamak/gozar@0.7.2 gozar stop --port 3000
+npx --package=@tnunamak/gozar@0.7.3 gozar status --port 3000
+npx --package=@tnunamak/gozar@0.7.3 gozar stop --port 3000
 ```
 
 `status` lists every session, service route and durable route in the home, from fresh observation. `stop` closes the session recorded for that port, or reports cleanup it could not confirm. A session request must explicitly set its lifetime; there is no default. Sessions run in a background controller, so returning to the shell does not stop them. A provider can remove or rename an address earlier, especially the anonymous localhost.run relay, which can change its URL within minutes. Do not keep sharing a previous URL when status stops publishing it. A session recorded by an earlier Gozar version is shown as history; Gozar does not run an earlier controller. Closing it stops only what its journal proves, and anything else is reported as cleanup debt with a stop command.
@@ -173,7 +173,7 @@ npx --package=@tnunamak/gozar@0.7.2 gozar stop --port 3000
 | Your HTTPS proxy | Clients that reach your configured proxy | You own DNS, TLS, reverse proxy, service uptime and cleanup. Gozar verifies the route, but does not deploy your proxy. |
 | ngrok HTTPS edge | Public internet | **Attached routes only** (the route lives while your app runs). Needs the optional `@ngrok/ngrok` package, an agent authtoken and the assigned development domain or another domain your plan permits. The edge can read traffic. Saved inputs establish presence, not account validity or verified routing. |
 | Cloudflare named tunnel | Public internet | Attached connector with `cloudflared` and `bash` on PATH. Managed setup uses a scoped API token to provision an owned tunnel and hostname. Existing-tunnel setup uses its run token, HTTPS origin and local gate port. The edge can read traffic. Stopping a route keeps the remote tunnel, DNS and token. Setup cleanup is separate, and the owner removes DNS records. |
-| ngrok TLS and TCP passthrough | Detect-only in 0.5 | Raw execution is deferred so the HTTP(S) embedding contract ships together. Local detection does not establish account permission. |
+| ngrok TLS and TCP passthrough | Detect-only | Raw execution is deferred so the HTTP(S) embedding contract ships together. Local detection does not establish account permission. |
 
 `docs/providers.md` lists every provider the registry ships, with its reach, address stability and cost. Use `gozar catalog --query-file FILE --json` to inspect candidates before making changes. A visible candidate does not prove login, permission, correct routing, client reachability or address stability. For a long-running origin that Gozar must not manage, use [service routes](docs/service-routes.md). For a Tailscale origin that Gozar creates and keeps fixed across restarts, use [durable routes](docs/service-routes.md#durable-routes-gozar-owned).
 
@@ -186,9 +186,9 @@ First install the [service verification helper](docs/service-routes.md#service-c
 ```sh
 ORIGIN=https://service.example   # replace with your service's public HTTPS address
 TARGET=127.0.0.1:3000            # replace with the host and port your backend listens on
-npx --package=@tnunamak/gozar@0.7.2 gozar service add --origin "$ORIGIN" --target "$TARGET" --json
-npx --package=@tnunamak/gozar@0.7.2 gozar service status --origin "$ORIGIN" --json
-npx --package=@tnunamak/gozar@0.7.2 gozar service remove --origin "$ORIGIN" --json
+npx --package=@tnunamak/gozar@0.7.3 gozar service add --origin "$ORIGIN" --target "$TARGET" --json
+npx --package=@tnunamak/gozar@0.7.3 gozar service status --origin "$ORIGIN" --json
+npx --package=@tnunamak/gozar@0.7.3 gozar service remove --origin "$ORIGIN" --json
 ```
 
 Set `ORIGIN` and `TARGET` to your own values first; the sample origin is not a real service and fails verification. The target port must be the port your backend actually receives; the reverse proxy must preserve the public Host header. A saved record is not a passing verification result: read the returned status. Each status invocation probes afresh. Removing the record removes only Gozar metadata; your service, DNS and proxy continue running.
@@ -199,7 +199,7 @@ This section uses the lower-level route API. An app that only needs its own serv
 
 An app that needs a route states what it needs and never names a provider. Gozar's catalog lists the providers that meet the requirements. The app shows the user the chosen candidate's disclosure and passes the approval back.
 
-The example below opens a 15-minute session route to the demo server from the top of this page, so start that first. Save it as `route-example.mjs` in a project with `@tnunamak/gozar@0.7.2` installed, and run `node route-example.mjs`. On its first run it prints the disclosure and creates the route only if you answer `y`; later runs recover that same logical request for inspection and exact cleanup, rather than making another route. For an address that survives restarts, use `ensureRoute` with `usage: { kind: 'durable', routeId }` instead of `expose`. The route-contract types are in `node_modules/@tnunamak/gozar/packages/gozar-node/route-contract.d.ts`, and the package exposes them to TypeScript through its `types` field.
+The example below opens a 15-minute session route to the demo server from the top of this page, so start that first. Save it as `route-example.mjs` in a project with `@tnunamak/gozar@0.7.3` installed, and run `node route-example.mjs`. On its first run it prints the disclosure and creates the route only if you answer `y`; later runs recover that same logical request for inspection and exact cleanup, rather than making another route. For an address that survives restarts, use `ensureRoute` with `usage: { kind: 'durable', routeId }` instead of `expose`. The route-contract types are in `node_modules/@tnunamak/gozar/packages/gozar-node/route-contract.d.ts`, and the package exposes them to TypeScript through its `types` field.
 
 ```js
 import { homedir } from 'node:os';
@@ -311,7 +311,7 @@ Keep `GOZAR_HOME` separate from `.gozar-route-example`; the latter belongs only 
 - `ensureRoute` (durable), `adoptRoute` (takes over an existing rule and removes it when released or stopped) and `expose` (session or attached) all return a `RouteView`. Its `origin` is the route's address as soon as the provider has allocated it, also while the route is `unverified`: configure your server for it, so it can answer the challenge. `published` is the address you may advertise; it is `null` until the route is `usable`. With attached usage the calling process holds the route: the library sends a heartbeat every 5 seconds. The controller checks periodically for owner loss, using a default 20-second threshold from the last heartbeat. Owner loss starts bounded cleanup: closing local forwarding and removing the owned remote resource are separate attempts. Unconfirmed cleanup remains recorded as debt. Call `closeRoute` to end the route early and check its cleanup result.
 - A candidate's unmet `requirement` and `reasonCode` use closed lists. Its `actual` value can name input that prevented the route: an invalid owner-run origin appears as `{ origin, reason: 'invalid_origin' }` on the `setup` entry; a durable create origin outside the provider's creatable addresses appears as `{ origin }` on an `address` entry. Neither candidate receives a token.
 - Every failure has a code from a closed list, `GozarErrorCode` in `packages/gozar-node/route-contract.d.ts`, and an optional `nextAction`. Provider diagnostics never reach the app.
-- Requirements `transport` is `'https'`, `'tcp'`, `'tls'` or `'any'`. Shipped 0.5 execution is HTTP(S); raw TCP/TLS profiles remain detect-only. `'any'` allows plain HTTP, and only with reach `lan` or `this-device`; any other reach is `invalid_input`. A `provide-value` setup action asks the user for one plain value (`valueFormat` is `https-origin`, `domain` or `text`). Send it as `runSetupAction({ ..., value })`; a value that does not match the format is `invalid_input`. It is stored as configuration, not as a secret. A route its owner keeps (an address the user already runs) has `ownership: 'external-owned'`; `ensureRoute` records it without creating anything, and the origin is the one the user gave.
+- Requirements `transport` is `'https'`, `'tcp'`, `'tls'` or `'any'`. Shipped execution is HTTP(S); raw TCP/TLS profiles remain detect-only. `'any'` allows plain HTTP, and only with reach `lan` or `this-device`; any other reach is `invalid_input`. A `provide-value` setup action asks the user for one plain value (`valueFormat` is `https-origin`, `domain` or `text`). Send it as `runSetupAction({ ..., value })`; a value that does not match the format is `invalid_input`. It is stored as configuration, not as a secret. A route its owner keeps (an address the user already runs) has `ownership: 'external-owned'`; `ensureRoute` records it without creating anything, and the origin is the one the user gave.
 - `getRoutePreferences` and `setRoutePreferences` keep the user's provider order as `preferenceRef` values or `providerId` values. `runSetupAction` runs one setup action the user approved. `resolveClientAddress` turns a proven connection into a client address, or says why it cannot.
 - The route functions behave the same on Linux and macOS. On any other platform every candidate is `unsupported`.
 
@@ -324,7 +324,7 @@ For a durable route, suspend before closing the local listener. This removes for
 | `routeStatus({ home, handle })` | Reads current state; a suspended route stays suspended. |
 | `closeRoute({ home, handle, mode: 'remove' })` | Releases the route and its reservation. A later creation needs approval. |
 
-The same requests run from the command line. Each command reads its request from files, prints one JSON envelope on stdout (`watch` prints one event per line) and writes progress to stderr. Files that hold an approval or a secret must be private (mode 0600). In the table, `gozar` stands for `npx --package=@tnunamak/gozar@0.7.2 gozar` (or a global install), and FILE, NAME, ACTION_ID, DIR, N and REF are your values.
+The same requests run from the command line. Each command reads its request from files, prints one JSON envelope on stdout (`watch` prints one event per line) and writes progress to stderr. Files that hold an approval or a secret must be private (mode 0600). In the table, `gozar` stands for `npx --package=@tnunamak/gozar@0.7.3 gozar` (or a global install), and FILE, NAME, ACTION_ID, DIR, N and REF are your values.
 
 | Command | What it does |
 | --- | --- |
@@ -398,7 +398,7 @@ historical; use `routeStatus` for current subject-bound proof. Advertise only
 new snapshot for safe proof on the same generation, or stop when refresh is
 unsupported. `closeRoute` retains uncertainty until exact owned cleanup succeeds. Configure the factory's `acknowledgeOrigin` callback if your host needs to accept the exact allocated origin before proof. With that callback, `watchRoutes` observes retained state; seeing an allocated origin there is not acknowledgment or publication. Use `routeStatus` to request fresh proof. See [host acknowledgment](docs/embedding-contract.md#exact-origin-host-acknowledgment-052) and the [runnable host example](docs/embedding-contract.md#runnable-host-embedding-example).
 
-Shipped execution in 0.5 is HTTP(S) only. Raw TCP/TLS profiles remain detect-only
+Shipped execution is HTTP(S) only. Raw TCP/TLS profiles remain detect-only
 so the full embedding contract can ship together. Trusted extensions can declare
 their own protocol proof through `prepareProof`; the installed lifecycle fixture
 uses non-HTTP proof without core changes. New display properties are open facts,
@@ -488,7 +488,7 @@ retains the original proof time/expiry when safe reproof is unavailable.
 Start the echo server (`gozar demo-server --port 18765`) and expose it with the [route example](#route-by-requirement). Once Gozar verifies the route, connect an MCP client to its `/mcp` URL. The demo has no application authentication: call its `echo` tool with `{"echo":"hello"}`, and it returns your text and an instance nonce. To end the route:
 
 ```sh
-npx --package=@tnunamak/gozar@0.7.2 gozar stop --port 18765
+npx --package=@tnunamak/gozar@0.7.3 gozar stop --port 18765
 ```
 
 Press Ctrl+C to stop the demo server. The demo is not a safe template for a real service, because it has no authentication.
@@ -561,7 +561,7 @@ Registered service routes do not have Gozar session expiry, but their uptime dep
 
 ## Troubleshooting
 
-**Command not found:** For a local or one-shot npm install, use the full `npx --package=@tnunamak/gozar@0.7.2 gozar …` form shown throughout this README; a project-local install does not put `gozar` on your shell's PATH.
+**Command not found:** For a local or one-shot npm install, use the full `npx --package=@tnunamak/gozar@0.7.3 gozar …` form shown throughout this README; a project-local install does not put `gozar` on your shell's PATH.
 
 **Nothing eligible:** Ask the catalog (`gozar catalog --query-file FILE --json`). Fix missing tools, login, permission, interface or outside-network verification; a candidate in the catalog is not readiness.
 

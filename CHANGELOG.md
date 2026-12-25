@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.3
+
+### Fixed
+
+- **A visitor gets an answer when the app closes a request without one.** When the app behind a session or attached route closed the connection before it answered, as it can for a WebSocket request, the visitor waited without end. The visitor now gets a 502 at once. An answer that has started is not touched. Gozar still does not carry WebSocket connections.
+
+### Documentation
+
+- A session request must say how long the session lives: `usage.lifetimeMs` has no default, and a request without it is refused. The guide said 15 minutes.
+- The guide no longer describes command options that were removed in 0.5.2.
+
 ## 0.7.2
 
 ### Added
@@ -9,6 +20,12 @@
 ### Fixed
 
 - **One stuck name lookup no longer fails the check of a public address.** The check asks a public name server for the address. Sometimes one connection to it never opens, and the check waited for it until its 5 s limit. A question with no answer after 500 ms is now asked again on a second connection, and the first usable answer counts. No limit changed.
+
+## 0.7.1
+
+### Added
+
+- **A public address that needs no account.** The new way `tunnl-gg-temporary` gives a random tunnl.gg address for a test: no key is made, the address is new for each connection, and it lasts 24 hours at most. It needs only `ssh`. The stable `tunnl-gg` way, with its registered key, is unchanged. An app that lists ways through `listProviders` sees the new one with `offered: false`; ask the catalog for it by its id.
 
 ## 0.7.0
 
