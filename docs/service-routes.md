@@ -91,7 +91,7 @@ Gozar resolves the requested home to its real path once and uses that path for e
 
 Errors name unsafe paths and the required ownership or permission change. Older lock files created with broader permissions must be changed to mode 0600 before mutations can proceed. Record bytes are bounded to 64 KiB and read through the same non-symlink descriptor whose ownership and permissions were checked.
 
-Every route has this shape:
+A standalone service route has this shape; status results can also contain durable route views, which have their own shape.
 
 ```json
 {
@@ -111,7 +111,7 @@ Every route has this shape:
 }
 ```
 
-`status` is `verified|failed`, `method` is `challenge|host-command`, `scope` is `controller-origin|host-command`, and `error` is null or a bounded diagnostic. `checkedAt` is an ISO-8601 UTC timestamp at check completion. Each check has a five-second deadline; challenge responses are limited to 4096 bytes. Failed verification retains the record so status can retry after the network or service recovers. CLI add/status exit 1 if a returned check fails; remove exits 0 on success, including an absent record. Invalid input or state rejects the JS promise and produces CLI exit 1 with `{schemaVersion:1,error:{code:'SERVICE_ERROR',message}}`. With `--json`, stdout contains one JSON reply. Status for an absent selected origin returns an empty routes array.
+`status` is `verified|failed`, `method` is `challenge|host-command`, `scope` is `controller-origin|host-command`, and `error` is null or a bounded diagnostic. `checkedAt` is an ISO-8601 UTC timestamp at check completion. Each check has a five-second deadline; challenge responses are limited to 4096 bytes. Failed verification retains the record so status can retry after the network or service recovers. CLI add/status exit 1 if any returned route's verification status is not `verified`; remove exits 0 on success, including an absent record. Invalid input or state rejects the JS promise and produces CLI exit 1 with `{schemaVersion:1,error:{code:'SERVICE_ERROR',message}}`. With `--json`, stdout contains one JSON reply. Status for an absent selected origin returns an empty routes array.
 
 ## Durable routes (Gozar-owned)
 
