@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **An address that nothing happens to no longer keeps the disk busy.** Each look at a route's configuration saved the whole state file again and waited for the disk twice, also when nothing had changed. It is now saved when it changes, and once by each process that uses it, so that what a process relies on survives a power cut.
+
 ## 0.7.4
 
 ### Fixed
