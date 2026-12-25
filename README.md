@@ -159,7 +159,7 @@ npx --package=@tnunamak/gozar@0.7.2 gozar status --port 3000
 npx --package=@tnunamak/gozar@0.7.2 gozar stop --port 3000
 ```
 
-`status` lists every session, service route and durable route in the home, from fresh observation. `stop` closes the session recorded for that port, or reports cleanup it could not confirm. Sessions run in a background controller and default to 15 minutes; returning to the shell does not stop them. A provider can remove or rename an address earlier, especially the anonymous localhost.run relay, which can change its URL within minutes. Do not keep sharing a previous URL when status stops publishing it. A session recorded by an earlier Gozar version is shown as history; Gozar does not run an earlier controller. Closing it stops only what its journal proves, and anything else is reported as cleanup debt with a stop command.
+`status` lists every session, service route and durable route in the home, from fresh observation. `stop` closes the session recorded for that port, or reports cleanup it could not confirm. A session request must explicitly set its lifetime; there is no default. Sessions run in a background controller, so returning to the shell does not stop them. A provider can remove or rename an address earlier, especially the anonymous localhost.run relay, which can change its URL within minutes. Do not keep sharing a previous URL when status stops publishing it. A session recorded by an earlier Gozar version is shown as history; Gozar does not run an earlier controller. Closing it stops only what its journal proves, and anything else is reported as cleanup debt with a stop command.
 
 ## Providers
 
@@ -553,7 +553,7 @@ A route request returns the route view: `published` is the address to share, set
 
 ## Session lifetime
 
-A temporary exposure defaults to 15 minutes. Set the lifetime in the request: `usage: { kind: 'session', lifetimeMs: 1_500_000 }`. The value is an integer from 1 through 2147483647 milliseconds. This bounds Gozar's temporary session, **not a provider's URL stability or uptime**. A localhost.run trial URL can change within minutes; a host must read `routeStatus`, clear an old published URL when absent and update clients after a verified route change.
+Every session request must set a positive finite `usage.lifetimeMs`; omitting it is invalid. The value is an integer from 1 through 2147483647 milliseconds. This bounds Gozar's temporary session, **not a provider's URL stability or uptime**. A localhost.run trial URL can change within minutes; a host must read `routeStatus`, clear an old published URL when absent and update clients after a verified route change.
 
 Keep the service and the host awake. On network change, resume or wake, recheck with `routeStatus`. When expired or finished, run `gozar stop --port 18765`; check for outstanding cleanup before starting a fresh exposure.
 

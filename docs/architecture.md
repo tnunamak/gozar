@@ -30,7 +30,7 @@ Client identity is optional host-supplied data. The core filters on `clientReach
 | `this-device` | Local, tailnet, LAN and public HTTPS |
 | `unknown` | Public HTTPS first, with a one-line client-network limit |
 
-A host passes requirements it already knows. Otherwise the CLI asks, “Where does the app that will use this run?”. An optional profile can supply requirements and an HTTPS `installLinkTemplate` containing `{url}`. The renderer encodes the endpoint into the template; profile names never choose code paths or relax proof requirements.
+A host states its requirements in the request's `requirements` field. The CLI reads the request from its query file; it does not ask for a client profile. Requirements do not replace owner approval or verification.
 
 The machine-readable contract is [core-protocol.json](../runtime/core-protocol.json). [PLAN-PROTOCOL.md](../crates/gozar-core/PLAN-PROTOCOL.md) describes ordered steps, typed captures and ownership records.
 
@@ -54,9 +54,11 @@ The CLI commands in the [README](../README.md#route-by-requirement) read the sam
 
 ## Session presentation
 
-`status` and `stop` share the human renderer. The selected adapter's `copy.human` holds address wording, a short selection name, an alternative summary and a setup step. These fields extend the legacy normalized plan definitions; they do not change the provider-definition schema or the public reply. `runtime/plain-copy.json` maps engineering caveats to plain copy, a decision flag and a note/setup/failure kind. Its schema is `runtime/plain-copy.schema.json`; the catalog test checks coverage of adapter caveats, core errors and host errors. Unexpected runtime error text stays in verbose and JSON output.
 
-`--alternatives` lists usable session plans from the recommendations and their detection status (`detected` means seen on this computer, not yet checked; checks run after approval). The heading names the requested audience, and the plan does not repeat the alternatives summary. It continues to the compact plan and existing approval flow. `--via` accepts the printed selection name or the adapter ID. `--verbose` appends the former full engineering view, including every provider's limitations. Reach is conditional on checks passing. The plan and alternatives also describe traffic readers from the existing provider trust declarations; unknown readers are omitted. An owner-managed address keeps proxy, DNS, TLS and cleanup with its owner. These presentation facts do not enter session JSON. The plan states the background lifetime, address pattern, sign-in boundary and selected ownership disclosure. The published view starts with the URL, then reports only checks present in the final receipt, followed by the target, lifetime, stop command and health command. MCP instructions appear only in verbose output because a session request does not identify the application protocol. No demo-only authentication advice is inferred from a port. Failures distinguish confirmed cleanup from public access that may remain, name a known cause or say it was not recorded, and suggest inspection before retrying. JSON serialization uses the original reply and does not run the human renderer.
+`status` and `stop` print a short inventory or result, or machine-readable JSON with `--json`. `--verbose` adds the full error detail when a command fails.
+
+- A reported address is not proof of application authentication. Only a verified current address is eligible for publication.
+- Unconfirmed cleanup remains unconfirmed; an incomplete status does not establish that exposure has ended. Inspect the reported evidence before retrying.
 
 
 ## Embedding and extension boundary
