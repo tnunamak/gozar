@@ -11,6 +11,8 @@
 
 - A session request must say how long the session lives: `usage.lifetimeMs` has no default, and a request without it is refused. The guide said 15 minutes.
 - The guide no longer describes command options that were removed in 0.5.2.
+- The README installs the current release line, `^0.7.0`.
+- The library guide shows `progress` and `cleanup` as they are, objects with words to show, and says that `createTestingGozar` must be awaited.
 
 ## 0.7.2
 
