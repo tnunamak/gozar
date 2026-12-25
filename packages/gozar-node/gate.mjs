@@ -82,6 +82,7 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
       response.writeHead(result.statusCode, result.headers); result.pipe(response);
     });
     upstream.on('error', failed);
+    upstream.on('close', () => { if (!response.headersSent) failed(); });
     request.on('aborted', () => upstream.destroy()); response.on('close', () => upstream.destroy());
     request.pipe(upstream);
   });
