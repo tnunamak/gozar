@@ -192,7 +192,7 @@ The snapshot (`route.snapshot()`, or every new revision through `on('snapshot')`
 | `step` | The one step waiting for the person, or `null` |
 | `progress` | What a start is doing now: `stage` (`'checking'`, `'opening'` or `'proving'`) and `words` to show, or `null` |
 | `down` | Since when the route is down, whether Gozar is still retrying, and words to show, or `null` |
-| `cleanup` | `state` (`'none'`, `'unconfirmed'` or `'confirmed'`) and `next`: what Gozar does next (`words`, `retrying`), or `null` |
+| `cleanup` | `state` (`'none'`, `'unconfirmed'` or `'confirmed'`) and `next`, which is `null` or what Gozar does next (`words`, `retrying`) |
 | `protection` | What guards the target, as the app stated it |
 | `operationId` | The operation id of the current start or rebuild, as the host's own origin acknowledgment receives it |
 | `error` | Why a start ended, with its typed code, or `null` |

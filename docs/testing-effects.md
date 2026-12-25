@@ -1,8 +1,8 @@
 # Deterministic effects for trusted adapters
 
-Import `createTestingGozar` from `@tnunamak/gozar/testing`. Call it with
-`{...factoryOptions,effects:[{kind,operation,handle:async(input,context)=>result}]}`.
-It returns `{gozar,events,close}`. Use the public `gozar` methods for the whole
+Import `createTestingGozar` from `@tnunamak/gozar/testing` and await it:
+`await createTestingGozar({...factoryOptions,effects:[{kind,operation,handle:async(input,context)=>result}]})`.
+It gives `{gozar,events,close}`. Use the public `gozar` methods for the whole
 setup, consent, execution, proof and cleanup journey. Await `close()` afterward.
 Only this explicit factory installs handlers. Duplicate mappings reject; an
 unmatched operation refuses without invoking a real fallback. Provider IDs are
@@ -40,7 +40,8 @@ the independent local witness. A TLS certificate is PEM and must match the
 ephemeral proof certificate. Fixture evidence establishes only isolated fixture
 transport, never real account entitlement or public-provider acceptance.
 The factory marks public fixture facts as synthetic evidence. Its `close()`
-tries every retained current handle, rejects on cleanup debt, and permits retry;
+tries every retained current handle and rejects on cleanup debt; a second call
+gives the same outcome and does not try again;
 returning from the test harness is not independent evidence of remote absence.
 
 Operational sessions declare `spawn/run`, `spawn/read`, `spawn/close` and
