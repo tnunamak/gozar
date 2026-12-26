@@ -23,7 +23,7 @@
     "providers/own-address/index.mjs": "00fc1ebf93533247598a60d077e1b170d75aac95ae997da4f00b8689210ed9c6",
     "providers/tailscale-funnel/index.mjs": "7442ffb6262f19d8180418827f7a31b0d3a1185594d423c0629333b9a9abfeb2",
     "providers/tailscale-private/index.mjs": "30cd0e86bac655f9fc9b1dbb0f51e857a687645d5c5832de3a09834177997bbf",
-    "providers/tailscale-private/setup.mjs": "e701d0efea1860c9b771cb9c76936573dafbe09cd1b3f9811c0e386cdb1fc6ac",
+    "providers/tailscale-private/setup.mjs": "e29cb236f1a7bad773216cbfa2bf70e330bc005ebf85185a1a0813d584689485",
     "providers/tunnl-gg/index.mjs": "b14d5c98a13db45941ce24c00d1ca55e8d8157868d26fedf860c20cc64959670",
     "providers/tunnl-gg-temporary/index.mjs": "2102cc45bb99908e1c8cc61cce3c2c6f21fd33b37ec71373d86baa83f362ba79"
   }

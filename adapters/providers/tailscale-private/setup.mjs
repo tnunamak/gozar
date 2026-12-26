@@ -95,25 +95,33 @@ function portInUse(config, port) {
 // within this runtime. Each approved dispatch also re-reads the daemon state.
 let loginRunning = false;
 let handoffWindow;
-// The control server's last answer for one setup, so that a look every two seconds does not ask it every time.
-let approvalWindow;
-let settling;
+// By setup: the control server's last answer, so that a look every two seconds does not ask it every time.
+const approvals = new Map();
+// By setup: since when it waits without a step for the person. Such waits in a row share one time, because `forward` counts them as one.
+const waits = new Map();
+const forget = operation => { approvals.delete(operation.id); waits.delete(operation.id); };
 
-/** True for the first seconds in which this setup sees `what`. */
+/**
+ * True for the first seconds in which this setup waits for something that Tailscale does by itself. After them the person gets a
+ * step, and the next thing to wait for gets a time of its own.
+ */
 function settles(ctx, operation, what) {
-  const key = `${operation.id} ${what}`, now = ctx.now();
-  if (settling?.key !== key) settling = { key, since: now };
-  return now - settling.since < settlingMs;
+  const now = ctx.now();
+  let wait = waits.get(operation.id);
+  if (!wait || (wait.over && wait.what !== what)) waits.set(operation.id, wait = { since: now });
+  wait.what = what; wait.over = now - wait.since >= settlingMs;
+  return !wait.over;
 }
 
-/** The page where the person allows `feature`, or that it is allowed already, or null when Tailscale names neither. */
+/** The page (`url`) where the person allows `feature`, or that it is allowed already (`complete`), or neither when Tailscale names none. */
 async function approvalFor(ctx, operation, node, feature) {
   const key = JSON.stringify([ctx.home, operation.id, node, feature]), now = ctx.now();
-  if (approvalWindow?.key === key && now < approvalWindow.until) return approvalWindow.answer;
+  const last = approvals.get(operation.id);
+  if (last?.key === key && now < last.until) return last;
   const answer = await queryFeature(ctx, feature).catch(() => null);
-  const until = now + (answer?.url ? displayLifetimeMs : askAgainMs);
-  approvalWindow = { key, until, answer };
-  return answer;
+  const asked = { key, until: now + (answer?.url ? displayLifetimeMs : askAgainMs), url: answer?.url, complete: answer?.complete };
+  approvals.set(operation.id, asked);
+  return asked;
 }
 
 export function tailscaleSetup(definition, wrapped, base) {
@@ -164,12 +172,13 @@ export function tailscaleSetup(definition, wrapped, base) {
   // no permission, no answer) the person gets `page`, the administrator page for the one thing that is missing.
   async function allow(ctx, operation, outcome, identity, page, missing) {
     const answer = await approvalFor(ctx, operation, identity.node, funnel ? 'funnel' : 'serve');
-    if (answer?.url) return outcome('pending', action('tailscale-enable', funnel ? 'Allow Funnel in your browser' : 'Allow HTTPS certificates in your browser', {
+    if (answer.url) waits.delete(operation.id);
+    if (answer.url) return outcome('pending', action('tailscale-enable', funnel ? 'Allow Funnel in your browser' : 'Allow HTTPS certificates in your browser', {
       kind: 'open-url', href: answer.url,
-      browser: { expiresAt: new Date(approvalWindow.until).toISOString(), pollAfterMs: 2000 },
+      browser: { expiresAt: new Date(answer.until).toISOString(), pollAfterMs: 2000 },
       help: `Tailscale’s page turns on what ${funnel ? 'Funnel needs: HTTPS certificates, and Funnel for this node' : 'an HTTPS address needs: certificates for this tailnet'}. An owner or administrator of the tailnet can approve it. Certificate hostnames are published in transparency logs. This opens no address. Gozar checks the daemon independently after the approval.`,
     }, 'owner', funnel ? 'Allow Funnel for this node' : 'Allow HTTPS certificates for this tailnet', 'provider', 'authorize', [identity.node, sha(answer.url)]), missing);
-    if (answer?.complete && settles(ctx, operation, 'allowed'))
+    if (answer.complete && settles(ctx, operation, 'allowed'))
       return outcome('pending', null, 'Tailscale allows it. This node has not received the permission yet.', 'tailscale-enable', 'provider');
     return outcome('blocked', page, missing);
   }
@@ -178,6 +187,7 @@ export function tailscaleSetup(definition, wrapped, base) {
     const outcome = (state, nextAction, summary, stepId = nextAction?.id ?? 'tailscale-ready', source = nextAction?.step.verification ?? 'provider') =>
       ({ state, nextAction, evidence: { operationId: operation.id, stepId, source, observedAt: new Date(ctx.now()).toISOString(), summary } });
     const blocked = (nextAction, summary = nextAction.instructions) => outcome('blocked', nextAction, summary);
+    if (operation.cancelled) forget(operation);
     if (operation.cancelled) return outcome('complete', null, 'Setup paused. Tailscale membership and shared settings are retained.', 'tailscale-retained', 'host');
     if (operation.lastActionId === null) return outcome('authorization-required', entry, entry.help);
     if (!supportedPlatform(ctx.platform)) return outcome('blocked', null, 'Tailscale route setup is unavailable on this platform.', 'tailscale-platform', 'host');
@@ -219,6 +229,7 @@ export function tailscaleSetup(definition, wrapped, base) {
       admin('tailscale-node-approval', 'Ask a tailnet administrator to approve this node', adminMachines,
         'In Machines, verify that this device belongs to the intended user and tailnet before approving. Refresh here to verify the node status.'),
       'Tailscale is waiting for machine approval.');
+    if (!['Starting', 'Running'].includes(status.BackendState)) waits.delete(operation.id);
     if (status.BackendState === 'Starting' && settles(ctx, operation, 'starting'))
       return outcome('pending', null, 'Tailscale is starting.', 'tailscale-daemon', 'host');
     if (status.BackendState !== 'Running') return blocked(daemon, 'Tailscale is stopped or starting. Check the service and refresh setup.');
@@ -233,6 +244,7 @@ export function tailscaleSetup(definition, wrapped, base) {
     if (values?.['tailscale-node'] !== choice) {
       const next = action('tailscale-node', 'Confirm the observed Tailscale node', { kind: 'provide-value', valueFormat: 'text',
         valueLabel: 'Tailscale node', required: true }, 'owner', 'Select the exact observed node', 'provider', 'authorize', choice);
+      waits.delete(operation.id);
       next.step.options = [{ label: `${identity.host} (${identity.account})`, value: choice }];
       return outcome('authorization-required', next, 'The daemon reports a running node. The person confirms that its account and name are the intended ones.');
     }
@@ -256,6 +268,7 @@ export function tailscaleSetup(definition, wrapped, base) {
       instructions('tailscale-allowed-port', 'Make a permitted Tailscale HTTPS port available',
         `All eligible ports are occupied (${ports.join(', ')}). Ask the owner of an existing mapping to release a port or choose another provider. Refresh setup after the owner acts.`, 'administrator', 'provider'));
     const client = funnel ? 'independent public internet client' : 'independent tailnet client';
+    forget(operation);
     return outcome('complete', null,
       `The intended node and prerequisites were observed. After route approval, verify the exact HTTPS origin and app challenge from an ${client}.`);
   }

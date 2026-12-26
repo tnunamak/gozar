@@ -67,6 +67,16 @@ test('Tailscale refuses the question, or says yes before this computer has it: n
   await shown(two, /^Turn on/);
 });
 
+test('a step that changes by itself many times does not end the setup: a page may stay open for hours', async t => {
+  const { daemon, start } = await world(t, { state: 'missing' }), route = start(FUNNEL);
+  for (let count = 0; count < 12; count++) {
+    await shown(route, /^Install Tailscale$/); daemon.state = 'not started';
+    await shown(route, /^Start Tailscale$/); daemon.state = 'missing';
+  }
+  await shown(route, /^Install Tailscale$/); daemon.install();
+  await shown(route, /^Sign in to Tailscale$/);
+});
+
 test('a refused sign-in is offered again', async t => {
   const { daemon, start } = await world(t), route = start(FUNNEL);
   await signIn(route);

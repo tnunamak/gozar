@@ -1488,7 +1488,7 @@ export class ManagedRun {
         error.unmet = selection.unmet;
         throw error;
       }
-      if (selection.outcome === 'action') { await this.setupSteps(selection); continue; }
+      if (selection.outcome === 'action') { if (await this.setupSteps(selection) === GONE) step--; continue; }
       const published = await this.publishFlow(selection);
       if (published) return published;
       // The world moved under a held decision or the grant was not current: observe again.
@@ -1587,7 +1587,7 @@ export class ManagedRun {
         const answer = await this.ask(this.setupDescriptor(action), { purpose: 'setup', provider: candidate.providerId,
           actionId: action.id, digest: action.consent?.consentFactsDigest ?? action.digest ?? null, reason: null, blocked },
         DONE_ELSEWHERE.has(action.kind) ? signal => this.actionGone(kind, candidate.providerId, action, signal) : null);
-        if (answer === GONE) return;
+        if (answer === GONE) return GONE;
         if (answer.approve !== true) return this.stopRun('The user declined this forward step');
         this.checkFenced();
         // A click is never observed provider readiness: re-observe the action before running anything.
@@ -1627,10 +1627,13 @@ export class ManagedRun {
     await this.walkOperation({ base, operationId, view, configurationRevision: candidate.configuration?.revision, candidate });
   }
 
+  /** The time between two looks at a shown step. */
+  lookAgainMs() { return Math.min(LOOK_AGAIN_MS, this.pollMs); }
+
   /** Look at an offered action that has no setup operation until its provider no longer offers it, or `signal` ends the wait. */
   async actionGone(kind, providerId, action, signal) {
     while (!signal.aborted) {
-      await this.nap(LOOK_AGAIN_MS, signal);
+      await this.nap(this.lookAgainMs(), signal);
       if (signal.aborted) return;
       let fresh;
       try { fresh = await this.pinnedCandidate(kind, providerId); } catch { continue; }
@@ -1678,12 +1681,13 @@ export class ManagedRun {
       if (['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state) && !elsewhere && !isReauthorization(view)) break;
       if (!offer) { view = await this.pollOperation(); await this.setupResult(operationId); continue; }
       if (++offers > STEP_BUDGET) throw gozarError('provider_unavailable', 'The setup operation did not settle within its offer budget');
-      // A check only reads, so nobody is asked.
-      const checks = offer.kind === 'gozar-runs' && offer.step?.purpose === 'check';
+      // A check only reads, so nobody is asked. One that declares effects is no check.
+      const checks = offer.kind === 'gozar-runs' && offer.step?.purpose === 'check' && !offer.effects;
       const answer = checks ? { approve: true } : await this.ask(this.setupDescriptor(offer), { purpose: 'setup', provider, operationId, actionId: offer.id,
         digest: offer.consent?.consentFactsDigest ?? offer.digest ?? null, reason: null, blocked },
         elsewhere ? async signal => { next = await this.movedOn(shown, signal); } : null);
-      if (answer === GONE) { view = next; await this.setupResult(operationId); continue; }
+      // A step that went on by itself costs no offer: a page may stay open for hours, and the looks set the pace.
+      if (answer === GONE) { offers--; view = next; await this.setupResult(operationId); continue; }
       if (answer.approve !== true) return this.stopRun('The user declined this forward step');
       this.checkFenced();
       const request = { ...base, expectedConfigurationRevision: view.scope?.configurationRevision ?? configurationRevision,
@@ -1834,7 +1838,7 @@ export class ManagedRun {
   /** Look at a shown setup until it offers something else or is over, or `signal` ends the wait (then null). */
   async movedOn(shown, signal) {
     for (;;) {
-      await this.nap(LOOK_AGAIN_MS, signal);
+      await this.nap(this.lookAgainMs(), signal);
       if (signal.aborted) return null;
       const view = await this.look();
       this.checkFenced();

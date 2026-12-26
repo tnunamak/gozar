@@ -12,7 +12,7 @@ const definitions = async () => Promise.all((await read('manifest.json')).provid
 const TECHNICAL = /daemon|tailnet|\bnode\b|\bCLI\b|LocalAPI|capabilit|tailscaled|provider/i;
 
 /** A page, and a person in front of it who knows nothing in advance: they open the link or do what it says, and press the button. */
-function person(t, gozar, port, { daemon, atAddress = async page => page.answer() }) {
+function person(t, gozar, port, { daemon, keep, atAddress = async page => page.answer() }) {
   const pages = [], ended = Promise.withResolvers();
   let last = null;
   const act = {
@@ -32,7 +32,7 @@ function person(t, gozar, port, { daemon, atAddress = async page => page.answer(
     last = step.title; pages.push(step);
     setTimeout(async () => { try { await (act[step.title] ?? atAddress)(step); } catch (error) { ended.reject(error); } }, 50);
   } });
-  t.after(() => route.stop().catch(() => {}));
+  keep(route);
   return { route, pages, open: ended.promise };
 }
 
@@ -43,7 +43,7 @@ test('the example app names no provider', async () => {
 
 for (const state of ['missing', 'not started', 'NeedsLogin', 'Running'])
   test(`an app that knows no provider gets a lasting address; the computer starts at "${state}"`, async t => {
-    const { daemon, gozar, port } = await world(t, { state }), { route, pages, open } = person(t, gozar, port, { daemon, atAddress: async page => {
+    const { daemon, gozar, port, keep } = await world(t, { state }), { route, pages, open } = person(t, gozar, port, { daemon, keep, atAddress: async page => {
       assert.equal(daemon.writes(), 0, 'nothing is open before the yes'); assert.deepEqual(daemon.config, {});
       assert.match(page.text, /Example will get a public web address/);
       assert.match(page.text, /Tailscale carries everything that passes through but cannot read it\. Only this computer can\./);
@@ -65,13 +65,13 @@ for (const state of ['missing', 'not started', 'NeedsLogin', 'Running'])
   });
 
 test('the app is closed in the middle: it comes back to the same step, and nothing done is asked again', async t => {
-  const { daemon, gozar, port } = await world(t, { state: 'Running' }), titles = [];
+  const { daemon, gozar, port, keep } = await world(t, { state: 'Running' }), titles = [];
   const draw = ({ step }) => { if (step && step.title !== titles.at(-1)) titles.push(step.title); };
   const one = publish(gozar, { port, draw }), node = await shown(one, /^Confirm this computer/);
   await one.answer(node, { choice: node.options[0].value });
   const before = await shown(one, /^Allow the address/);
   await one.release();
-  const two = publish(gozar, { port, draw }); t.after(() => two.stop().catch(() => {}));
+  const two = keep(publish(gozar, { port, draw }));
   const after = await shown(two, /^Allow the address/);
   assert.equal(after.id, before.id); assert.equal(after.link, before.link);
   daemon.allow('funnel'); await shown(two, /^Turn on/);
@@ -80,7 +80,7 @@ test('the app is closed in the middle: it comes back to the same step, and nothi
 
 test('the person turns back at a step: nothing is open, and what they installed stays', async t => {
   for (const state of ['missing', 'NeedsLogin', 'Running']) {
-    const { daemon, gozar, port } = await world(t, { state }), route = publish(gozar, { port, draw() {} });
+    const { daemon, gozar, port, keep } = await world(t, { state }), route = keep(publish(gozar, { port, draw() {} }));
     await shown(route, /./);
     const end = await route.stop();
     assert.equal(end.status, 'off'); assert.equal(end.cleanup.state === 'unconfirmed', false);

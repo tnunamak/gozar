@@ -168,6 +168,27 @@ test('Tailscale re-reads privilege, browser expiry, admin approval, HTTPS and pe
   assert.ok((await cli.read()).calls.every(args => ['up', 'status', 'serve'].includes(args[0])));
 });
 
+test('waits without a step share one time, shorter than the 30 seconds of forward, and two setups do not disturb each other', async t => {
+  const cli = await cliFixture(t, { BackendState: 'Starting' }), { daemon } = cli;
+  let now = Date.parse('2026-11-18T00:00:00Z');
+  const ctx = setupContext({}, { now: () => now }), mine = { ...operation, id: 'setup-1' }, other = { ...operation, id: 'setup-2' };
+  const look = async (adapter = funnel, which = mine) => (await adapter.observeSetup(ctx, which)).nextAction?.id ?? null;
+  assert.equal(await look(), null);
+  now += 15_000; assert.equal(await look(), null); assert.equal(await look(privateServe, other), null);
+  await cli.edit(value => { value.status = { ...status, User: {} }; });
+  assert.equal(await look(), null);
+  now += 6_000;
+  assert.equal(await look(), 'tailscale-identity-mismatch', 'starting and the missing name together take 20 seconds, not 40');
+  assert.equal(await look(privateServe, other), null, 'the other setup has waited for 6 seconds');
+  now += 15_000; assert.equal(await look(privateServe, other), 'tailscale-identity-mismatch');
+  daemon.answer = null;
+  await cli.edit(value => { value.status = structuredClone(status); value.status.Self.CapMap = {}; value.status.CertDomains = null; });
+  const both = [[funnel, mine], [privateServe, other]], config = { 'tailscale-node': (await funnel.observeSetup(ctx, mine)).nextAction.step.options[0].value };
+  const chosen = setupContext(config, { now: () => now }), before = daemon.questions().length;
+  for (let count = 0; count < 5; count++) for (const [adapter, which] of both) assert.equal((await adapter.observeSetup(chosen, which)).nextAction.id, 'tailscale-enable');
+  assert.equal(daemon.questions().length - before, 2, 'Tailscale is asked once for each setup');
+});
+
 test('Tailscale asks for a missing permission once, with its own page, and opens nothing', async t => {
   const cli = await cliFixture(t, status), { daemon } = cli;
   daemon.answer = null;

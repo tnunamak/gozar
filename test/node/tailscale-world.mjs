@@ -8,7 +8,8 @@ import { fakeTailscaled } from './fake-tailscaled.mjs';
 import { scratch } from './route-schema-check.mjs';
 
 export async function world(t, options) {
-  const home = await scratch(t), daemon = fakeTailscaled(options), verifier = createServiceVerifier();
+  // Hooks run in the order they are given: the folder may go only after everything that writes in it has stopped.
+  const removals = [], home = await scratch({ after: remove => removals.push(remove) }), daemon = fakeTailscaled(options), verifier = createServiceVerifier();
   const app = http.createServer((req, res) => { if (!verifier(req, res)) res.end('app'); });
   await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
   const port = app.address().port;
@@ -32,6 +33,7 @@ export async function world(t, options) {
     for (const route of routes) await (route.stop ?? route.close)().catch(() => {});
     await harness.close().catch(() => {});
     app.closeAllConnections(); await new Promise(resolve => app.close(resolve));
+    for (const remove of removals) await remove();
   });
   const request = way => ({ app: 'demo', port, policy: { accounts: 'allow-setup', lifetime: 'lasting' }, ...way });
   return { home, port, daemon, gozar: harness.gozar, forward, request, start(way) { const route = forward.start(request(way)); routes.push(route); return route; }, keep: route => { routes.push(route); return route; } };
