@@ -9,6 +9,8 @@ import { syncBuiltinESMExports } from 'node:module';
 
 //
 // The witness: `state.contention()` returns a promise that settles the first time an acquirer of the home's reservation lock
+// has to wait behind a live holder. There are two such events. An acquirer in the holder's own process waits in the lock's
+// queue in memory and never touches the file (process-lock.mjs publishes 'gozar.process-lock.queued'). Any other acquirer
 // loses the link race, that is, `link(candidate, '.locks/reservation.owner')` fails with EEXIST (process-lock.mjs `attempt`).
 // That is the concrete event "a competing acquirer reached the lock and is blocked behind a live holder". It is NOT the same
 // as an open of the owner record: a holder also opens it to sweep and to release. The event never occurs while the lock is
@@ -18,12 +20,15 @@ import { syncBuiltinESMExports } from 'node:module';
 // the library (it is the first import of each test file that uses it). The wrapper stays installed and passes every call
 // through unchanged; if it was installed too late the witness never fires and the awaiting test fails loudly.
 import fs from 'node:fs';
-const LOCK_RECORD = '.locks/reservation.owner';
+import { subscribe } from 'node:diagnostics_channel';
+const LOCK = '.locks/reservation', LOCK_RECORD = `${LOCK}.owner`;
 let lockWatchers = [];
+const witnessed = () => { const ready = lockWatchers; lockWatchers = []; for (const resolve of ready) resolve('blocked-at-lock'); };
+subscribe('gozar.process-lock.queued', ({ path }) => { if (String(path).endsWith(LOCK)) witnessed(); });
 const realLink = fs.link;
 fs.link = function link(existing, target, callback) {
   return realLink.call(this, existing, target, function (error, ...rest) {
-    if (error?.code === 'EEXIST' && String(target).endsWith(LOCK_RECORD)) { const ready = lockWatchers; lockWatchers = []; for (const resolve of ready) resolve('blocked-at-lock'); }
+    if (error?.code === 'EEXIST' && String(target).endsWith(LOCK_RECORD)) witnessed();
     return callback.call(this, error, ...rest);
   });
 };
