@@ -987,6 +987,15 @@ test('25. a missing socket, a denied request, a 404, a reply without Etag, or an
   assert.deepEqual(await w.cliCalls(), []);
   // Removal fails closed the same way: the record stays and nothing is written.
   await w.ensure();
+  // The app reads why the provider could not be read.
+  const { generation } = await w.record(), handle = { kind: 'durable', id: 'coordinator', generation };
+  for (const [env, failure, reason] of [[{ GOZAR_TAILSCALED_SOCKET: join(w.home, 'missing.sock') }, null, 'PROVIDER_UNAVAILABLE'], [{}, 'denied', 'PROVIDER_DENIED']]) {
+    w.state.failure = failure;
+    const { result } = await w.run('apiStatus', { handle }, env);
+    assert.equal(result.state, 'unknown');
+    assert.equal(result.published, null);
+    assert.equal(result.verification.failure.reason, reason);
+  }
   w.state.failure = 'no-etag';
   assert.equal((await w.run('release', { routeId: 'coordinator' })).error.code, 'provider_unsupported');
   assert.equal((await w.records()).length, 1);

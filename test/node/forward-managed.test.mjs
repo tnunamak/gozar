@@ -2196,3 +2196,82 @@ test('a manager started while a released manager is still recording its address 
   await c.stop();
   assert.equal(s.w.routes.size, 0);
 });
+
+// What the library answers for a lasting route while its provider does not answer (durable-routes.test.mjs, 25).
+const unread = (s, reason) => request => {
+  const view = routeView({ handle: request.handle, state: 'unknown', target: `127.0.0.1:${s.port}` });
+  return { ...view, verification: { ...view.verification, failure: { step: 'check', request: null, reason, elapsedMs: 0, limit: null } } };
+};
+const offline = () => { throw Object.assign(new Error('fixture provider offline'), { code: 'provider_unavailable' }); };
+
+for (const how of ['listed as unknown', 'an error of the call'])
+test(`an approved durable startup waits on an unavailable provider and reattaches the same route: ${how}`, async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const before=await s.state();
+  await first.release();
+  s.w.statusScript=how==='listed as unknown'?unread(s,'PROVIDER_UNAVAILABLE'):offline;
+  const second=s.start();
+  t.after(()=>second.stop().catch(()=>{}));
+  const waiting=await until(second,x=>x.status==='down'||x.status==='cleanup-unconfirmed'||x.status==='off');
+  assert.equal(waiting.status,'down');
+  assert.equal(waiting.down.retrying,true);
+  assert.equal(waiting.address,null);
+  assert.deepEqual((await s.state()).run.handle,before.run.handle);
+  assert.equal(s.count('closeRoute'),0);
+  s.w.statusScript=null;
+  assert.equal((await until(second,x=>x.status==='on'||x.status==='needs-you')).status,'on');
+  assert.equal(s.count('expose'),1);
+  await second.stop();
+});
+
+test('stop during the retained durable startup wait ends the retries', async t => {
+  const s=await scripted(t,{kind:'durable',reconnect:{attempts:2,baseMs:25,capMs:50}});
+  const first=s.start();
+  await first.answer(answerOf((await until(first,x=>x.status==='needs-you')).step));
+  await until(first,x=>x.status==='on');
+  await first.release();
+  s.w.statusScript=unread(s,'PROVIDER_UNAVAILABLE');
+  const second=s.start();
+  t.after(()=>second.stop().catch(()=>{}));
+  await until(second,x=>x.status==='down');
+  const stopped=await second.stop();
+  assert.equal(stopped.status,'off');
+  const calls=s.count('routeStatus');
+  await sleep(100);
+  assert.equal(s.count('routeStatus'),calls);
+  assert.equal(s.count('expose'),1);
+});
+
+test('changed consent after provider recovery is still presented to the person', async t => {
+  const s=await scripted(t,{kind:'durable',reconnect:{attempts:2,baseMs:25,capMs:50}});
+  const first=s.start();
+  await first.answer(answerOf((await until(first,x=>x.status==='needs-you')).step));
+  await until(first,x=>x.status==='on');
+  await first.release();
+  s.w.statusScript=unread(s,'PROVIDER_UNAVAILABLE');
+  const second=s.start();
+  t.after(()=>second.stop().catch(()=>{}));
+  await until(second,x=>x.status==='down');
+  s.w.disclosureRevision='disc-2';
+  s.w.statusScript=null;
+  const step=await until(second,x=>x.status==='needs-you'||x.status==='on'||x.status==='off');
+  assert.equal(step.status,'needs-you');
+  assert.equal(s.count('expose'),1);
+  await second.stop();
+});
+
+test('a provider that refuses this app is not waited for: the start goes on as before', async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  await first.release();
+  s.w.statusScript = unread(s, 'PROVIDER_DENIED');
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const next = await until(second, x => x.status !== 'starting');
+  assert.notEqual(next.down?.retrying, true);
+});

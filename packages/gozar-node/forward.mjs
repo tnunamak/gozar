@@ -1398,7 +1398,23 @@ export class ManagedRun {
       seed = { id: record.run.id, generation: record.run.generation };
       if (record.run.handle) {
         // A session route from another boot ended with its controller: it is removed and replaced, never reattached or waited for.
-        const recovered = await this.fromOtherBoot(record) ? null : await this.qualifiedRecovery(record);
+        const canWait = this.managed && record.run.phase === 'active' && record.run.handle.kind === 'durable' &&
+          record.cleanup.certainty === 'settled' && record.approval &&
+          record.run.provider === record.approval.provider && !record.run.setup && !record.journal;
+        let recovered = null;
+        if (!await this.fromOtherBoot(record)) {
+          for (let attempt = 0; ; attempt++) {
+            this.checkFenced();
+            try { recovered = await this.qualifiedRecovery(record, { retryUnavailable: canWait }); break; }
+            catch (error) {
+              if (!canWait || normalizeError(error).code !== 'provider_unavailable') throw error;
+              // Unknown provider state is neither a new approval nor proof that the owned rule is gone.
+              // Preserve the exact handle while waiting; stop wakes this same backoff.
+              await this.markDown('provider');
+              await this.nap(this.backoff(Math.min(attempt, 30)));
+            }
+          }
+        }
         if (recovered) return { ...recovered, reattached: true };
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
         const removed = await this.removeRoute(record.run.handle);
@@ -1562,7 +1578,7 @@ export class ManagedRun {
    * and the saved assent still matches that candidate's exact scope, disclosure and facts. Anything else
    * returns null and the retained route is settled before anything new starts. Never re-exposes.
    */
-  async qualifiedRecovery(record) {
+  async qualifiedRecovery(record, { retryUnavailable = false } = {}) {
     const handle = record.run.handle;
     const saved = record.approval;
     const kind = handle.kind === 'durable' ? 'durable' : handle.kind === 'session' ? 'session' : handle.kind === 'attached' ? 'attached' : null;
@@ -1571,13 +1587,20 @@ export class ManagedRun {
     try { view = await this.api.routeStatus({ home: this.home, handle }); }
     catch (error) {
       const normalized = normalizeError(error);
+      if (retryUnavailable && normalized.code === 'provider_unavailable') throw normalized;
       if (['route_not_found', 'ambiguous_route', 'provider_unavailable', 'verification_failed', 'busy'].includes(normalized.code)) return null;
       throw normalized;
     }
+    // A lasting route whose provider does not answer is listed as `unknown`, with the reason; it is no error of the call.
+    if (retryUnavailable && view?.state === 'unknown' && view.verification?.failure?.reason === 'PROVIDER_UNAVAILABLE')
+      throw gozarError('provider_unavailable', 'The provider of the retained route does not answer');
     if (!this.viewQualifies(view) || view.consentFactsDigest !== saved.factsDigest) return null;
     let current;
     try { current = await this.pinnedCandidate(kind, saved.provider); }
-    catch { return null; }  // no current SDK authority is read: conservative, the route is settled instead
+    catch (error) {
+      if (retryUnavailable && normalizeError(error).code === 'provider_unavailable') throw normalizeError(error);
+      return null;  // no current SDK authority is read: conservative, the route is settled instead
+    }
     if (!current) return null;
     const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy, needs: this.needs, way: this.way });
     if (outcome.outcome !== 'selected' || outcome.candidate !== current) return null;

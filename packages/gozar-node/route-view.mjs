@@ -86,6 +86,8 @@ export function projectDurable(reply, { handle, properties, ingress = null, limi
   const proof=proven(reply.verification?.status==='verified'&&state==='usable'?'verified':'unverified',Number.isFinite(checkedAt)?iso(checkedAt):null,challengeChecks(reply.origin??reply.allocatedOrigin));
   Object.assign(proof,{observedAt:reply.verification?.observedAt??proof.checkedAt,subject:reply.verification?.subject??null});
   if(reply.verification?.failure)proof.failure=statedFailure(reply.verification.failure);
+  // The provider could not be read at all: say why, so that a stopped provider is not taken for one that refuses.
+  else if(state==='unknown'&&typeof reply.error?.code==='string')proof.failure=statedFailure({step:'check',reason:reply.error.code.toUpperCase()});
   // RouteView.origin is the route's address, also before verification; `published` is what the app may advertise.
   return { ...view({binding:reply.binding,operationId:reply.operationId,consentChange:reply.consentChange,consentFactsDigest:reply.consentFactsDigest, target: reply.target, expiresAt: reply.expiresAt, validUntil: reply.verification?.validUntil, facts, now, handle, origin: reply.allocatedOrigin ?? reply.origin ?? null, published, state, ownership: 'gozar-owned', properties, ingress,
     verification: proof,

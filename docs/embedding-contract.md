@@ -443,6 +443,10 @@ export async function recoverAndClose({ api, intent, savedHandle, journal }) {
 }
 ```
 
+A managed start with an approved lasting address waits while its provider does not answer, for example when Tailscale starts
+after the app. The app sees `down` with `retrying: true`; the same address comes back without a question. A provider that
+refuses the app, or changed consent, goes on to the ordinary step. A stop ends the wait.
+
 Recovery is not recreation. An unreadable listing, missing or ambiguous match,
 or mismatched generation is a refusal, not evidence that nothing is left. Keep
 the journal until owned cleanup is confirmed. A retained route is historical;

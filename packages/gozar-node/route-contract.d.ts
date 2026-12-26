@@ -318,6 +318,7 @@ export type RouteView = {
      * A lasting address carries it too. Each look remains a fresh strict check; only status may retain this process's
      * exact unexpired earlier proof after an unanswered check. It is never saved, renewed or used to publish,
      * and does not survive a stop, changed consent, wrong answer or expired proof.
+     * Beside state `unknown` it says why the provider could not be read, such as `PROVIDER_UNAVAILABLE` or `PROVIDER_DENIED`.
      */
     failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };

@@ -6,6 +6,7 @@
 - The contract now says that a new approval without an `operationId` comes back with `operationId: null`. Pass a new one if your app compares it.
 - **An app can say why the check of a lasting address failed.** `verification.failure` now has the reason there too: no answer, a late answer, or an answer that is not from this app.
 - **One unanswered check no longer takes a lasting address down.** While your app keeps running, `routeStatus` keeps an address that was good a moment ago and shows the `failure` beside it. A wrong answer, a pause, a stop or a fourth unanswered check takes it down.
+- **An approved lasting address comes back by itself when Tailscale starts after the app.** A managed start waits, shows `down` with `retrying: true`, and puts the same address on again. Before, the start ended and the person had to switch it on by hand.
 - The Tailscale setup steps show a command only on a system where it works, and with the real user name in it.
 
 ## 0.7.6
