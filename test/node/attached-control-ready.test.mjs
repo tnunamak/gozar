@@ -88,3 +88,74 @@ test('a startup failure is never exposed while the control channel is still abse
   assert.deepEqual(violations, [], 'failure.json appeared without control.json');
   assert.deepEqual((await fixture.read()).slice(0, 1), ['create:control-present=true']);
 });
+
+// The whole path of the wait that 0.7.3 ended. A start whose first check fails ends its controller, and the start then asks that controller to close.
+// When this request arrives while the controller retires its control socket, both once waited for each other until a time-out.
+// The controller is held in its retirement until the request is there, so the test does not depend on speed.
+async function lateCloseFixture(t) {
+  const dir = await scratch(t), marks = join(dir, 'marks.log'), module = join(dir, 'controller.mjs');
+  await writeFile(module, `import fsp from 'node:fs/promises';
+import net from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { stubAdapter } from ${JSON.stringify(helperUrl)};
+const mark = event => appendFileSync(${JSON.stringify(marks)}, event + '\\n');
+let failed = false, held = false, closeArrived, retirementBegan;
+const closeRequest = new Promise(resolve => { closeArrived = resolve; });
+const retiring = new Promise(resolve => { retirementBegan = resolve; });
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+  const emit = this.emit;
+  // From the failed check on, a caller's connection is taken only once the retirement has begun.
+  this.emit = function (event, ...rest) {
+    if (event !== 'connection' || !failed) return emit.call(this, event, ...rest);
+    retiring.then(() => {
+      emit.call(this, event, ...rest);
+      rest[0].on('data', chunk => { if (String(chunk).includes('"type":"close"')) { mark('close'); closeArrived(); } });
+    });
+    return true;
+  };
+  return listen.apply(this, args);
+};
+const lstat = fsp.lstat;
+fsp.lstat = async (path, ...rest) => {
+  if (failed && !held && String(path).endsWith('broker.sock')) {
+    held = true; mark('retiring'); retirementBegan();
+    // The timer is a limit, and it keeps this process running: from here on its control socket no longer does.
+    let limit;
+    await Promise.race([closeRequest, new Promise(resolve => { limit = setTimeout(resolve, 30_000); })]);
+    clearTimeout(limit);
+  }
+  return lstat(path, ...rest);
+};
+syncBuiltinESMExports();
+export default async function () {
+  const directory = process.argv[3];
+  const file = join(directory, 'bootstrap.json'), bootstrap = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: randomUUID() } }));
+  mark('pid=' + process.pid);
+  const adapter = stubAdapter('stub-a');
+  adapter.verify = async () => { failed = true; return { status: 'failed', checkedAt: new Date().toISOString() }; };
+  return { adapters: [adapter], effectContext: () => ({}), validation: 'none',
+    readContext: { now: () => Date.now(), configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) } };
+}
+`);
+  return { module, read: async () => (await readFile(marks, 'utf8').catch(() => '')).split('\n').filter(Boolean) };
+}
+
+test('a failed start answers at once when its close request meets the retiring controller, and the controller ends', { timeout: 120_000 }, async t => {
+  const home = await attachedScratch(t), fixture = await lateCloseFixture(t), tokens = tokenStubs();
+  const { stubAdapter } = await import('./route-schema-check.mjs');
+  const started = Date.now();
+  const outcome = await openAttachedRoute(await approved(tokens, home), { ...depsFor(tokens, fixture.module), adapters: [stubAdapter('stub-a')] }).catch(error => error);
+  const elapsed = Date.now() - started, marks = await fixture.read();
+  assert.equal(outcome.code, 'verification_failed', String(outcome.stack ?? JSON.stringify(outcome)));
+  assert.deepEqual(marks.slice(1), ['retiring', 'close'], 'the close request arrived during the retirement');
+  assert.ok(elapsed < 20_000, `the start answered after ${elapsed} ms`);
+  const pid = Number(marks[0].slice('pid='.length));
+  const alive = () => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== 'ESRCH') throw error; return false; } };
+  for (const until = Date.now() + 10_000; alive() && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(alive(), false, 'the controller process has ended');
+});
