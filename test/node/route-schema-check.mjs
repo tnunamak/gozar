@@ -1,7 +1,8 @@
 // Shared by the consumer-side route tests: the same schema keywords route-contract.test.mjs enforces, checked
 // against runtime/route-catalog.schema.json, plus synthetic adapters. Not a test file.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, mkdir, chmod, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -160,6 +161,15 @@ export function stubAdapter(id, { caps = properties(), kinds = ['session', 'atta
     async runtimeFacts() { return { properties: caps, ingress: null, limits: { recommendedPollIntervalMs: 5000, idleTimeoutMs: null } }; },
   };
   return adapter;
+}
+/**
+ * For a fixture controller module: the host identity that an embedding host would have put into this route's start record. The record is
+ * replaced in one step, as Gozar does it, because the test or the starting process may read it at any moment.
+ */
+export function adoptFixtureIdentity(directory, bootId = randomUUID()) {
+  const file = join(directory, 'bootstrap.json'), next = `${file}.${randomUUID()}.tmp`;
+  writeFileSync(next, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), identity: { instanceId: 'fixture-instance', bootId } }), { mode: 0o600 });
+  renameSync(next, file);
 }
 export const query = (over = {}) => ({ schemaVersion: 1, owner: 'example-app', target: '127.0.0.1:8799', home: '/nonexistent', usage: { kind: 'session', lifetimeMs: 60_000 },
   requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] }, ...over });

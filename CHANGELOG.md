@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A new name from tunnl.gg is noticed.** A relay can give an open connection a new address. Gozar then ends the route, because the approval was for the old one. With tunnl.gg it missed the announcement, which comes as JSON, and kept the old address until its next check failed. localhost.run was not affected.
+
 ## 0.7.4
 
 ### Fixed

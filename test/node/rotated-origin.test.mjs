@@ -13,11 +13,14 @@ import { fixture } from './helpers.mjs';
 // A free localhost.run tunnel keeps ssh up and quietly gets a new name; the old name then answers 502. The allocation must hear the new
 // name on the process's later output and end the route like a provider exit. The URL parser is the shipped localhost-run create recipe's
 // own; only the program is replaced by a long-running fixture process that prints what the test tells it to.
-const shipped = JSON.parse(readFileSync(new URL('../../adapters/localhost-run.definition.json', import.meta.url), 'utf8')).definition;
-const SCRIPT = `const {existsSync,readFileSync,unlinkSync}=require("node:fs");const [,,file,first]=process.argv;
-console.log(first);setInterval(()=>{if(existsSync(file)){const line=readFileSync(file,"utf8");unlinkSync(file);console.log(line);}},25);`;
+const definition = id => JSON.parse(readFileSync(new URL(`../../adapters/${id}.definition.json`, import.meta.url), 'utf8')).definition;
+// `first` is printed in one piece; `second`, when there is one, `after` that many milliseconds.
+const SCRIPT = `const {existsSync,readFileSync,unlinkSync}=require("node:fs");const [,,file,plan]=process.argv;
+const {first,second,after}=JSON.parse(readFileSync(plan,"utf8"));process.stdout.write(first+"\\n");if(second)setTimeout(()=>process.stdout.write(second+"\\n"),after);
+setInterval(()=>{if(existsSync(file)){const line=readFileSync(file,"utf8");unlinkSync(file);console.log(line);}},25);`;
 
-async function world(t) {
+async function world(t, { provider = 'localhost-run', first = 'ready at https://aaaa.lhr.life', second, after } = {}) {
+  const shipped = definition(provider);
   const { journal, directory } = await fixture(t, {});
   const app = http.createServer((request, response) => response.end('app-fixture'));
   await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
@@ -26,7 +29,8 @@ async function world(t) {
   const say = join(directory, 'say');
   // Recipe arguments may not hold braces, so the fixture process is a file.
   const script = join(directory, 'tunnel.cjs'); await writeFile(script, SCRIPT);
-  const create = { ...structuredClone(shipped.recipes.create), program: process.execPath, args: [script, say, 'ready at https://aaaa.lhr.life'],
+  const plan = join(directory, 'tunnel.json'); await writeFile(plan, JSON.stringify({ first, second, after }));
+  const create = { ...structuredClone(shipped.recipes.create), program: process.execPath, args: [script, say, plan],
     before: [], requires: [], after: [], ledger: {}, process: { mode: 'owned-long-running', stdin: 'closed', lifetimeMs: 60000, collectMs: 100 } };
   const adapter = { ...structuredClone(shipped), bindings: { gatePort: shipped.bindings.gatePort }, recipes: { create, remove: { kind: 'owned-process', signal: 'SIGTERM', thenSignal: 'SIGKILL', graceMs: 100, confirmExit: true, parser: { kind: 'exit-code' } } } };
   const lost = [];
@@ -46,7 +50,7 @@ async function world(t) {
   };
   // For a line that must end the route: wait for the loss, not for a fixed time.
   const lostOnce = async () => { for (const end = Date.now() + 20_000; !lost.length && Date.now() < end;) await pause(20); };
-  return { controller, started, lost, print, lostOnce };
+  return { controller, started, lost, print, lostOnce, journal };
 }
 
 test('a relay that gives a live tunnel a new name ends the route; the new name is never adopted', async t => {
@@ -71,4 +75,39 @@ test('printing the same origin again, or a name the recipe refuses, changes noth
   await print('https://bbbb.lhr.life');
   await lostOnce();
   assert.equal(lost.length, 1);
+});
+
+test('two addresses in one piece of output: the start ends without an address, and nothing stays behind', async t => {
+  const { controller, started, journal } = await world(t, { first: 'ready at https://aaaa.lhr.life\nready at https://bbbb.lhr.life' });
+  assert.equal(started.snapshot.candidate ?? null, null, JSON.stringify(started.snapshot));
+  assert.equal(started.snapshot.published ?? null, null);
+  assert.equal(controller.heldProbe, null, 'neither address is offered for a check');
+  await controller.shutdown();
+  assert.deepEqual(journal.value.owned, {}, 'the provider process is gone');
+});
+
+// The first output is collected until 100 ms pass without more. The second address comes before, around and after that moment. Which side
+// of it a run meets depends on the machine; on both sides the first address must not stand.
+for (const after of [1, 60, 95, 100, 105, 140, 250]) test(`a second address ${after} ms after the first: the first one never stays`, async t => {
+  const { controller, started, lost, lostOnce } = await world(t, { second: 'ready at https://bbbb.lhr.life', after });
+  assert.equal(controller.last.snapshot.published ?? null, null);
+  if (!started.snapshot.candidate) return assert.equal(controller.heldProbe, null); // both in the first output, as above
+  assert.equal(started.snapshot.candidate, 'https://aaaa.lhr.life');
+  await lostOnce();
+  assert.equal(lost.length, 1, 'the session controller hears that the first address is gone');
+});
+
+test('a relay that announces its addresses in JSON is heard as well', async t => {
+  // The line that `ssh random@proxy.tunnl.gg output=json` prints.
+  const tunnel = (name, event = 'tunnel') => JSON.stringify({ event, url: `https://${name}.tunnl.gg`, upgrade: 'https://tunnl.gg/pricing' });
+  const { controller, started, lost, print, lostOnce } = await world(t, { provider: 'tunnl-gg-temporary', first: tunnel('aaaa') });
+  assert.equal(started.snapshot.candidate, 'https://aaaa.tunnl.gg', JSON.stringify(started.snapshot));
+  await print(tunnel('aaaa'));
+  await print(tunnel('cccc', 'notice'));
+  await print('{"event":"tunnel","url":"https://evil.example.com"}');
+  assert.deepEqual(lost, []);
+  await print(tunnel('bbbb'));
+  await lostOnce();
+  assert.equal(lost.length, 1, 'the loss reached the session controller once');
+  assert.equal(JSON.stringify([controller.state, controller.last.snapshot]).includes('bbbb'), false, 'the new name is never held, published or probed');
 });

@@ -14,12 +14,9 @@ const readContext = { now: () => Date.now(), configuration: async () => null, pr
 /** A controller module: `tune` edits the stub adapter the controller process holds (e.g. makes create throw or verify fail). */
 export async function sessionWorld(t, tune = '', { port = 8799, validation = 'none' } = {}) {
   const home = await attachedScratch(t), tokens = tokenStubs(), module = join(home, 'controller.mjs');
-  await writeFile(module, `import { readFileSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { stubAdapter } from ${JSON.stringify(helperUrl)};
+  await writeFile(module, `import { adoptFixtureIdentity, stubAdapter } from ${JSON.stringify(helperUrl)};
 export default async function () {
-  const file = process.argv[3] + '/bootstrap.json', bootstrap = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: randomUUID() } }));
+  adoptFixtureIdentity(process.argv[3]);
   const adapter = stubAdapter('stub-b');
   ${tune}
   return { adapters: [adapter], effectContext: () => ({}), validation: ${JSON.stringify(validation)},
