@@ -153,6 +153,13 @@ with a null receipt. A retry of suspend finishes that transaction. `ensureRoute`
 first finishes an interrupted suspend, then restores through the same pinned path.
 A failed or conflicting delete retains the receipt; it never abandons ownership.
 
+`uncertain`, and a pause that could not be confirmed, are not final. The next
+`ensureRoute` looks again. If exactly the receipted rule stands, the route goes on
+and nothing is written; `suspendRoute` does the same for `uncertain`. If nothing
+stands there and only the outcome of Gozar's own removal was unknown, it finishes
+the pause and restores. In every other case somebody changed or removed the rule:
+the refusal stays, because opening again would undo what they did.
+
 The table names engine refusals. At the route API and CLI boundary, `uncertain`
 becomes `cleanup_debt`; `adapter_changed`, `port_occupied`, `reserved` and
 `route_releasing` become `route_conflict`. Other listed codes pass through.

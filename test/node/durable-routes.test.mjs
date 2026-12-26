@@ -484,6 +484,19 @@ for (const failure of ['crash', 'readback-error']) {
   }
 }
 
+test('interrupted create, then somebody changes the public switch: release and user stop still remove the own "/"', async t => {
+  for (const { adapterId, funnel } of kinds) for (const action of ['remove', 'stop']) {
+    const w = await world(t, { crash: 'after-apply' });
+    assert.equal((await w.ensure(at8443, { adapterId })).crashed, 'SIGKILL');
+    assert.equal((await w.record()).receipt, null);
+    w.edit(addPath(!funnel));
+    const removed = action === 'stop' ? (await w.gozar('stop', '--route', 'coordinator', '--json')).json
+      : (await w.run('release', { routeId: 'coordinator' })).result;
+    assert.equal(removed.removed, true, JSON.stringify(removed));
+    assert.deepEqual(w.state.config, onlyPath(!funnel), `${adapterId} ${action}`);
+  }
+});
+
 test('13. crash after the receipt, before verification: the next ensure verifies the pinned origin and publishes it', async t => {
   const w = await world(t);
   // The app is not answering during the first ensure: the receipt is written, verification fails.
@@ -1484,15 +1497,20 @@ test('a refused pause withdraws publication without allowing resume to remove th
   assert.equal((await w.record()).cleanupDebt?.reason, 'rule-changed');
   assert.equal(w.writes().length, writes, 'the raced pause never wrote');
 
-  // The original rule can become observable again before a later resume.
+  // While another rule stands there, resume changes nothing.
+  const foreign = structuredClone(w.state.config);
+  assert.equal((await w.run('ensure', w.request)).error?.code, 'uncertain');
+  assert.deepEqual(w.state.config, foreign);
+  // The original rule can become observable again before a later resume. Then the route goes on, without a write.
   w.edit(state => { state.config = structuredClone(original); });
   const resume = await w.run('ensure', w.request);
-  assert.equal(resume.error?.code, 'uncertain');
+  assert.equal(resume.result?.route.state, 'usable', JSON.stringify(resume));
+  assert.equal(resume.result.route.cleanupDebt, null);
   assert.deepEqual(w.state.config, original);
   assert.equal(w.writes().length, writes, 'resume may not perform the refused pause');
 });
 
-test('a failed readback after pause keeps uncertainty and blocks an implicit retry on resume', async t => {
+test('a failed readback after pause keeps uncertainty, and resume finishes the pause and brings the same address back', async t => {
   const w = await world(t);
   await w.ensure();
   w.state.failReadback = true;
@@ -1504,8 +1522,43 @@ test('a failed readback after pause keeps uncertainty and blocks an implicit ret
   assert.equal((await w.record()).cleanupDebt?.reason, 'pause-outcome-unconfirmed');
   assert.equal(w.writes().length, writes + 1, 'the provider applied the removal');
   const resume = await w.run('ensure', w.request);
-  assert.equal(resume.error?.code, 'uncertain');
-  assert.equal(w.writes().length, writes + 1);
+  assert.equal(resume.result?.route.state, 'usable', JSON.stringify(resume));
+  assert.equal(resume.result.route.origin, w.origin);
+  assert.equal(w.writes().length, writes + 2);
+});
+
+test('a pause whose removal never reached the provider: resume goes on with the standing rule and writes nothing', async t => {
+  const w = await world(t);
+  await w.ensure();
+  const original = structuredClone(w.state.config);
+  w.state.failReadback = true;
+  assert.equal((await suspend(w)).error?.code, 'uncertain');
+  w.edit(state => { state.config = structuredClone(original); });
+  const writes = w.writes().length;
+  const resume = await w.run('ensure', w.request);
+  assert.equal(resume.result?.route.state, 'usable', JSON.stringify(resume));
+  assert.equal(w.writes().length, writes);
+});
+
+test('uncertain ends when exactly the own rule stands again, for a start and for a pause, and only then', async t => {
+  for (const { adapterId, funnel } of kinds) for (const next of ['ensure', 'suspend']) {
+    const w = await world(t);
+    await w.ensure(at8443, { adapterId });
+    const original = structuredClone(w.state.config);
+    w.edit(addPath(!funnel));
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
+    assert.equal((await w.record()).state, 'uncertain');
+    // Somebody changed the address and then removed all of it: that is no way back, nothing opens.
+    w.edit(state => { state.config = {}; });
+    const writes = w.writes().length;
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain', adapterId);
+    assert.deepEqual(w.state.config, {});
+    assert.equal(w.writes().length, writes);
+    w.edit(state => { state.config = structuredClone(original); });
+    const reply = next === 'ensure' ? await w.run('ensure', { ...w.request, ...at8443 }) : await suspend(w);
+    assert.equal(reply.result?.route.state, next === 'ensure' ? 'usable' : 'suspended', JSON.stringify(reply));
+    assert.equal((await w.record()).cleanupDebt, null);
+  }
 });
 
 test('35. S2 a suspended route keeps its pin, intent, consent and slot reservation', async t => {

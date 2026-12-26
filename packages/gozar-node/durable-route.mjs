@@ -475,10 +475,28 @@ const sameEntry = (facet, current, rule) => (facet.sameEntry ?? isDeepStrictEqua
 const placeable = (facet, snapshot, slot, rule) => facet.placeable ? facet.placeable(snapshot, slot, rule) : !facet.occupied(snapshot, slot) && !facet.foreign(snapshot, slot);
 // A receipt or a write-ahead intent taken on an empty slot attributes this exact rule.
 // Provider-side foreign ownership (for example a foreground Serve rule) still wins.
-function matchesEmptyIntent(record, facet, observed, current) {
+function matchesEmptyIntent(record, facet, observed, current, same = isDeepStrictEqual) {
   const pin = record.receipt ?? record.intent;
   return record.intent?.slotWasEmpty === true && !facet.foreign(observed.snapshot, record.intent.port, pin.dnsName) &&
-    isDeepStrictEqual(current, record.intent.rule);
+    same(current, record.intent.rule);
+}
+
+// `uncertain`, and a pause that could not be confirmed, end by a fresh look, never by themselves:
+//   - exactly the receipted rule stands: the route goes on, and nothing was written;
+//   - nothing stands, and only the outcome of our own removal was unknown: the pause can be finished;
+//   - anything else: somebody changed or removed the rule. It stays as it is, because opening again would undo that.
+async function settled(dir, record, facet, observed) {
+  if (!record.receipt || !(record.state === 'uncertain' || (record.state === 'suspending' && record.cleanupDebt))) return record;
+  const { dnsName, port, rule } = record.receipt;
+  const current = observed.identity === dnsName ? ownAt(facet, observed.snapshot, port) : undefined;
+  if (isDeepStrictEqual(current, rule)) {
+    record = { ...record, state: 'unverified', cleanupDebt: null };
+    await save(dir, record);
+    return record;
+  }
+  if (current === null && record.cleanupDebt?.reason === 'pause-outcome-unconfirmed') return record;
+  throw refuse('uncertain', record.state === 'suspending'
+    ? 'The last pause could not be confirmed. Retry the pause or remove the route before resuming.' : 'Route is uncertain; release or adopt it first');
 }
 
 async function reconcile(record, facet, observed, { verify = true, fence, observe = false } = {}) {
@@ -747,12 +765,11 @@ export async function ensureRoute(request, deps) {
       if (record.target !== target || record.owner !== owner) throw refuse('consent_changed', 'Changed route tuple requires new approval');
       if (record.state === 'handing-back') throw refuse('handing_back', 'This route is being handed back; confirm or cancel the hand-back first');
       if (record.state === 'releasing') throw refuse('route_releasing', 'Route is releasing; release it again or dismiss its cleanup debt');
-      if (['address_changed', 'uncertain'].includes(record.state)) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
+      if (record.state === 'address_changed' || (record.state === 'uncertain' && !record.receipt)) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
       const entry = durableEntry(adapters, record.adapterId);
       const { capability } = entry;
+      if (record.state === 'uncertain' || (record.state === 'suspending' && record.cleanupDebt)) record = await settled(dir, record, entry.facet, await entry.facet.observe(ctx));
       if (record.state === 'suspending') {
-        if (record.cleanupDebt)
-          throw refuse('uncertain', 'The last pause could not be confirmed. Retry the pause or remove the route before resuming.');
         await removeListener(dir, record, adapters, ctx, { suspend: true });
         record = await load(dir, routeId);
       }
@@ -844,10 +861,11 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
     // receipted rule may still sit under the old identity, and an equal rule under the new one is not ours.
     const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
     if (current === null) return { result: 'absent' };
-    if (!record.receipt && !matchesEmptyIntent(record, facet, observed, current)) return { result: 'unattributed-rule' };
+    const same = suspend ? isDeepStrictEqual : (now, rule) => sameEntry(facet, now, rule);
+    if (!record.receipt && !matchesEmptyIntent(record, facet, observed, current, same)) return { result: 'unattributed-rule' };
     // A pause forgets the rule and resume writes it again, so it needs the exact rule: else resume would undo what
     // somebody changed around it, for example make an address public again.
-    if (!(suspend ? isDeepStrictEqual(current, pin.rule) : sameEntry(facet, current, pin.rule))) return { result: 'rule-changed' };
+    if (!same(current, pin.rule)) return { result: 'rule-changed' };
     return { write: { op: 'delete', slot: pin.port, rule: pin.rule, identity: pin.dnsName } };
   });
   if (!written) {
@@ -874,6 +892,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     if (record.state === 'releasing') throw refuse('route_releasing', 'Route is releasing; finish releasing it first');
     const { facet } = durableEntry(adapters, record.adapterId);
     const observed = await facet.observe(ctx);
+    if (record.state === 'uncertain') record = await settled(dir, record, facet, observed);
     const current = await reconcile(record, facet, observed, { verify: false });
     if (['uncertain', 'address_changed'].includes(current.state)) throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
     if (facet.slots(observed.snapshot, { target: record.target }).find(item => item.slot === record.intent.port)?.adoptOnly)
