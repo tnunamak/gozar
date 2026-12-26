@@ -12,6 +12,7 @@
 // Fail closed: every failure is a typed error that names the next action. There is no
 // fallback to the `tailscale` CLI, whose read-modify-write is not conditional on our read.
 import http from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import { lstat } from 'node:fs/promises';
 import { discoverAppLocalApi } from './tailscale-app-discovery.mjs';
 
@@ -174,11 +175,17 @@ export async function queryFeature(ctx, feature) {
 }
 
 // --- Listener arithmetic on a serve config (pure) ---
-// One implementation of "what is on this port", "is it free", "the config with exactly this
-// listener" and "without it". The durable engine and the Tailscale adapters share it, so a
-// plan, a receipt and a removal always agree on what a listener is. A listener is the TCP
-// handler for the port, the Web handler for `dnsName:port` and, for Funnel, its AllowFunnel flag.
+// One implementation of "what is on this port", "is it free", "the config with this listener" and
+// "without it". The durable engine and the Tailscale adapters share it, so a plan, a receipt and a
+// removal always agree on what a listener is. A listener is the TCP handler for the port, the "/"
+// handler of `dnsName:port` and, for Funnel, its AllowFunnel flag.
+//
+// Only "/" is Gozar's. Another program can serve other paths on the same port, and AllowFunnel is one
+// switch for all of them: `tailscale serve --set-path` turns it off and `tailscale funnel --set-path`
+// turns it on, whatever else is there. So Gozar never writes the switch while another path is on the port.
 const absentRule = rule => Object.values(rule).every(value => value === null);
+const otherPaths = web => Object.keys(web?.Handlers ?? {}).some(path => path !== '/');
+const isPublic = value => value === true;
 const foreground = (config, dnsName, port) => Object.values(config.Foreground ?? {})
   .some(session => session?.TCP?.[port] || session?.Web?.[`${dnsName}:${port}`]);
 export const serveListener = {
@@ -189,21 +196,38 @@ export const serveListener = {
   occupied: (config, dnsName, port) => !absentRule(serveListener.ruleAt(config, dnsName, port)) || config.TCP?.[port] !== undefined ||
     foreground(config, dnsName, port),
   foreground,
+  // What is at "/" of this port, with the port's TCP entry and switch, or null. Other paths are not in it.
+  rootAt(config, dnsName, port) {
+    const { tcp, web, funnel } = serveListener.ruleAt(config, dnsName, port), root = web?.Handlers?.['/'];
+    return root ? { tcp, web: { Handlers: { '/': root } }, funnel: isPublic(funnel) ? true : null } : null;
+  },
+  // Can this listener stand here without changing what anybody else has? "/" must be free, the TCP entry the same or
+  // free, and the switch as the listener needs it. A free port gets its switch from Gozar, a port with other paths never.
+  placeable(config, dnsName, port, listener) {
+    const { tcp, web, funnel } = serveListener.ruleAt(config, dnsName, port);
+    if (web?.Handlers?.['/'] || foreground(config, dnsName, port)) return false;
+    if (config.TCP?.[port] !== undefined && !isDeepStrictEqual(tcp, listener.tcp)) return false;
+    return isPublic(funnel) === isPublic(listener.funnel) || (!isPublic(funnel) && !otherPaths(web));
+  },
   withListener(config, dnsName, port, listener) {
-    const next = structuredClone(config), hostPort = `${dnsName}:${port}`;
+    const next = structuredClone(config), hostPort = `${dnsName}:${port}`, web = next.Web?.[hostPort];
+    if (isPublic(next.AllowFunnel?.[hostPort]) !== isPublic(listener.funnel)) {
+      if (otherPaths(web) || !isPublic(listener.funnel)) throw new Error('The public switch of this port belongs to another path; nothing was changed');
+      (next.AllowFunnel ??= {})[hostPort] = listener.funnel;
+    }
     (next.TCP ??= {})[port] = listener.tcp;
-    (next.Web ??= {})[hostPort] = listener.web;
-    if (listener.funnel !== null) (next.AllowFunnel ??= {})[hostPort] = listener.funnel;
+    (next.Web ??= {})[hostPort] = { ...web, Handlers: { ...web?.Handlers, ...listener.web.Handlers } };
     return next;
   },
-  // The config without exactly one listener; empty maps are dropped.
+  // The config without exactly this port's "/". With another path on the port everything else stays, the switch included.
+  // Else the port's entry and switch go too, and the TCP entry, unless a rule under another name of this computer uses it.
   without(config, dnsName, port) {
-    const next = structuredClone(config);
-    for (const [key, field] of [['TCP', String(port)], ['Web', `${dnsName}:${port}`], ['AllowFunnel', `${dnsName}:${port}`]]) {
-      if (!next[key]) continue;
-      delete next[key][field];
-      if (!Object.keys(next[key]).length) delete next[key];
-    }
+    const next = structuredClone(config), hostPort = `${dnsName}:${port}`;
+    const drop = (key, field) => { if (!next[key]) return; delete next[key][field]; if (!Object.keys(next[key]).length) delete next[key]; };
+    if (otherPaths(next.Web?.[hostPort])) { delete next.Web[hostPort].Handlers['/']; return next; }
+    drop('Web', hostPort);
+    drop('AllowFunnel', hostPort);
+    if (!Object.keys(next.Web ?? {}).some(name => name.endsWith(`:${port}`))) drop('TCP', String(port));
     return next;
   },
 };

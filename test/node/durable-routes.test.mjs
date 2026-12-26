@@ -17,6 +17,7 @@ import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
 import { portHolders, reserveSession } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
+import { serveListener } from '../../adapters/providers/_shared/tailscale-localapi.mjs';
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { assertShape } from './route-schema-check.mjs';
@@ -1272,15 +1273,119 @@ test('31. other apps\' Funnel rules on 443 and 9443 and a tailnet-only rule on 8
   assert.deepEqual(await w.cliCalls(), []);
 });
 
-test('31. another app\'s path on the route\'s port blocks removal, and its handler and the Funnel bit survive', async t => {
+// What `tailscale serve|funnel --set-path=/other` leaves on the route's port: one more handler, and the port's one public switch
+// as that command wants it (serve switches it off, funnel on).
+const hostPort8443 = `${dnsName}:8443`;
+const addPath = funnel => ({ config }) => {
+  (config.TCP ??= {})[8443] = { HTTPS: true };
+  ((config.Web ??= {})[hostPort8443] ??= { Handlers: {} }).Handlers['/other'] = { Proxy: 'http://127.0.0.1:9004' };
+  if (funnel) (config.AllowFunnel ??= {})[hostPort8443] = true;
+  else if (config.AllowFunnel) { delete config.AllowFunnel[hostPort8443]; if (!Object.keys(config.AllowFunnel).length) delete config.AllowFunnel; }
+};
+const onlyPath = funnel => ({ TCP: { 8443: { HTTPS: true } }, Web: { [hostPort8443]: { Handlers: { '/other': { Proxy: 'http://127.0.0.1:9004' } } } },
+  ...(funnel ? { AllowFunnel: { [hostPort8443]: true } } : {}) });
+const kinds = [{ adapterId: 'tailscale-funnel', funnel: true }, { adapterId: 'tailscale-private', funnel: false }];
+const at8443 = { origin: `https://${dnsName}:8443` };
+
+test('31. removing a route takes only its own "/": another app\'s path on the same port and the public switch stay, also when somebody changed the switch', async t => {
+  for (const { adapterId } of kinds) for (const funnel of [true, false]) {
+    const w = await world(t);
+    const created = await w.ensure(at8443, { adapterId });
+    assert.equal(created.result?.route.state, 'usable', JSON.stringify(created));
+    w.edit(addPath(funnel));
+    const released = await w.run('release', { routeId: 'coordinator' });
+    assert.deepEqual(released.result, { schemaVersion: 1, routeId: 'coordinator', removed: true, providerRemoved: true, cleanupDebt: null }, `${adapterId} ${funnel}`);
+    assert.deepEqual(w.state.config, onlyPath(funnel), `${adapterId}, switch ${funnel}`);
+  }
+});
+
+test('31. another app\'s path beside "/" costs the route nothing: it stays usable, and pause and resume bring back the same address', async t => {
+  for (const { adapterId, funnel } of kinds) {
+    const w = await world(t);
+    const created = await w.ensure(at8443, { adapterId });
+    w.edit(addPath(funnel));
+    const beside = structuredClone(w.state.config), writes = w.writes().length;
+    const status = await w.run('status', {});
+    assert.equal(status.result.routes[0].state, 'usable', JSON.stringify(status));
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).result?.route.state, 'usable');
+    assert.equal(w.writes().length, writes, 'a path beside the route needs no write');
+    assert.equal((await suspend(w)).result?.route.state, 'suspended');
+    assert.deepEqual(w.state.config, onlyPath(funnel));
+    const resumed = await w.run('ensure', { ...w.request, ...at8443 });
+    assert.equal(resumed.result?.route.origin, created.result.route.origin, JSON.stringify(resumed));
+    assert.deepEqual(w.state.config, beside);
+  }
+});
+
+test('31. a route never comes back beside another path when the public switch would have to change, and comes back once that path is gone', async t => {
+  for (const { adapterId, funnel } of kinds) {
+    const w = await world(t);
+    await w.ensure(at8443, { adapterId });
+    assert.equal((await suspend(w)).result?.route.state, 'suspended');
+    w.edit(addPath(!funnel));
+    const writes = w.writes().length;
+    for (let round = 0; round < 2; round++) {
+      const refused = await w.run('ensure', { ...w.request, ...at8443 });
+      assert.equal(refused.error?.code, 'port_occupied', JSON.stringify(refused));
+      assert.deepEqual(w.state.config, onlyPath(!funnel), `${adapterId}: nothing of the other app changes, and "/" is not opened`);
+    }
+    assert.equal(w.writes().length, writes);
+    w.edit(state => { state.config = {}; });
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).result?.route.state, 'usable', 'the approval is kept');
+    assert.equal(w.state.config.AllowFunnel?.[hostPort8443] ?? false, funnel);
+  }
+});
+
+test('31. a switch changed under a standing route is never changed back, and the route is not usable', async t => {
+  for (const { adapterId, funnel } of kinds) {
+    const w = await world(t);
+    await w.ensure(at8443, { adapterId });
+    w.edit(addPath(!funnel));
+    const changed = structuredClone(w.state.config);
+    assert.equal((await w.run('status', {})).result.routes[0].state, 'uncertain');
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
+    assert.deepEqual(w.state.config, changed);
+  }
+});
+
+test('31. a switch that somebody changes in the middle of a pause stops the pause: resume does not make the address public again', async t => {
+  for (const { adapterId, funnel } of kinds) {
+    const w = await world(t);
+    await w.ensure(at8443, { adapterId });
+    // As `tailscale serve --bg` or `funnel --bg` on the route's own "/": the same rule, only the switch differs.
+    w.state.beforePost = ({ config }) => { if (funnel) delete config.AllowFunnel; else config.AllowFunnel = { [hostPort8443]: true }; };
+    const paused = await suspend(w);
+    assert.equal(paused.error?.code, 'uncertain', JSON.stringify(paused));
+    const changed = structuredClone(w.state.config);
+    assert.equal(changed.AllowFunnel?.[hostPort8443] ?? false, !funnel);
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
+    assert.deepEqual(w.state.config, changed);
+    // Ending the route still works, and leaves nothing of it.
+    assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
+    assert.deepEqual(w.state.config, {});
+  }
+});
+
+test('31. a first address is never put on a port that has another path', async t => {
   const w = await world(t);
-  await w.ensure();
-  w.edit(({ config }) => { config.Web[`${dnsName}:8443`].Handlers['/other'] = { Proxy: 'http://127.0.0.1:9004' }; });
-  const changed = structuredClone(w.state.config);
-  const released = await w.run('release', { routeId: 'coordinator' });
-  assert.equal(released.result.removed, false);
-  assert.equal(released.result.cleanupDebt.reason, 'rule-changed');
-  assert.deepEqual(w.state.config, changed);
+  w.edit(addPath(true));
+  const created = await w.ensure();
+  assert.notEqual(created.result?.route.origin, `https://${dnsName}:8443`, JSON.stringify(created));
+  assert.deepEqual(w.state.config.Web[hostPort8443], onlyPath(true).Web[hostPort8443]);
+});
+
+test('31. the listener arithmetic refuses to change a public switch that somebody else\'s path needs, and keeps a port that another name uses', () => {
+  const rule = (funnel, proxy = 'http://127.0.0.1:5') => ({ tcp: { HTTPS: true }, web: listener(proxy), funnel });
+  for (const funnel of [true, false]) {
+    const config = onlyPath(funnel);
+    assert.throws(() => serveListener.withListener(config, dnsName, 8443, rule(funnel ? null : true)), /public switch/);
+    const both = serveListener.withListener(config, dnsName, 8443, rule(funnel ? true : null));
+    assert.deepEqual(Object.keys(both.Web[hostPort8443].Handlers).sort(), ['/', '/other']);
+    assert.deepEqual(serveListener.without(both, dnsName, 8443), config);
+  }
+  // After a rename the old name's rule can share its port with a rule under the new name: TCP is one entry for both.
+  const renamed = { TCP: { 8443: { HTTPS: true } }, Web: { [hostPort8443]: listener('http://127.0.0.1:5'), 'new.tailnet.test:8443': listener('http://127.0.0.1:6') } };
+  assert.deepEqual(serveListener.without(renamed, dnsName, 8443), { TCP: { 8443: { HTTPS: true } }, Web: { 'new.tailnet.test:8443': listener('http://127.0.0.1:6') } });
 });
 
 // An adopt-only slot: the private Serve adapter can take over an app's existing rule on its legacy port 9443 with no

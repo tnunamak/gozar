@@ -468,6 +468,11 @@ export async function portHolders({ home = defaultHome(), providerResource, port
 // Derive current state from the record plus a fresh observation. Never trusts saved readiness.
 // While nothing is published, the pinned intent origin is what verification checks.
 // The record's `dnsName` and `port` fields are the provider identity and slot (names kept for stored records).
+// `own` is what a route has in its slot. A facet without it gives a route its whole slot. The same for the other two:
+// without `sameEntry` only the exact rule is ours, without `placeable` a rule needs an empty slot.
+const ownAt = (facet, snapshot, slot, identity) => (facet.own ?? facet.read)(snapshot, slot, identity);
+const sameEntry = (facet, current, rule) => (facet.sameEntry ?? isDeepStrictEqual)(current, rule);
+const placeable = (facet, snapshot, slot, rule) => facet.placeable ? facet.placeable(snapshot, slot, rule) : !facet.occupied(snapshot, slot) && !facet.foreign(snapshot, slot);
 // A receipt or a write-ahead intent taken on an empty slot attributes this exact rule.
 // Provider-side foreign ownership (for example a foreground Serve rule) still wins.
 function matchesEmptyIntent(record, facet, observed, current) {
@@ -481,7 +486,7 @@ async function reconcile(record, facet, observed, { verify = true, fence, observ
   const pin = record.receipt ?? record.intent;
   if (observed.identity !== pin.dnsName) return { state: 'address_changed' };
   if (record.state === 'suspended') return { state: 'suspended' };
-  const current = facet.read(observed.snapshot, pin.port);
+  const current = ownAt(facet, observed.snapshot, pin.port);
   // An exact intent match is a recoverable create; publication still requires a receipt and verification.
   if (!record.receipt && matchesEmptyIntent(record, facet, observed, current)) return { state: 'creating' };
   if (!record.receipt) return current === null ? { state: 'lost' } : { state: 'uncertain', cleanupDebt: { reason: 'unattributed-rule', port: pin.port } };
@@ -579,7 +584,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     } else {
       if (observed.identity !== record.intent.dnsName) return { result: 'address_changed' };
       slot = record.intent.port;
-      if (facet.occupied(observed.snapshot, slot) || facet.foreign(observed.snapshot, slot)) return { result: 'occupied' };
+      if (!placeable(facet, observed.snapshot, slot, intendedRule)) return { result: 'occupied' };
       record = { ...record, intent: { ...record.intent, slotWasEmpty: true } };
     }
     const admitted = effectFor(record, entry, observed.snapshot, 'create');
@@ -612,7 +617,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     await save(dir, { ...record, state: 'address_changed' });
     throw refuse('address_changed', 'Provider identity changed during readback; nothing was published');
   }
-  const current = facet.read(readback.snapshot, port);
+  const current = ownAt(facet, readback.snapshot, port);
   if (!isDeepStrictEqual(current, rule)) {
     if (current === null) {
       await save(dir, { ...record, state: 'lost' });
@@ -758,7 +763,7 @@ export async function ensureRoute(request, deps) {
         // Reconcile just read the exact rule at this identity and slot. Finish the interrupted create.
         record = { ...record, state: 'creating', cleanupDebt: null,
           receipt: { operationId:record.operationId??null, dnsName: pin.dnsName, port: pin.port, mode: pin.mode, origin: pin.origin,
-            rule: entry.facet.read(observed.snapshot, pin.port), observedAt: new Date().toISOString() } };
+            rule: ownAt(entry.facet, observed.snapshot, pin.port), observedAt: new Date().toISOString() } };
         await save(dir, record);
         const published = await publish(dir, record);
         return finish(published.record, published.verification);
@@ -837,10 +842,12 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
     if (suspend && observed.identity !== pin.dnsName) return { result: 'address_changed' };
     // Read at the identity the rule was written under, not the provider's current one: after a rename the
     // receipted rule may still sit under the old identity, and an equal rule under the new one is not ours.
-    const current = facet.read(observed.snapshot, pin.port, pin.dnsName);
+    const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
     if (current === null) return { result: 'absent' };
     if (!record.receipt && !matchesEmptyIntent(record, facet, observed, current)) return { result: 'unattributed-rule' };
-    if (!isDeepStrictEqual(current, pin.rule)) return { result: 'rule-changed' };
+    // A pause forgets the rule and resume writes it again, so it needs the exact rule: else resume would undo what
+    // somebody changed around it, for example make an address public again.
+    if (!(suspend ? isDeepStrictEqual(current, pin.rule) : sameEntry(facet, current, pin.rule))) return { result: 'rule-changed' };
     return { write: { op: 'delete', slot: pin.port, rule: pin.rule, identity: pin.dnsName } };
   });
   if (!written) {
@@ -848,7 +855,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
     return keep(decision.result);
   }
   const after = await facet.observe(ctx);
-  if (facet.read(after.snapshot, pin.port, pin.dnsName) !== null) return keep('post-removal-mismatch', true);
+  if (ownAt(facet, after.snapshot, pin.port, pin.dnsName) !== null) return keep('post-removal-mismatch', true);
   return complete(true);
 }
 

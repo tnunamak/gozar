@@ -293,7 +293,7 @@ The listener arithmetic (find a port's rule, tell absent from occupied, add or r
 
 Instead, the durable Tailscale adapter uses the LocalAPI directly, with **compare-and-set for create and for remove**:
 1. `GET /localapi/v0/serve-config` returns the config and an `Etag` header.
-2. Gozar checks that config: for create, the chosen port has no handler; for remove, the listener equals the receipt exactly.
+2. Gozar checks that config: for create, the chosen port has no handler; to restore, see "One port, several paths"; for remove, "/" on the port is the receipt's.
 3. Gozar writes the changed config with `POST /localapi/v0/serve-config` and `If-Match: <that ETag>`. On `412 Precondition Failed`, another program changed the config: Gozar mutates nothing, re-reads, and re-decides from the new state (at most a few attempts, then a typed error). It never retries the same write blindly.
 4. It reads back after the write and records the exact listener in the receipt.
 
@@ -302,6 +302,13 @@ The reference for request shapes and the `If-Match`/412 behaviour is the officia
 **Fail closed, no fallback to the CLI.** If the LocalAPI socket is missing, access is denied, the endpoint is absent, the reply has no `Etag`, or the body is not the expected shape, the adapter returns a typed error with a generic code, so apps need no provider knowledge: `provider_unavailable` (start tailscaled), `provider_denied` (run `sudo tailscale set --operator=$USER`), `provider_unsupported` (upgrade tailscaled), `provider_failed` (the provider rejected a write) and `provider_conflict` (retry later, another program is changing serve config). Each error carries `provider` (the provider family, `tailscale`, because the transport layer does not know the adapter id) and `nextAction` (the concrete step, also in the message). It never drops back to the racy CLI path.
 
 **Version range.** The tested tailscaled version is recorded here when the live contract test first runs: tailscaled 1.104.6 (Linux). The request shapes and status codes are cited from the Go client at tag v1.104.6. The ETag is a hash of the config content, so an edit that restores the same bytes between our read and write (ABA) is invisible; this is inside the attribution limit above. The serve-config endpoint with ETag has existed since the 2022 serve redesign; a tailscaled without it (404 or no `Etag`) gets `provider_unsupported`, never a fallback.
+
+**One port, several paths.** A route owns "/" on its port and nothing else. Another program can serve other paths there, and Tailscale has one public switch (AllowFunnel) for all paths of a port. `tailscale serve --set-path` turns it off and `tailscale funnel --set-path` turns it on. So:
+- Another path beside "/" doesn't change the route. It stays usable, and pause and resume keep its address.
+- Removing or pausing takes "/" away. With another path on the port, that path, the switch and the TCP entry stay. Without one, the whole entry goes.
+- A route comes back beside another path only if the switch already is what the route needs. Otherwise `port_occupied`, nothing is written, and the approval is kept. Gozar never changes the switch while another path is on the port: that would make somebody's private path public, or cut off a public one.
+- When somebody changes the switch under a standing route, the route is `uncertain` and Gozar doesn't change it back. Release and user stop still remove "/". A pause is refused.
+- A first address and an adoption still need a port with nothing else on it.
 
 Port choice uses the node's `funnel-ports` capability (candidates 443, 8443, 10000; only 443/8443/10000 can be Funnel ports), and occupied ports are refused, never replaced. Removal works after Funnel permission is revoked, because it only deletes the listener from the config. Continuity across restarts compares the node DNS name and the exact rule. Gozar does not claim stronger node identity than that. Session recipes stay foreground; since 0.2.1 a Funnel session takes 8443, or 10000 when 8443 is in use, and never 443.
 
@@ -344,6 +351,9 @@ A provider's durable rules change only through an optional `durable` facet on it
 | `observe(ctx)` | Reads the provider's rules and returns `{ identity, snapshot, version }`. `version` is an opaque token for compare-and-set. |
 | `slots(snapshot)` | Lists the places a route can take, each as `{ slot, origin, permitted }`. |
 | `read(snapshot, slot)` | Returns the rule in a slot, or `null`. |
+| `own(snapshot, slot)` | Optional. The part of the slot that belongs to a route, or `null`, when others can share the slot. Without it, a route owns the whole slot. |
+| `sameEntry(current, rule)` | Optional. Says whether `current` is still the entry that `rule` wrote and may be removed, although something shared around it changed. Without it, only the exact rule. |
+| `placeable(snapshot, slot, rule)` | Optional. Says whether a route's rule can come back in the slot without changing what others have there. Without it, the slot has to be empty. |
 | `foreign(snapshot, slot)` | Says whether another program wrote the rule in a slot. A foreign rule is never changed. |
 | `occupied(snapshot, slot)` | Says whether anything is in the slot. An occupied slot is skipped. |
 | `put(ctx, { slot, rule, version })` | Writes a rule if `version` is still current. Returns `written` or `conflict`. |

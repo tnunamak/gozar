@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- **Something else shared on the same Tailscale port no longer costs you your address.** When another program added a path next to a durable route, for example with `tailscale serve --set-path`, Gozar neither removed nor restored the route. It now removes and restores only its own "/". The other path stays as it is, and Gozar never changes whether that path is public. If the route can't come back without such a change, it stays closed with `port_occupied`, and its approval is kept.
+- **Removing a route after the computer was renamed keeps a rule under the new name on the same port.**
 - **An app can offer Tailscale when nobody is signed in or it is not installed.** `forward` said that the way "cannot be used now". It now starts the setup. An app without its own installer gets Tailscale's download page.
 - **A setup that waits for an administrator is shown.** `forward` ended with `setup_required` and did not say what to do.
 - **The sign-in link is there.** A step with a sign-in link came without it in `forward`. The link is shown and never saved.

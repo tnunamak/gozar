@@ -1,13 +1,13 @@
 // The `durable` facet of the Tailscale adapters, built over the LocalAPI client (tailscale-localapi.mjs).
 // Core keeps the route state (records, reservation lock, intent, receipt, fences, debt). This file owns provider
 // I/O and the listener arithmetic: which ports a listener may take, what a rule is, and how it is written.
-// A listener is the TCP handler for the port, the Web handler for `dnsName:port` and, for Funnel, its AllowFunnel flag.
+// A listener is the TCP handler for the port, the "/" handler of `dnsName:port` and, for Funnel, its AllowFunnel flag.
 // Writes are conditional on the ETag of the read; a 412 is a `conflict`, never a retry of the write.
 import { isDeepStrictEqual } from 'node:util';
 import * as localapi from './tailscale-localapi.mjs';
 import { validateBinding } from '../../../packages/gozar-node/plan.mjs';
 
-const { ruleAt, absent, occupied, withListener, without, foreground } = localapi.serveListener;
+const { ruleAt, absent, occupied, withListener, without, foreground, rootAt, placeable } = localapi.serveListener;
 
 export const originOf = (dnsName, port) => port === 443 ? `https://${dnsName}` : `https://${dnsName}:${port}`;
 
@@ -50,6 +50,11 @@ export function tailscaleDurable(definition, { transport = localapi } = {}) {
       return [...recipe.candidatePorts.map(port => slot(port, false)), ...(definition.durableAdoptOnlyPorts ?? []).map(port => slot(port, true))];
     },
     read,
+    // A route owns "/" and nothing else on its port. `read` is the whole port, for a first address and for an adoption.
+    own: (snapshot, slot, identity = snapshot.dnsName) => rootAt(snapshot.config, identity, slot),
+    // The same "/" to the same target, also when somebody changed the port's public switch: it may still be removed.
+    sameEntry: (current, rule) => isDeepStrictEqual({ ...current, funnel: null }, { ...rule, funnel: null }),
+    placeable: (snapshot, slot, rule) => placeable(snapshot.config, snapshot.dnsName, slot, rule),
     foreign: (snapshot, slot, identity = snapshot.dnsName) => Boolean(foreground(snapshot.config, identity, slot)),
     occupied: (snapshot, slot) => occupied(snapshot.config, snapshot.dnsName, slot),
     expand: target => expandRule(recipe, target),
@@ -67,9 +72,9 @@ export function tailscaleDurable(definition, { transport = localapi } = {}) {
       const { config, etag } = await getServeConfig(context);
       if (!request.origin) return { present: false, resourceKey: definition.providerResource, identity: null, revision: etag };
       const url = new URL(request.origin), port = url.port || '443', hostPort = `${url.hostname}:${port}`;
-      const live = { tcp: config.TCP?.[port] ?? null, web: config.Web?.[hostPort] ?? null, funnel: config.AllowFunnel?.[hostPort] ?? null };
+      const live = ruleAt(config, url.hostname, port);
       const wanted = expandRule(recipe, request.target);
-      const present = isDeepStrictEqual(live, { tcp: wanted.tcp, web: wanted.web, funnel: wanted.funnel ?? null });
+      const present = isDeepStrictEqual(rootAt(config, url.hostname, port), { tcp: wanted.tcp, web: wanted.web, funnel: wanted.funnel ?? null });
       const held = Object.values(live).some(value => value !== null);
       return { present, resourceKey: `${definition.providerResource}:${port}`, identity: { hostPort, occupied: held, matches: present }, revision: etag };
     },
