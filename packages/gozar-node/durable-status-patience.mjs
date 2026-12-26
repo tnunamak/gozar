@@ -1,0 +1,45 @@
+// Status-only memory. No operation receives this proof as authority to publish or write.
+import { inconclusive, proofPatience } from './proof-patience.mjs';
+import { isDeepStrictEqual } from 'node:util';
+
+const identity = record => [record.home, record.routeId, record.generation, record.origin, record.target, record.owner, record.consentDigest];
+const keyOf = record => JSON.stringify(identity(record).slice(0,3));
+
+export function durableStatusPatience({ now = Date.now } = {}) {
+  const entries = new Map();
+  const forget = (home, routeId, generation) => {
+    for (const [key, entry] of entries) if (entry.identity[0]===home && entry.identity[1]===routeId &&
+      (generation === undefined || entry.identity[2]===generation)) entries.delete(key);
+  };
+  const prune = () => {
+    for (const [key, entry] of entries) if (!(Date.parse(entry.proof.validUntil)>now())) entries.delete(key);
+  };
+  function answer(record, strict, eligible) {
+    prune();
+    const key=keyOf(record), at=now();
+    for(const [held,entry] of entries) if(entry.identity[0]===record.home&&entry.identity[1]===record.routeId&&held!==key)entries.delete(held);
+    const clear=()=>{entries.delete(key);return strict;};
+    if(!eligible || !record.origin) return clear();
+    const old=entries.get(key), expected=identity(record);
+    if(strict.state==='usable'&&strict.verification?.status==='verified'){
+      const proof=strict.verification;
+      const subject=proof.subject;
+      if(!(Date.parse(proof.validUntil)>at)||(subject&&(subject.origin!==record.origin||
+        subject.target!==record.target||subject.handleGeneration!==record.generation))) return clear();
+      entries.set(key,{identity:expected,proof:structuredClone(proof),patience:proofPatience()});
+      return strict;
+    }
+    const failure=strict.verification?.failure;
+    if(!old || !isDeepStrictEqual(old.identity,expected) || !inconclusive(failure) || failure?.reason === "WRONG_IDENTITY" ||
+      strict.state!=='unverified' || strict.consentChange || strict.cleanupDebt) return clear();
+    // Frequent status readers cannot consume all planned retries at once. Every new strict
+    // answer still withdraws immediately on a wrong identity. A kept proof NEVER gets a new end.
+    const due=old.patience.tick(at);
+    if(due==='withdraw') return clear();
+    if(!old.patience.waiting || due==='check'){
+      if(!old.patience.failed(failure,at)) return clear();
+    }
+    return {...strict,state:'usable',verification:{...structuredClone(old.proof),failure:structuredClone(failure)}};
+  }
+  return {answer,forget,prune,get size(){return entries.size;}};
+}

@@ -90,6 +90,7 @@ async function world(t, provider = {}) {
   // 9443 is the private Serve adapter's adopt-only legacy slot (test 32).
   for (const port of [443, 8443, 9443, 10000]) {
     const ingress = https.createServer({ cert: await readFile(certificate.cert), key: await readFile(certificate.key) }, (req, res) => {
+      if (state.relayDown) { res.writeHead(503); res.end(); return; }
       const proxy = forwardTarget(state.config, state.dnsName, port);
       if (!proxy) { res.writeHead(404); res.end(); return; }
       const upstream = http.request(new URL(req.url, proxy), { method: req.method, headers: req.headers }, response => {
@@ -542,6 +543,40 @@ test('a status publication write failure stays unverified and distinguishes reta
   assert.equal((await w.run('status')).result.routes[0].state, 'usable');
   assert.equal((await w.record()).origin, w.origin);
   assert.equal(w.writes().length, writes);
+});
+
+test('one unanswered look keeps a lasting address up in the same process; a wrong answer, a new process and a pause do not', async t => {
+  const w = await world(t);
+  await w.ensure();
+  let mode = 'ok';
+  const verifier = createServiceVerifier();
+  w.app.removeAllListeners('request');
+  w.app.on('request', (req, res) => {
+    if (req.url.startsWith('/test-mode/')) { mode = req.url.slice('/test-mode/'.length); w.state.relayDown = mode === 'down'; res.end(); return; }
+    if (mode === 'wrong' || !verifier(req, res)) res.end('another app');
+  });
+  const before = await w.record(), writes = w.writes();
+  const looks = async (...modes) => {
+    const reply = await w.run('statusLooks', { modes, target: w.target });
+    assert.ok(reply.result, JSON.stringify(reply));
+    return reply.result;
+  };
+  const [good, kept, again, keptAgain, wrong, after] = await looks('ok', 'down', 'ok', 'down', 'wrong', 'down');
+  assert.equal(good.state, 'usable');
+  assert.equal(kept.state, 'usable');
+  assert.equal(kept.verification.failure.reason, 'HTTP_503');
+  assert.equal(kept.verification.checkedAt, good.verification.checkedAt);
+  assert.equal(kept.verification.validUntil, good.verification.validUntil);
+  assert.equal(again.state, 'usable');
+  assert.equal(again.verification.failure, undefined);
+  assert.equal(keptAgain.state, 'usable');
+  assert.equal(wrong.state, 'unverified');
+  assert.equal(after.state, 'unverified');
+  assert.equal((await looks('down'))[0].state, 'unverified');
+  assert.deepEqual(await w.record(), before);
+  assert.equal(w.writes(), writes);
+  await w.run('suspend', { routeId: 'coordinator', expectedGeneration: before.generation });
+  assert.equal((await looks('ok'))[0].state, 'suspended');
 });
 
 test('14. release with a changed rule keeps cleanup debt and the record, and leaves the foreign rule untouched', async t => {

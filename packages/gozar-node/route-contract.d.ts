@@ -315,7 +315,9 @@ export type RouteView = {
      * withdrawn about 22 s after the first such failure at the latest (`validUntil` ends just after that), or at once when something
      * other than this app answers. A 429, 502, 503 or 504 counts as no usable answer, and so do settings that cannot be read on this
      * computer just now (`SETTINGS_UNREADABLE`).
-     * A lasting address carries it too: each look at one is a fresh check, so after a failed one it is `unverified`.
+     * A lasting address carries it too. Each look remains a fresh strict check; only status may retain this process's
+     * exact unexpired earlier proof after an unanswered check. It is never saved, renewed or used to publish,
+     * and does not survive a stop, changed consent, wrong answer or expired proof.
      */
     failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };

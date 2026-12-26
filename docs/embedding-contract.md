@@ -448,7 +448,9 @@ or mismatched generation is a refusal, not evidence that nothing is left. Keep
 the journal until owned cleanup is confirmed. A retained route is historical;
 use `routeStatus` rather than advertising a cached origin or address, and read
 `verification`: with a `failure` beside `verified`, the address is in doubt and
-the proof is the last good one. A lasting route is checked at each look; when that check fails it is `unverified`, and `failure` says why. This example shows host control flow, not native provider acceptance.
+the proof is the last good one. A lasting route is checked at each look. When a look gets no answer, the same process keeps its last good proof until that
+proof ends, with `failure` beside it, and gives up at the fourth such look. A wrong answer, changed consent or a stop ends it
+at once. The kept proof is never written, renewed or used to publish. This example shows host control flow, not native provider acceptance.
 
 ## Display, recovery and qualification boundaries
 

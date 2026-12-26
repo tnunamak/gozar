@@ -8,7 +8,8 @@
 // of a read, and on a `conflict` it re-reads and re-decides. This file owns the state and the decisions; the facet
 // owns provider I/O and the arithmetic of its slots.
 import { readdir, readFile, unlink, open } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { durableStatusPatience } from './durable-status-patience.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { portListening } from './target-check.mjs';
@@ -90,6 +91,7 @@ const verifyRecord=async(record,fence)=>{
 // Every proof attempt takes a ticket when it starts. An attempt that ends (verified or not, by refusal, failure or an
 // ended route) replaces what is held for its key unless a later-started attempt already has: the newest start wins.
 const lastProofs=new Map();
+const statusPatience=durableStatusPatience();
 let proofTickets=0;
 const proofKey=record=>{const runtime=scopedRuntime.getStore();return typeof runtime?.acknowledgeOrigin==='function'?JSON.stringify([runtime.home,record.routeId,record.generation]):null;};
 function rememberProof(record,proof,ticket){
@@ -1008,6 +1010,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
   forgetProofs(routeId, expectedGeneration);
   const adapters = await adaptersOf(deps), ctx = durableContext(home);
   return reserved(home, async dir => {
+    statusPatience.forget(dirname(dir),routeId,expectedGeneration);
     const reason = await stopReason(dir, routeId);
     if (reason === 'user') await refuseStopped(dir, routeId);
     let record = await load(dir, routeId);
@@ -1049,6 +1052,7 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
   forgetProofs(routeId, expectedGeneration);
   if (!['remove', 'hand-back', 'dismiss'].includes(mode)) throw refuse('invalid_input', 'mode must be remove, hand-back or dismiss');
   return reserved(home, async dir => {
+    statusPatience.forget(dirname(dir),routeId,expectedGeneration);
     if (mode !== 'remove') await refuseStopped(dir, routeId);
     const record = await load(dir, routeId);
     // A handle names one generation of a route; a replaced route is not ended by a stale handle.
@@ -1079,6 +1083,7 @@ export async function stopRoute({ routeId, home = defaultHome() }, deps) {
   routeId = routeIdValue(routeId);
   forgetProofs(routeId);
   return reserved(home, async dir => {
+    statusPatience.forget(dirname(dir),routeId);
     await atomicWrite(tombstonePath(dir, routeId), { schemaVersion: 1, routeId, stoppedAt: new Date().toISOString() });
     const record = await load(dir, routeId);
     if (!record) return { schemaVersion: 1, routeId, removed: false, providerRemoved: false, cleanupDebt: null, stopped: true };
@@ -1226,6 +1231,7 @@ export async function adoptRoute(request, deps) {
 // Re-observe and re-verify every durable record. A route verified while nothing is published yet
 // is published under the reservation lock. Explicit checks can also renew an expiring lease.
 export async function statusRoutes({ routeId, home = defaultHome(), canonical = false } = {}, deps) {
+  statusPatience.prune();
   if (routeId !== undefined) routeIdValue(routeId);
   // `deps.observe` is the watch's read: under a declared host boundary it proves nothing (see lastProofs).
   const observing = deps?.observe === true && typeof scopedRuntime.getStore()?.acknowledgeOrigin === 'function';
@@ -1236,6 +1242,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   }
   catch (error) { if (error.code === 'ENOENT') return { schemaVersion: 1, routes: [], stoppedRoutes: [] }; throw error; }
   const records = (await allRecords(dir)).filter(record => routeId === undefined || record.routeId === routeId);
+  if(routeId!==undefined&&!records.length)statusPatience.forget(dirname(dir),routeId);
   const stoppedRoutes = [];
   for (const name of (await readdir(dir)).sort()) {
     if (!/^[0-9a-f]{64}\.stopped$/.test(name)) continue;
@@ -1261,12 +1268,13 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
       warning: `Another program is listening on ${record.target}; the provider forwards traffic for this route to it.`,
       nextAction: `gozar stop --route ${record.routeId}` });
     let entry = null;
-    try { entry = durableEntry(adapters, record.adapterId); } catch (cause) { routes.push({ ...view(record, { state: 'unknown' }, extra), error: { code: cause.code ?? null, message: cause.message } }); continue; }
+    try { entry = durableEntry(adapters, record.adapterId); } catch (cause) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error: { code: cause.code ?? null, message: cause.message } }); continue; }
     const { observed, error } = await observeFor(entry,record);
-    if (!observed) { routes.push({ ...view(record, { state: 'unknown' }, extra), error }); continue; }
+    if (!observed) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error }); continue; }
     const current = await reconcile(record, entry.facet, observed, { fence: action => whileEligible(home, record, action), observe: observing });
     const fresh=await load(dir,record.routeId);
     if(!fresh||fresh.generation!==record.generation||(fresh.state!==record.state&&['releasing','handing-back','suspending','suspended'].includes(fresh.state))){
+      statusPatience.forget(dirname(dir),record.routeId);
       current.state=fresh?.state??'unknown';if(current.verification)current.verification={...current.verification,status:'unverified'};
       routes.push(view(record,current,extra));continue;
     }
@@ -1302,7 +1310,28 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
     // The lease write is guarded again: a release that committed since the checks above must not be renewed.
     // Lease renewal is a provider write, so it belongs to an explicit check, never to an observation.
     if (!observing && ['usable', 'unverified'].includes(current.state)) await renewIfDue(record, entry.facet, observed, durableContext(home,record.owner), current, action => whileEligible(home, record, action));
-    routes.push(view(record, current, extra));
+    // Only the response may use memory. Never send a kept proof to renewIfDue, publish or reconcile.
+    if (typeof scopedRuntime.getStore()?.acknowledgeOrigin === 'function') {
+      statusPatience.forget(dirname(dir),record.routeId);
+      routes.push(view(record,current,extra));
+      continue;
+    }
+    const answer=!['usable','unverified'].includes(current.state)?null:await whileEligible(home,record,async()=>{
+      const present=await load(dir,record.routeId);
+      const eligible=present?.state==='usable' && record.origin!==null &&
+        present.generation===record.generation && present.origin===record.origin &&
+        present.target===record.target && present.owner===record.owner &&
+        present.consentReview?.consentFactsDigest===record.consentReview?.consentFactsDigest &&
+        isDeepStrictEqual(present.receipt,record.receipt) && !present.consentChange && !present.cleanupDebt &&
+        current.binding?.target?.known===true && current.binding.target.value===record.target &&
+        check!=='another program is listening';
+      return statusPatience.answer({home:dirname(dir),routeId:record.routeId,generation:record.generation,
+        origin:record.origin,target:record.target,owner:record.owner,consentDigest:record.consentReview?.consentFactsDigest},
+        current,eligible);
+    });
+    // No fence (a busy lock, a route that is paused or ending): the strict answer stands, and nothing stays in memory.
+    if(!answer)statusPatience.forget(dirname(dir),record.routeId);
+    routes.push(view(record,answer??current,extra));
   }
   return { schemaVersion: 1, routes, stoppedRoutes };
 }
