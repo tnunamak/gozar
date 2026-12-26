@@ -4,8 +4,9 @@ import { mkdtemp, mkdir, rm, writeFile, readdir, readFile, open, unlink } from '
 import { link as linkCallback } from 'node:fs';
 import { promisify } from 'node:util';
 import { spawn } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { acquireProcessLock, withProcessLock } from '../../packages/gozar-node/process-lock.mjs';
@@ -26,6 +27,25 @@ async function scratch(t) {
   const directory = await mkdtemp(join(base, 'gozar-lock-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
+}
+
+// Wait for the other process's candidate without relying on a particular scheduling order.
+async function waitForChildCandidate(path, child, timeoutMs = 20_000) {
+  const end=Date.now()+timeoutMs;
+  while (true) {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error('the other process exited before it came to the lock');
+    for (const name of await readdir(dirname(path))) {
+      if (!name.startsWith(`${basename(path)}.cand-`)) continue;
+      let text;
+      try { text=await readFile(join(dirname(path),name),'utf8'); }
+      catch (error) { if (error.code==='ENOENT') continue; throw error; }
+      let candidate;
+      try { candidate=JSON.parse(text); } catch (error) { if (error instanceof SyntaxError) continue; throw error; }
+      if (candidate?.pid===child.pid) return;
+    }
+    assert.ok(Date.now()<end,'the other process never came to the lock');
+    await sleep(5);
+  }
 }
 
 // A holder in its own process, so SIGKILL really is a crash.
@@ -219,13 +239,7 @@ test('a long queue in this process still lets another process take its turn', as
   t.after(async () => { child.kill('SIGKILL'); await exited; });
   const otherHeld = new Promise(resolve => child.stdout.once('data', () => { order.push('other'); resolve(); }));
   // Its candidate file stands beside the lock for as long as it waits.
-  const otherWaits = async () => {
-    for (const name of await readdir(join(path, '..'))) {
-      if (name.startsWith('m.lock.cand-') && JSON.parse(await readFile(join(path, '..', name), 'utf8').catch(() => '') || '{}').pid === child.pid) return true;
-    }
-    return false;
-  };
-  for (const end = Date.now() + 20_000; !await otherWaits(); await sleep(5)) assert.ok(Date.now() < end, 'the other process never came to the lock');
+  await waitForChildCandidate(path, child);
   await release();
   await otherHeld;
   assert.deepEqual(order, ['other'], 'the queue here kept the file lock from the other process');
@@ -305,4 +319,43 @@ test('an abort while the lock file is being taken leaves the lock free', async t
   };
   await assert.rejects(acquireProcessLock(path, { waitMs: 10_000, files, signal: controller.signal }), { name: 'AbortError' });
   await (await acquireProcessLock(path, { waitMs: 0 }))();
+});
+
+
+test('a promoted caller past its deadline is refused and the next caller gets its turn', async t => {
+  const path = join(await scratch(t), 'expired.lock');
+  let now=Date.now(); t.mock.method(Date, 'now', ()=>now);
+  const release=await acquireProcessLock(path,{waitMs:0});
+  let joined=callersQueued(path);
+  const expired=acquireProcessLock(path,{waitMs:1000});
+  const checked=expired.then(async release=>{await release();return 'gave lock';},error=>error.code);
+  await joined;
+  joined=callersQueued(path);
+  const next=acquireProcessLock(path,{waitMs:10000}); await joined;
+  now+=2000; await release();
+  const outcome=await checked;
+  await (await next)();
+  assert.equal(outcome,'busy');
+});
+
+test('a caller that expires during identity lookup leaves no abort listener',async t=>{
+  const path=join(await scratch(t),'expired-signal.lock'), self=await processIdentity(process.pid);
+  let now=Date.now(); t.mock.method(Date,'now',()=>now);
+  const release=await acquireProcessLock(path,{waitMs:0});
+  const controller=new AbortController();
+  await assert.rejects(acquireProcessLock(path,{waitMs:1000,signal:controller.signal,identity:async()=>{now+=2000;return self;}}),{code:'busy'});
+  const listeners=getEventListeners(controller.signal,'abort').length;
+  await release();
+  assert.equal(listeners,0);
+});
+
+test('candidate polling tolerates a half-written file and stops when its child has ended',async t=>{
+  const path=join(await scratch(t),'partial.lock'),file=path+'.cand-fixture';
+  const child={pid:123456,exitCode:null,signalCode:null};
+  await writeFile(file,'{"pid":');
+  const waiting=waitForChildCandidate(path,child,200);
+  const written=sleep(20).then(()=>writeFile(file,JSON.stringify({pid:child.pid})));
+  await Promise.all([waiting,written]);
+  await unlink(file);child.exitCode=1;
+  await assert.rejects(waitForChildCandidate(path,child,200),/other process exited before/);
 });

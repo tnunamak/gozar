@@ -123,10 +123,10 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
         if (left <= 0) return giveUp(busy('Lock is held by a running process'));
         waiter.timer = setTimeout(watchLimit, left < longestTimer ? left : longestTimer);
       };
-      watchLimit();
       signal?.addEventListener('abort', waiter.onAbort, { once: true });
       queue.waiters.push(waiter);
-      queuedHere.publish({ path });
+      watchLimit();
+      if (!waiter.settled) queuedHere.publish({ path });
     });
     promoted = true; // this caller is the active one now, even if it then gives up or fails
   } else queue.active = true;
@@ -134,6 +134,9 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
   const queued = queue.waiters.length > 0 || promoted;
   try {
     if (signal?.aborted) throw signal.reason;
+    // A queued caller may be promoted after its timer's deadline but before the timer runs.
+    // Only an immediate, unqueued caller retains the single zero-wait try.
+    if (promoted && deadline <= Date.now()) throw busy('Lock is held by a running process');
     release = await acquireFileLock(path, { deadline, identity, files, self, signal, queued });
     // An abort while the file was being taken: the caller has stopped waiting, so let it go again.
     if (signal?.aborted) { await release(); throw signal.reason; }
