@@ -568,6 +568,46 @@ test('a second forward.start on one home, while the first holds the route: refus
   assert.ok(w.quiet(), 'the second start did not leave a route behind');
 });
 
+// The saved approval is for the way, not for the computer's name. So a rename must not hide that somebody closed the address.
+const LASTING = { way: 'tailscale-funnel:durable' };
+const [FIRST_NAME, OTHER_NAME] = ['fixture.node.invalid', 'other.node.invalid'];
+const renamed = name => { tailnetNode.Self.DNSName = `${name}.`; if (tailnetNode.CertDomains) tailnetNode.CertDomains = [name]; };
+const openToAll = w => Object.keys(w.tailnet.config.AllowFunnel ?? {});
+const cleared = w => { w.tailnet.config = {}; w.tailnet.version++; };
+const nextAnswer = route => untilSnapshot(route, snapshot => snapshot.step !== null || snapshot.status === 'on');
+for (const [label, { act, asks }] of Object.entries({
+  'closed under the new name': { asks: true, act: async w => { renamed(OTHER_NAME); cleared(w); } },
+  'started under the new name, renamed back, then closed': { asks: true, act: async w => {
+    renamed(OTHER_NAME);
+    const between = w.start(w.forward(), LASTING);
+    on(await nextAnswer(between));
+    await between.release({ deadlineMs: 2000 });
+    renamed(FIRST_NAME); cleared(w);
+  } },
+  'closed by nobody': { asks: false, act: async () => { renamed(OTHER_NAME); } },
+})) test(`a computer that was renamed while the app was away: ${label}`, async t => {
+  t.after(() => renamed(FIRST_NAME));
+  const w = await world(t), first = w.start(w.forward(), LASTING);
+  on((await drive(first)).final);
+  await first.release({ deadlineMs: 0 }).catch(() => {});
+  assert.equal(openToAll(w).length, 1, 'the address stands without the app');
+  await act(w);
+  const next = await nextAnswer(w.start(w.forward(), LASTING));
+  if (!asks) { on(next); assert.deepEqual(openToAll(w).map(at => at.split(':')[0]), [OTHER_NAME], 'it moved, and nothing is left under the old name'); return; }
+  assert.equal(next.step?.reason, 'approval-ended', JSON.stringify(next));
+  assert.deepEqual(openToAll(w), [], 'nothing is open before the answer');
+});
+
+test('a computer that is renamed while the app runs: when somebody closes the address then, the app asks', async t => {
+  t.after(() => renamed(FIRST_NAME));
+  const w = await world(t), route = w.start(w.forward(), LASTING);
+  on((await drive(route)).final);
+  renamed(OTHER_NAME); cleared(w);
+  const next = await untilSnapshot(route, snapshot => snapshot.step !== null);
+  assert.equal(next.step.reason, 'approval-ended', JSON.stringify(next));
+  assert.deepEqual(openToAll(w), []);
+});
+
 test('settle while a live process manages the app is refused with busy, and the route stays on', async t => {
   const w = await world(t);
   const route = w.start(w.forward(), { way: 'tailscale-funnel:durable' });

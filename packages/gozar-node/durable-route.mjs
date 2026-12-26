@@ -487,21 +487,25 @@ function matchesEmptyIntent(record, facet, observed, current) {
 
 // --- Who closed the address? Every entrance asks here ---
 //
-// In these states our rule may stand: from the note that it is going to be written until it was seen gone. In the other states it does
-// not: `suspended` was seen gone, `lost` was seen gone or never written, and `handing-back` belongs to its next owner.
-const mayStandStates = ['creating', 'usable', 'unverified', 'uncertain', 'suspending', 'releasing'];
+// In these states our rule may stand: from the note that it is going to be written until it was seen gone. `address_changed` too: the
+// computer has another name now, and our rule may stand under the old one. In the other states it does not stand: `suspended` was seen
+// gone, `lost` was seen gone or never written, and `handing-back` belongs to its next owner.
+const mayStandStates = ['creating', 'usable', 'unverified', 'uncertain', 'suspending', 'releasing', 'address_changed'];
 const mayStand = record => mayStandStates.includes(record.state);
 // Our rule may stand, a look succeeded, and the rule is not there: then somebody outside ended or changed the address. After a kill
 // between a write of ours and its note it may have been us. Nobody can tell, so that counts as outside too and costs one new
 // approval. Only the exact rule or a receipt proves that an entry is ours. A private address that is gone was ended by nobody.
+// The look is at the name that the rule was written under, whatever the computer's name is now.
 function endedOutside(record, facet, observed) {
   const pin = record.receipt ?? record.intent;
-  if (!pin || !mayStand(record) || observed.identity !== pin.dnsName) return false;
-  const current = ownAt(facet, observed.snapshot, pin.port);
+  if (!pin || !mayStand(record)) return false;
+  const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
   if (isDeepStrictEqual(current, pin.rule)) return false;
   if (current !== null && sameEntry(facet, current, pin.rule)) return Boolean(record.receipt);
   return facet.isPublic?.(pin.rule) === true;
 }
+// Under another name the address can't come back, whoever closed it. A start and a pause say that. The removal tells who closed it.
+const renamed = (record, observed) => (record.receipt ?? record.intent)?.dnsName !== observed.identity;
 // An entry like ours stands although our record says that ours is gone. It is not ours, and the address is not closed.
 function standsForeign(record, facet, observed) {
   const pin = record.receipt ?? record.intent;
@@ -672,10 +676,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
   });
   if (!written) {
     await settle();
-    if (decision.result === 'address_changed') {
-      if (!firstAllocation) await save(dir, { ...record, state: 'address_changed' });
-      throw refuse('address_changed', 'Provider would publish a different origin; nothing was changed');
-    }
+    if (decision.result === 'address_changed') throw refuse('address_changed', 'Provider would publish a different origin; nothing was changed');
     if (decision.result === 'stale') throw refuse('claim_mismatch', 'The provider changed since the user approved this route; nothing was changed. Ask the user again.');
     throw refuse('port_occupied', firstAllocation ? 'Every candidate HTTPS port is occupied or not permitted; existing rules were left untouched'
       : 'The pinned port is occupied by another rule; it was left untouched');
@@ -847,7 +848,7 @@ export async function ensureRoute(request, deps) {
       if (tombstone && grant) await renew();
       else if (mayStand(record)) {
         const seen = await entry.facet.observe(ctx);
-        if (endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
+        if (!renamed(record, seen) && endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
         if (record.state === 'uncertain' && !record.receipt) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
         record = await settled(dir, record, entry.facet, seen);
       }
@@ -886,7 +887,8 @@ export async function ensureRoute(request, deps) {
         return finish(published.record, published.verification);
       }
       if (!['lost', 'suspended'].includes(current.state)) {
-        await save(dir, { ...record, state: current.state, cleanupDebt: current.cleanupDebt ?? null });
+        // A record that says that nothing of ours stands keeps saying so.
+        if (mayStand(record)) await save(dir, { ...record, state: current.state, cleanupDebt: current.cleanupDebt ?? null });
         throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
       }
       // From here on the address is opened again: the only place that does it. What the looks above saw doesn't count, for somebody can
@@ -960,12 +962,12 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   const entry = adapters.find(item => item.id === record.adapterId && item.durable);
   if (!entry) return keep('adapter-unavailable');
   const facet = entry.durable;
-  // Seen gone, or never written: whatever is there now is not ours to remove. `address_changed` says neither, so that one looks.
+  // Seen gone, or never written: whatever is there now is not ours to remove.
   if (gone) return complete(false);
   let sent = false;
   const { decision, written } = await compareAndSet(facet, ctx, async observed => {
     sent = false;
-    if (suspend && observed.identity !== pin.dnsName) return { result: 'address_changed' };
+    if (suspend && !ended && observed.identity !== pin.dnsName) return { result: 'address_changed' };
     if ((suspend || keepIfEnded) && !ended && stood && endedOutside(record, facet, observed)) return { result: 'ended' };
     // Read at the identity the rule was written under, not the provider's current one: after a rename the
     // receipted rule may still sit under the old identity, and an equal rule under the new one is not ours.
@@ -1017,7 +1019,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     const { facet } = durableEntry(adapters, record.adapterId);
     const observed = await facet.observe(ctx);
     // Ended by somebody else: it is closed as in a pause, and only a new approval opens it again.
-    if (mayStand(record) && (reason === 'ended-outside' || endedOutside(record, facet, observed)))
+    if (mayStand(record) && (reason === 'ended-outside' || (!renamed(record, observed) && endedOutside(record, facet, observed))))
       return { schemaVersion: 1, route: view(await endRoute(dir, record, adapters, ctx)) };
     if (record.state === 'uncertain') record = await settled(dir, record, facet, observed);
     const current = await reconcile(record, facet, observed, { verify: false });
@@ -1167,7 +1169,8 @@ export async function adoptRoute(request, deps) {
   if (migrationRef !== undefined && typeof migrationRef !== 'string') throw refuse('invalid_input', 'migrationRef must be a string');
   const adapters = await durableAdapters(deps), ctx = durableContext(home,owner);
   return reserved(home, async dir => {
-    const tombstone = await stopped(dir, routeId);
+    const tombstone = await stopReason(dir, routeId);
+    if (tombstone === 'ended-outside' && !reconsent) throw endedRefusal(routeId);
     if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; it cannot be adopted until the user approves again (reconsent: true with a fresh approval) or runs `gozar allow --route ' + routeId + '`');
     const existing = await load(dir, routeId);
     if (existing?.state === 'handing-back') throw refuse('handing_back', 'This route is being handed back; confirm or cancel the hand-back first');

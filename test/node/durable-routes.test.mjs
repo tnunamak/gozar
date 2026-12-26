@@ -28,7 +28,7 @@ const here = path => fileURLToPath(new URL(path, import.meta.url));
 const cli = here('../../bin/gozar.mjs'), runner = here('./durable-runner.mjs'), network = here('./durable-network.mjs');
 const packageUrl = name => here(`../../packages/gozar-node/${name}`);
 const requirements = { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'stable', setup: 'none', protocols: [] };
-const dnsName = 'node.tailnet.test';
+const dnsName = 'node.tailnet.test', secondName = 'second.tailnet.test';
 const listen = (server, port = 0) => new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
 const close = server => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); };
 let root, certificate, helper;
@@ -69,7 +69,7 @@ try {
 }
 `);
   await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', certificate.key, '-out', certificate.cert,
-    '-days', '1', '-subj', `/CN=${dnsName}`, '-addext', `subjectAltName=DNS:${dnsName}`]);
+    '-days', '1', '-subj', `/CN=${dnsName}`, '-addext', `subjectAltName=DNS:${dnsName},DNS:${secondName}`]);
 });
 after(() => rm(root, { recursive: true, force: true }));
 
@@ -99,7 +99,7 @@ async function world(t, provider = {}) {
       req.pipe(upstream);
     });
     await listen(ingress); t.after(() => close(ingress));
-    routes[`${dnsName}:${port}`] = ingress.address().port;
+    for (const name of [dnsName, secondName]) routes[`${name}:${port}`] = ingress.address().port;
   }
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GOZAR_TAILSCALED_SOCKET: socket, GOZAR_HOME: home,
     NODE_EXTRA_CA_CERTS: certificate.cert, GOZAR_TEST_NETWORK: JSON.stringify(routes) };
@@ -1799,6 +1799,156 @@ test('who closed it: an app with an approval of its own is told before anything 
   await own.ensure(at8443, { adapterId: 'tailscale-private' });
   clearProvider(own);
   assert.equal((await own.run('release', keep)).result?.removed, true, 'a private address asks nobody');
+});
+
+// The rule stays under the computer's old name, so there is where the look has to be.
+const rename = to => state => { state.dnsName = to; };
+const closings = { cleared: state => { state.config = {}; }, 'made private': ({ config }) => { delete config.AllowFunnel; }, 'taken by another program': foreignRule(8443, 'http://127.0.0.1:9') };
+for (const [how, closing] of Object.entries(closings)) test(`who closed it: an app with an approval of its own is told that the address was closed, also when the computer has another name: ${how}`, async t => {
+  const orders = {
+    'renamed, then closed': async w => { w.edit(rename(secondName)); w.edit(closing); },
+    'closed, then renamed': async w => { w.edit(closing); w.edit(rename(secondName)); },
+    'renamed, seen by a start, then closed': async w => { w.edit(rename(secondName)); assert.equal((await again(w)).error?.code, 'address_changed'); w.edit(closing); },
+    'renamed, seen by a start, renamed back, then closed': async w => { w.edit(rename(secondName)); await again(w); w.edit(rename(dnsName)); w.edit(closing); },
+    'closed, renamed, seen by a start': async w => { w.edit(closing); w.edit(rename(secondName)); assert.equal((await again(w)).error?.code, 'address_changed'); },
+  };
+  await Promise.all(Object.entries(orders).map(async ([label, order]) => {
+    const w = await world(t);
+    await w.ensure(at8443);
+    await order(w);
+    for (let round = 0; round < 2; round++) {
+      const told = await w.run('release', { routeId: 'coordinator', keepIfEnded: true });
+      assert.equal(told.error?.reason, 'ended-outside', `${label}: ${JSON.stringify(told)}`);
+    }
+    assert.equal(forwardTarget(w.state.config, dnsName, 8443) === `http://${w.target}`, false, `${label}: nothing of ours is left`);
+    assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true, label);
+  }));
+});
+
+test('who closed it: a computer with another name is not a question: a standing address is removed, and one that Gozar paused stays paused', async t => {
+  const standing = await world(t);
+  await standing.ensure(at8443);
+  standing.edit(rename(secondName));
+  assert.equal((await again(standing)).error?.code, 'address_changed');
+  assert.equal((await standing.run('release', { routeId: 'coordinator', keepIfEnded: true })).result?.providerRemoved, true);
+  assert.deepEqual(standing.state.config, {});
+  for (const back of [true, false]) {
+    const w = await world(t);
+    await w.ensure(at8443); await suspend(w);
+    w.edit(rename(secondName));
+    assert.equal((await again(w)).error?.code, 'address_changed');
+    assert.equal((await w.run('status', {})).result.routes[0].state, 'address_changed');
+    assert.equal((await w.record()).state, 'suspended', 'the record still says that Gozar took the rule down');
+    if (back) { w.edit(rename(dnsName)); assert.equal((await again(w)).result?.route.state, 'usable', 'the old name is back, and so is the address'); }
+    else assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).result?.removed, true, 'nobody closed it');
+  }
+});
+
+// A walk by a fixed seed: starts, pauses, presses, closings and renames in any order, with kills, lost replies, refusals, closings and
+// renames in the middle of a call. The ledger knows what the person did and what stands, and nothing of Gozar. Two kinds of app: one that
+// calls ensureRoute on every start, and one that keeps an approval of its own and makes a new route on every start, as `forward` does.
+// GOZAR_WALK_SEED and GOZAR_WALK_WORLDS walk elsewhere and longer.
+for (const kind of ['direct', 'own approval']) test(`who closed it: a walk through starts, closings, kills and renames never opens an address against the person, and asks nobody without a reason: ${kind}`, async t => {
+  const seed = Number(process.env.GOZAR_WALK_SEED ?? 1), worlds = Number(process.env.GOZAR_WALK_WORLDS ?? 2), lanes = 6, steps = 14;
+  const stats = { starts: 0, closings: 0, inside: 0, renames: 0, asked: 0 };
+  let failed = null;
+  const lane = async id => {
+    let n = seed * 1000 + id;
+    const random = () => (n = (n * 1103515245 + 12345) % 2147483648) / 2147483648, pick = list => list[Math.floor(random() * list.length)];
+    for (let round = 0; round < worlds && !failed; round++) {
+      const w = await world(t), s = w.state, log = [], route = { routeId: 'coordinator' };
+      const open = () => [dnsName, secondName].some(name => forwardTarget(s.config, name, 8443, { publicVantage: true }) === `http://${w.target}`);
+      // doubt: one question more is allowed after a kill, after an unknown outcome, and after an approval that ensureRoute didn't take
+      // (it was given before Gozar had seen that the address was closed, or the opening failed)
+      let closed = false, doubt = false, yes = false;
+      const close = state => {
+        if (!open()) return;
+        const how = pick(['cleared', 'made private', 'taken']);
+        if (how === 'taken') { state.config = {}; (closings['taken by another program'])(state); } else closings[how](state);
+        closed = true; stats.closings++; log.push(`  [closed: ${how}]`);
+      };
+      const turn = state => { state.dnsName = state.dnsName === dnsName ? secondName : dnsName; stats.renames++; log.push(`  [renamed: ${state.dnsName}]`); };
+      const known = () => w.record().catch(() => null);
+      // forward's way: whatever it held is released first, and it opens only while its own approval holds.
+      const reopen = async pressed => {
+        if (await known()) {
+          const told = await w.run('release', { ...route, keepIfEnded: true });
+          if (told.error?.reason === 'ended-outside') {
+            if (random() < 0.2) return { told: true, crashed: 'before the approval ended' };
+            yes = false;
+            const left = await w.run('release', route);
+            if (left.result?.removed !== true) return left;
+            if (!pressed) return { told: true };
+          } else if (told.result?.removed !== true) return told;
+        }
+        if (pressed) { yes = true; closed = false; }
+        return yes ? w.ensure() : { asks: true };
+      };
+      const press = async () => {
+        if (kind !== 'direct') return reopen(true);
+        let record = await known();
+        if (record && (record.state === 'address_changed' || record.intent.dnsName !== s.dnsName)) { await w.run('release', route); record = await known(); }
+        const m = await w.mint(record ? { origin: record.origin ?? record.intent.origin } : {}).catch(error => ({ error }));
+        if (m.error) return { error: { code: m.error.code, message: m.error.message } };
+        closed = false;
+        return w.run('ensure', { ...m.query, approval: m.approval, reconsent: true });
+      };
+      await press();
+      for (let step = 0; step < steps && !failed; step++) {
+        const doing = pick(['start', 'start', 'start', 'pause', 'close', 'rename', 'press', 'tidy']);
+        const fault = ['close', 'rename', 'tidy'].includes(doing) ? 'none'
+          : pick(['none', 'none', 'kill before', 'kill after', 'close at a write', 'close after a write', 'close after a look', 'close after a look', 'rename at a write', 'rename after a write', 'rename after a look', 'refuse', 'lost reply', 'gone']);
+        if (fault === 'kill before') s.crash = 'before-apply';
+        if (fault === 'kill after') s.crash = 'after-apply';
+        const act = fault.startsWith('close') ? close : turn;
+        if (fault.endsWith('at a write')) s.beforePost = act;
+        if (fault.endsWith('after a write')) s.afterPost = act;
+        if (fault.endsWith('after a look')) s.afterGet = { left: 1 + Math.floor(random() * 5), run: act };
+        if (fault === 'refuse') s.refusePost = pick([{ status: 403, body: 'no' }, { status: 500, body: '{"error":"updating config: netMap is nil"}' }]);
+        if (fault === 'lost reply') s.dropReply = true;
+        if (fault === 'gone') s.beforePost = state => { state.failure = 'denied'; };
+        const before = closed;
+        let reply = {};
+        if (doing === 'close') w.edit(close);
+        else if (doing === 'rename') w.edit(turn);
+        else if (doing === 'tidy') w.edit(state => { if (!open()) state.config = {}; });
+        else if (doing === 'press') reply = await press();
+        else if (doing === 'pause') reply = await suspend(w);
+        else reply = kind === 'direct' ? await w.run('ensure', w.request) : await reopen(false);
+        if ((fault.startsWith('kill') && s.crash === null) || (fault === 'refuse' && s.refusePost === null) || (fault === 'lost reply' && !s.dropReply) || (fault === 'gone' && s.failure)) doubt = true;
+        Object.assign(s, { crash: null, beforePost: null, afterPost: null, afterGet: null, refusePost: null, dropReply: false, failure: null });
+        const asked = reply.told === true || reply.error?.reason === 'ended-outside';
+        log.push(`${doing}, ${fault} -> ${reply.result?.route?.state ?? JSON.stringify(reply.error?.code ?? reply)}, record ${(await known())?.state}, open ${open()}, closed ${closed}`);
+        const story = `seed ${seed}, lane ${id}, world ${round}\n${log.join('\n')}`;
+        if (closed && !before && doing !== 'close') stats.inside++;
+        if (doing === 'start') {
+          stats.starts++;
+          if (asked) stats.asked++;
+          assert.ok(!asked || closed || doubt, `asked without a reason: ${story}`);
+        }
+        assert.ok(!(closed && open()), `opened against the person: ${story}`);
+        if (reply.result?.route?.state === 'usable') doubt = false;
+        else if (doing === 'press' && kind === 'direct') doubt = true;
+      }
+    }
+  };
+  // Every lane ends before the test does, also when one of them fails.
+  await Promise.all(Array.from({ length: lanes }, (_, index) => lane(index + 1).catch(error => { failed ??= error; })));
+  if (failed) throw failed;
+  t.diagnostic(JSON.stringify(stats));
+  for (const [what, count] of Object.entries(stats)) assert.ok(count >= worlds, `the walk gets to ${what}: ${JSON.stringify(stats)}`);
+});
+
+test('who closed it: adoption says who closed the address before it', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(state => { state.config = {}; });
+  assert.equal((await again(w)).error?.reason, 'ended-outside');
+  assert.equal((await w.adopt()).error?.reason, 'ended-outside');
+  await w.run('stop', { routeId: 'coordinator' });
+  const stopped = await w.adopt();
+  assert.equal(stopped.error?.code, 'stopped_by_user');
+  assert.equal(stopped.error.reason, undefined);
 });
 
 test('who closed it: the note of a route that is gone stops nothing', async t => {
