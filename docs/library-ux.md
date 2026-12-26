@@ -213,8 +213,9 @@ before the proof runs out it checks the route again through its address. A provi
 keeps running; the address then fails that check. For a session or attached route, a check that got no
 usable answer (a time-out, a broken connection, an error page of the relay) does not take the address away yet: Gozar looks
 again after 1, 2 and 4 seconds, and withdraws the address when all of these fail, about 22 seconds after the first failure
-at the latest. When something other than the app answers, it is withdrawn at once. The route is `down` when its address is
-withdrawn. A lasting (durable) route is `down` from its first failed check. Gozar records `down.cause: 'provider'` when the first outage observation is a typed
+at the latest. When something other than the app answers, it is withdrawn at once, unless that answer is a 429, 502, 503 or 504,
+which looks like the relay's own. `cloudflare-named` instead repeats its own check for up to 120 seconds. Settings that cannot be read
+on this computer for a moment count as a check without an answer. The route is `down` when its address is withdrawn. A lasting (durable) route is `down` from its first failed check. Gozar records `down.cause: 'provider'` when the first outage observation is a typed
 `unverified` route status, unless it already has a specific cause such as a network outage.
 A failed check or ended watch without that status can leave the cause `'unknown'`; a later
 observation doesn't rewrite the first cause. After two failed proof checks Gozar normally

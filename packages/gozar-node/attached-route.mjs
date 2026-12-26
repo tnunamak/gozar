@@ -1114,7 +1114,7 @@ export async function runAttachedController(directory, runtime = {}) {
     if(resolverLost){lease.state='unverified';return false;}
     let current;
     try { current=await currentConsent(); }
-    catch (error) { if(!consentObservationCurrent(observed))return false;await withdrawInvalidObservation();throw error; }
+    catch (error) { if(!consentObservationCurrent(observed))return false;if(!settingsUnreadable(error))await withdrawInvalidObservation();throw error; }
     if(!commitConsentEvidence(observed,current))return false;
     current=current?.review;
     if(current&&current.consentFactsDigest!==lease.approvedReview.consentFactsDigest){
@@ -1183,6 +1183,13 @@ export async function runAttachedController(directory, runtime = {}) {
       reply.attemptId === attempt.id;
   };
 
+  // The saved provider settings could not be read just now: a full disk, a busy lock, a locked password store. Nothing that the person
+  // approved has changed, so this asks for no new approval. It counts as a check without an answer (proof-patience.mjs): the address stays
+  // for the few quick looks that follow, is withdrawn when they fail too, and comes back by itself.
+  const settingsUnreadable=error=>{
+    if(!['secret_backend_unavailable','secret_backend_locked'].includes(error?.code))return false;
+    error.proofReason??='SETTINGS_UNREADABLE';return true;
+  };
   async function withdrawInvalidObservation(){
     lease.state='unverified';lease.consentChange={reason:'runtime-observation-invalid',
       oldDigest:lease.approvedReview?.consentFactsDigest??'',newDigest:'',
@@ -1203,6 +1210,7 @@ export async function runAttachedController(directory, runtime = {}) {
         ...(!staged?{facts:[...new Map([...(adapter.definition.facts??[]),...(facts.facts??[]),...(lease.proof?.facts??[])].map(f=>[f.id,f])).values()]}:{})});
     } catch (error) {
       if(!consentObservationCurrent(observed))return;
+      if(settingsUnreadable(error))throw error;
       // Keep the last valid disclosures as history, but withdraw authority before refusing the observation.
       await withdrawInvalidObservation();throw error;
     }
@@ -1231,9 +1239,6 @@ export async function runAttachedController(directory, runtime = {}) {
     if (!receipt || resourceRemoval || releasing || ownerLost || !initialSettled || failure || lease.cleanup.state==='confirmed') return;
     // Without the host resolver, retain a withdrawn recovery view instead of asking for fresh authority.
     if (resolverLost) { lease.state='unverified'; await save(); return; }
-    await refreshRuntimeFacts();
-    if(!await enforceConsent())return;
-    if (proofAuthorityLost() || (proofSession && !proofSession.refresh)) return;
     const before=lease.proofFailure, began=now();
     // The evidence the published address stands on. A failed check that leaves the address in doubt puts it back.
     const held={proof:lease.proof,proofSubject:lease.proofSubject,facts:lease.facts};
@@ -1246,6 +1251,17 @@ export async function runAttachedController(directory, runtime = {}) {
       if(held.proof&&!(Date.parse(held.proof.validUntil)>=until))lease.proof={...held.proof,validUntil:new Date(until).toISOString()};
       return true;
     };
+    try {
+      await refreshRuntimeFacts();
+      if(!await enforceConsent())return;
+    } catch (error) {
+      if(proofAuthorityLost())return;
+      if(!settingsUnreadable(error))throw error;
+      lease.proofFailure=failedProof(error,{progress:{step:'check'},elapsedMs:now()-began});
+      if(!keepAddress())lease.state='unverified';
+      await save();return;
+    }
+    if (proofAuthorityLost() || (proofSession && !proofSession.refresh)) return;
     try {
       const epoch=clock.resumes;
       attempt={id:randomUUID(),nonce:randomBytes(32).toString('hex'),deadlineMs:session?Math.min(bootstrap.expiresAtMs,now()+120000):now()+120000,signal:proofAbort.signal};

@@ -308,7 +308,8 @@ export type RouteView = {
      * Why the last proof of a session or attached route did not pass; for people and logs. Beside status 'verified' the address is in
      * doubt: a re-check got no usable answer, the address stays published on its last proof, and Gozar is looking again. It is
      * withdrawn about 22 s after the first such failure at the latest (`validUntil` ends just after that), or at once when something
-     * other than this app answers.
+     * other than this app answers. A 429, 502, 503 or 504 counts as no usable answer, and so do settings that cannot be read on this
+     * computer just now (`SETTINGS_UNREADABLE`).
      */
     failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };

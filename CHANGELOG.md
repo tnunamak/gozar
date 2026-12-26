@@ -1,10 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.7.5
 
 ### Fixed
 
+- **A full disk or a busy moment on your own computer no longer takes an address away until you approve it again.** Before each check of an address Gozar reads the saved provider settings. When that read failed, Gozar treated it like a change of what you had approved. It now counts as a check without an answer: the address stays while Gozar looks again after 1, 2 and 4 seconds, is withdrawn when these looks fail too, and comes back by itself once the settings can be read. `verification.failure` then gives the reason `SETTINGS_UNREADABLE`. A real change of what you approved still withdraws the address and asks again.
+- **Settings that another process is using for a while no longer end the route's connection to the app.** A read that waited longer than 10 seconds closed that connection, and with it the address, for good.
+- **The list of addresses shows the open one.** `listRoutes` could show a closed address instead of an open one with the same name, after a pause and resume or a plain close and reopen.
+- **The reason for a failed address check is the clearest one.** When two name lookups failed in different ways, the reason shown depended on which failed first. A damaged answer of the name server is now called that, and a check that you stopped is shown as stopped.
 - **A new name from tunnl.gg is noticed.** A relay can give an open connection a new address. Gozar then ends the route, because the approval was for the old one. With tunnl.gg it missed the announcement, which comes as JSON, and kept the old address until its next check failed. localhost.run was not affected.
+- **An address that nothing happens to no longer keeps the disk busy.** Each look at a route's configuration saved the whole state file again and waited for the disk twice, also when nothing had changed. It is now saved when it changes, and once by each process that uses it, so that what a process relies on survives a power cut.
+
+### Corrected notes for 0.7.4
+
+- An address where something other than the app answers is not in every case withdrawn at once. If that other app hangs, or answers 429, 502, 503 or 504, it looks like no answer, and can be reached until the fourth failed look or about 22 seconds after the first.
+- `cloudflare-named` does not follow the rule of four looks. Its own check repeats for up to 120 seconds before it counts as failed.
+- The 5 seconds of a check do not include the time to read the settings and the provider's facts before it.
 
 ## 0.7.4
 
