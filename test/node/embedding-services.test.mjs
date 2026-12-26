@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,stat,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createEmbeddingServices} from '../../packages/gozar-node/embedding-services.mjs';
@@ -110,5 +110,25 @@ test('approved draft clear releases the reference only after commit; applied use
  const request={...r,draftId:d.draftId,inputId:'key',expectedConfigurationRevision:d.configuration.revision,approval:{kind:'setup',digest:action.digest,disclosureRevision:action.disclosure.revision}};
  const adapter={id:'p',definition:{capabilities:{}},detect:async()=>({state:'ready',facts:{}}),properties:()=>({}),setupActions:()=>[]};const next=await clearConfigurationInput(request,{embeddingServices:s,adapters:[adapter],readContext:{configuration:async()=>null}});
  await assert.rejects(s.discardSecret({home,handle:'h'}),code('secret_in_use'));assert.equal((await s.resolveConfiguration(r)).key,'secret');await s.commitConfigurationDraft({...r,draftId:d.draftId,expectedConfigurationRevision:next.revision});assert.equal((await s.discardSecret({home,handle:'h'})).discarded,true);assert.equal(deleted,1);
+ }finally{await rm(home,{recursive:true,force:true});}
+});
+test('a look that changes nothing leaves the saved state alone; each change, and the first look of a process, is written',async()=>{
+ const home=await mkdtemp(join(tmpdir(),'embedding-quiet-')),file=join(home,'embedding-state.json'),request={home,providerId:'opaque'};
+ const written=async()=>(await stat(file,{bigint:true})).ino+' '+(await stat(file,{bigint:true})).mtimeNs;
+ // The other one stands for another process: it has its own memory of what it saved.
+ const {createEmbeddingServices:other}=await import('../../packages/gozar-node/embedding-services.mjs?another-process');
+ try{
+  const s=createEmbeddingServices({registryId:'fixture'}),first=await s.readConfiguration(request),after=await written();
+  for(let n=0;n<3;n++){assert.deepEqual(await s.readConfiguration(request),first);await s.resolveIdentity({home});}
+  assert.equal(await written(),after,'no write without a change');
+  const use={...request,revision:first.revision,handle:'route'};
+  await s.registerConfigurationUse(use);const used=await written();assert.notEqual(used,after,'a change is written');
+  await s.registerConfigurationUse(use);assert.equal(await written(),used,'the same use again is no change');
+  const o=other({registryId:'fixture'});await o.readConfiguration(request);const own=await written();assert.notEqual(own,used,'the first look of a process makes sure that what it read is on the disk');
+  await o.readConfiguration(request);assert.equal(await written(),own);
+  // Back to what this process saved before, after another one changed it: that is a change too.
+  await o.releaseConfigurationUse(use);const released=await written();await s.registerConfigurationUse(use);assert.notEqual(await written(),released);
+  assert.equal(await s.holdsConfigurationUse(use),true);
+  await writeFile(file,'{"schemaVersion":1}');await assert.rejects(s.readConfiguration(request),code('internal_error'));
  }finally{await rm(home,{recursive:true,force:true});}
 });

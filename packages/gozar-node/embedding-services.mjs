@@ -74,6 +74,9 @@ function checkedLineage(lineage){
 }
 // Durable write of the whole state file for the transaction that owns it. Only a migration claim uses it inside a read-only transaction.
 const persisters=new WeakMap();
+// What this process itself made durable, by path. A look that changes nothing waits for no disk. Text that another process
+// left there counts only after this one has written it once: that process may have ended before its folder was synced.
+const durable=new Map();
 // `currentInputKinds(providerId)` is the host-trusted, side-effect-free answer to "which input ids may this provider's
 // current release hold, and in which role ('secret' | 'text')?". Unknown means no carry-forward: it fails closed.
 export function createEmbeddingServices({registryId,secretBackend,hostCapabilities={},identity,lineage:declaredLineage,currentInputKinds,observeEarlierSetupOperation}={}){
@@ -111,9 +114,10 @@ export function createEmbeddingServices({registryId,secretBackend,hostCapabiliti
  async function transaction(home,run,{readOnly=false,checkpointOnly=false}={}){
   home=await canonicalHome(home,true);
   return withExclusiveLock(join(home,'.embedding-lock'),async()=>{
-   let state;try{const file=await checkedFile(join(home,'embedding-state.json'),constants.O_RDONLY,'embedding state');try{state=JSON.parse(await file.readFile('utf8'));}finally{await file.close();}}catch(e){if(e.code!=='ENOENT')throw e;state={schemaVersion:1,configs:{},secrets:{},instanceId:fresh()};}
+   const path=join(home,'embedding-state.json');let state,there=null;
+   try{const file=await checkedFile(path,constants.O_RDONLY,'embedding state');try{there=await file.readFile('utf8');state=JSON.parse(there);}finally{await file.close();}}catch(e){if(e.code!=='ENOENT')throw e;state={schemaVersion:1,configs:{},secrets:{},instanceId:fresh()};}
    if(state?.schemaVersion!==1||!state.configs||!state.secrets||typeof state.instanceId!=='string')fail('internal_error');
-   const persist=()=>atomicWrite(join(home,'embedding-state.json'),state);persisters.set(state,persist);
+   const persist=async()=>{const text=JSON.stringify(state);if(text===there&&text===durable.get(path))return;await atomicWrite(path,state);there=text;durable.set(path,text);};persisters.set(state,persist);
    const checkpoint=async()=>{if(readOnly)fail('internal_error');await persist();};
    const result=await run(state,home,checkpoint);if(!readOnly&&!checkpointOnly)await checkpoint();return result;
   },{waitSeconds:30});

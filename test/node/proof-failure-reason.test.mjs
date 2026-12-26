@@ -7,7 +7,7 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import net from 'node:net';
-import { writeFile } from 'node:fs/promises';
+import { chmod, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createGozar } from '@tnunamak/gozar';
 import { createTestingGozar, fakeRegistry } from '@tnunamak/gozar/testing';
@@ -192,6 +192,38 @@ test('a re-check that fails carries the reason, and a re-check that passes drops
   await api.closeRoute({ home, handle: route.handle, mode: 'remove' });
 });
 
+test('settings that cannot be read for a moment leave the address in doubt, and never ask for a new approval', async t => {
+  const { api, home, expose } = await session(t, 'ok');
+  const route = await expose(), status = () => api.routeStatus({ home, handle: route.handle });
+  const settings = `${home}/embedding-state.json`;
+  await chmod(settings, 0o666); // Gozar refuses to read it like this
+  const first = await status();
+  assert.deepEqual([first.state, first.published, first.verification.failure?.reason, first.consentChange], ['usable', route.published, 'SETTINGS_UNREADABLE', undefined]);
+  // It stays unreadable: withdrawn after the quick looks, still without a question to the person.
+  let gone;
+  for (const end = Date.now() + 40_000; ;) { gone = await status(); if (gone.published === null) break; assert.ok(Date.now() < end, 'withdrawn at last'); await new Promise(resolve => setTimeout(resolve, 200)); }
+  assert.deepEqual([gone.state, gone.verification.failure?.reason, gone.consentChange], ['unverified', 'SETTINGS_UNREADABLE', undefined]);
+  await chmod(settings, 0o600);
+  const back = await status();
+  assert.deepEqual([back.state, back.published, back.verification.failure, back.consentChange], ['usable', route.published, undefined, undefined]);
+  await api.closeRoute({ home, handle: route.handle, mode: 'remove' });
+});
+
+test('a consent review during the doubt withdraws the address until it is approved', async t => {
+  const { api, home, relay, expose } = await session(t, 'ok');
+  const route = await expose(), at = { home, handle: route.handle };
+  relay.mode = 'bad gateway';
+  assert.equal((await api.routeStatus(at)).published, route.published, 'in doubt');
+  const review = await api.reviewRouteConsent(at);
+  relay.mode = 'ok';
+  await new Promise(resolve => setTimeout(resolve, 2_500)); // longer than the first planned look
+  const waiting = await api.routeStatus(at);
+  assert.deepEqual([waiting.published, waiting.consentChange?.reason], [null, 'review-requested']);
+  const again = await api.approveRouteConsent({ ...at, approvalToken: review.approvalToken, consentFactsDigest: review.consentFactsDigest });
+  assert.deepEqual([again.published, again.verification.failure, again.consentChange], [route.published, undefined, undefined]);
+  await api.closeRoute({ ...at, mode: 'remove' });
+});
+
 // ---- an adapter's own proof -------------------------------------------------------------------------------------------
 // The echo fixture, given a re-check whose answer the test chooses through a file beside the provider.
 const REFRESHING = `
@@ -277,6 +309,13 @@ test('a re-check that throws says what was thrown and how long it took', async t
   const { failure } = await recheck('throws');
   assert.deepEqual([failure?.step, failure?.reason], ['check', 'ECONNRESET']);
   assert.ok(failure.elapsedMs >= 50, String(failure.elapsedMs));
+});
+
+test('a connection error that is thrown while the address is published leaves it in doubt', async t => {
+  const { recheck, settled } = await refreshing(t);
+  const doubt = await recheck('throws');
+  assert.deepEqual([doubt.status, doubt.failure?.reason], ['verified', 'ECONNRESET']);
+  assert.deepEqual([(await settled('ok')).status], ['verified']);
 });
 
 test('a reason already recorded is kept when something later in the same re-check throws', async t => {

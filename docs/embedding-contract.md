@@ -176,7 +176,7 @@ ends it) is an observation, for every handle kind that carries an allocated orig
 | Handle kind | Explicit `routeStatus` | `watchRoutes` and the internal close read |
 | --- | --- | --- |
 | durable | fresh proof, acknowledgment asked inside the call | recorded state, plus the latest proof of this process for that exact generation while its own validity window lasts, then unverified |
-| attached | controller `status`: fresh verification, may release or write | authenticated controller `observe`: the last view the controller recorded; a gone controller reports the saved record |
+| attached | controller `status`: fresh verification, may release or write; while a published address is in doubt, the controller's latest view instead, because it looks again by itself | authenticated controller `observe`: the last view the controller recorded; a gone controller reports the saved record |
 | generic session | same as attached | same as attached |
 | external, owner-kept | one exact-origin proof request, no acknowledgment (the owner supplied the origin) | the same single proof request of that one handle; no other route of the home is read, proved or acknowledged |
 
@@ -446,8 +446,9 @@ export async function recoverAndClose({ api, intent, savedHandle, journal }) {
 Recovery is not recreation. An unreadable listing, missing or ambiguous match,
 or mismatched generation is a refusal, not evidence that nothing is left. Keep
 the journal until owned cleanup is confirmed. A retained route is historical;
-use `routeStatus` for fresh proof rather than advertising a cached origin or
-address. This example shows host control flow, not native provider acceptance.
+use `routeStatus` rather than advertising a cached origin or address, and read
+`verification`: with a `failure` beside `verified`, the address is in doubt and
+the proof is the last good one. This example shows host control flow, not native provider acceptance.
 
 ## Display, recovery and qualification boundaries
 

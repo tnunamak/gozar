@@ -22,7 +22,9 @@ const NO_ANSWER = new Set(['TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTE
   // never gives it to a check, so it may be someone else's app.
   'HTTP_429', 'HTTP_502', 'HTTP_503', 'HTTP_504',
   // This app answered, but its timed stream came late or was cut off.
-  'FRAMES_BUFFERED', 'STREAM_INCOMPLETE']);
+  'FRAMES_BUFFERED', 'STREAM_INCOMPLETE',
+  // The check itself could not be done or recorded on this computer: the saved settings could not be read, or the disk is full.
+  'SETTINGS_UNREADABLE', 'ENOSPC', 'EDQUOT']);
 
 /** Did this failed check leave open whether the address still leads to this app? */
 export const inconclusive = failure => failure?.step === 'name-server' ? failure.reason !== 'DNS_PRIVATE_ADDRESS' : NO_ANSWER.has(failure?.reason);

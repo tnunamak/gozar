@@ -6,6 +6,9 @@ import {canonicalHome} from './service-state.mjs';
 import {embeddingError} from './embedding-services.mjs';
 const endpointDebt=()=>Object.assign(new Error('Embedding broker endpoint cleanup remains unconfirmed'),{code:'cleanup_debt'});
 const allowed=new Set(['ping','dispatchEffect','acknowledgeOrigin','readConfiguration','resolveConfiguration','registerConfigurationUse','releaseConfigurationUse']);
+// A read of saved settings may wait its turn for longer than one request waits here (embedding-services.mjs: 30 s for the lock). It then
+// fails alone, and its late answer is dropped. Any other request without an answer means that the host is gone.
+const reads=new Set(['readConfiguration','resolveConfiguration']);
 const same=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;const left=Buffer.from(a),right=Buffer.from(b);return left.length===right.length&&timingSafeEqual(left,right);};
 export async function startEmbeddingBroker({services,home,identity,onLoss=()=>{},dispatchEffect,acknowledgeOrigin,socketDirectory}){
  home=await canonicalHome(home,true);identity??=await services.resolveIdentity({home});
@@ -63,7 +66,7 @@ export async function startEmbeddingBroker({services,home,identity,onLoss=()=>{}
     if(!notification.ok)throw notification.error;
   }};
 }
-export async function connectEmbeddingBroker({descriptor,identity,onLoss=()=>{}}){
+export async function connectEmbeddingBroker({descriptor,identity,onLoss=()=>{},requestLimitMs=10_000}){
  if(!descriptor||!identity||identity.bootId!==descriptor.bootId||identity.instanceId!==descriptor.instanceId)throw embeddingError('secret_backend_unavailable');
  let endpoint;
  try{endpoint=await resolveRuntimeSocket(descriptor,{legacyPath:descriptor.socketPath});}
@@ -76,6 +79,6 @@ export async function connectEmbeddingBroker({descriptor,identity,onLoss=()=>{}}
  await new Promise((resolve,reject)=>{socket.once('connect',resolve);socket.once('error',()=>reject(embeddingError('secret_backend_unavailable')));});
  const api={close:()=>socket.destroy()};for(const method of allowed)api[method]=args=>new Promise((resolve,reject)=>{
   if(lost){reject(embeddingError('secret_backend_unavailable'));return;}const id=++sequence;
-  const timer=setTimeout(()=>{pending.delete(id);reject(embeddingError('secret_backend_unavailable'));socket.destroy();},10000);timer.unref();pending.set(id,{resolve,reject,timer});socket.write(JSON.stringify({id,token:descriptor.token,...identity,method,args})+'\n');
+  const timer=setTimeout(()=>{pending.delete(id);reject(embeddingError('secret_backend_unavailable'));if(!reads.has(method))socket.destroy();},requestLimitMs);timer.unref();pending.set(id,{resolve,reject,timer});socket.write(JSON.stringify({id,token:descriptor.token,...identity,method,args})+'\n');
  });try{await api.ping({});}catch(e){socket.destroy();throw e;}delete api.ping;return api;
 }

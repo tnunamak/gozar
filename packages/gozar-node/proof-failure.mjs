@@ -1,6 +1,7 @@
 // Why a proof did not pass, for the person who has to find out: which step, a reason, how long it took and which limit
 // ended it. The reason is a system error's code or one of Gozar's own words for it, never a message, so it holds no path
-// of the address, no nonce and no token. It decides nothing.
+// of the address, no nonce and no token. It is made for people, but proof-patience.mjs also reads the reason: it decides whether an
+// address that fails a re-check stays published while Gozar looks again.
 const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /** A proof's own refusal, with the reason it will show. */

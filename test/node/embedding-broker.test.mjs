@@ -35,3 +35,20 @@ test('new controller registration revokes old lease before exposing a fresh boot
  try{broker=await startEmbeddingBroker({services,home,identity});const previous={...broker.descriptor};old=await connectEmbeddingBroker({descriptor:previous,identity});await broker.registerController();/* the host's own boot is admitted first; a later boot must be named and unused */const descriptor=await broker.registerController({identity:{instanceId:identity.instanceId,bootId:'second'}});assert.notEqual(descriptor.bootId,identity.bootId);assert.equal(descriptor.instanceId,identity.instanceId);await assert.rejects(old.readConfiguration({providerId:'p'}),{code:'secret_backend_unavailable'});await assert.rejects(connectEmbeddingBroker({descriptor:previous,identity}),{code:'secret_backend_unavailable'});current=await connectEmbeddingBroker({descriptor,identity:{instanceId:descriptor.instanceId,bootId:descriptor.bootId}});assert.ok((await current.readConfiguration({providerId:'p'})).revision);
  }finally{old?.close();current?.close();await broker?.close();await rm(home,{recursive:true,force:true});}
 });
+test('a settings read that waits too long fails alone; any other request without an answer ends the connection',async()=>{
+ const home=await mkdtemp(join(tmpdir(),'embed-slow-'));const identity={instanceId:'slow',bootId:'boot'};const waiting=[];let held=true,lost=0,broker,client;
+ const answer=value=>held?new Promise(resolve=>waiting.push(()=>resolve(value))):Promise.resolve(value);
+ const services={resolveIdentity:async()=>identity,readConfiguration:()=>answer({revision:'r1'}),resolveConfiguration:()=>answer({key:'v'})};
+ try{
+  broker=await startEmbeddingBroker({services,home,identity,dispatchEffect:()=>answer({ok:true})});
+  client=await connectEmbeddingBroker({descriptor:broker.descriptor,identity,onLoss:()=>{lost++;},requestLimitMs:1000});
+  await assert.rejects(client.readConfiguration({providerId:'p'}),{code:'secret_backend_unavailable'});
+  assert.equal(lost,0,'the connection to the app stays');
+  held=false;for(const go of waiting.splice(0))go();
+  assert.deepEqual(await client.readConfiguration({providerId:'p'}),{revision:'r1'});
+  assert.deepEqual(await client.resolveConfiguration({providerId:'p'}),{key:'v'},'the late answer went to nobody');
+  held=true;await assert.rejects(client.dispatchEffect({kind:'probe',operation:'detect',input:{}}),{code:'secret_backend_unavailable'});
+  for(const end=Date.now()+10000;!lost&&Date.now()<end;)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(lost,1);await assert.rejects(client.readConfiguration({providerId:'p'}),{code:'secret_backend_unavailable'});
+ }finally{for(const go of waiting)go();client?.close();await broker?.close();await rm(home,{recursive:true,force:true});}
+});
