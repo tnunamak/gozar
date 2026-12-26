@@ -240,11 +240,37 @@ test('trusted probe payload explicitly preserves LAN HTTP and HTTPS requirements
   assert.equal(payloads.length, 3);
 });
 
-test('gate close returns the first promise during and after closing', async () => {
+test('gate close returns the first promise during and after closing', { timeout: 2000 }, async () => {
   const gate = await createGate(1);
   const first = gate.close();
   assert.equal(gate.close(), first);
   await first;
   assert.equal(gate.close(), first);
   await gate.close();
+});
+
+test('gate close resolves concurrent and repeated calls with an open client connection', { timeout: 3000 }, async t => {
+  const app = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.write('still streaming');
+  });
+  app.listen(0, '127.0.0.1'); await once(app, 'listening');
+  t.after(() => { app.closeAllConnections(); app.close(); });
+  const gate = await createGate(app.address().port);
+  const visitor = http.get(gate.target, { signal: AbortSignal.timeout(2000) });
+  visitor.on('error', () => {});
+  t.after(() => { visitor.destroy(); void gate.close(); });
+  const [response] = await once(visitor, 'response');
+  response.on('error', () => {});
+  const disconnected = new Promise(resolve => response.once('close', resolve));
+  response.resume();
+  assert.equal(response.complete, false);
+
+  const first = gate.close();
+  const second = gate.close();
+  assert.equal(second, first);
+  await Promise.all([first, second, disconnected]);
+  const third = gate.close();
+  assert.equal(third, first);
+  await third;
 });
