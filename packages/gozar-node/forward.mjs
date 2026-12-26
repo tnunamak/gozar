@@ -65,6 +65,7 @@ import { consentReview, safeSetupAction } from './consent-facts.mjs';
 import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
+import { inconclusive } from './proof-patience.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
 async function systemBoot() {
@@ -98,6 +99,7 @@ const DONE_ELSEWHERE = new Set(['open-url', 'instructions']);
 const LOOK_AGAIN_MS = 2000;
 const GONE = Symbol('the step went on without an answer');
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
+const NOT_CONNECTED = 'Not reachable right now: the service that carries this address is not connected on this computer. Start it and check that you are signed in; Gozar then brings the address back.';
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.
@@ -700,6 +702,7 @@ export class ManagedRun {
     this.lastOrigin = null;      // the last announced verified origin (seeded from the record's origin)
     this.downSince = null;       // the current outage observation
     this.downCause = null;       // why it is down, for the snapshot: 'provider' when the address failed its check
+    this.waitWords = null;       // what a start that waits for its approved address tells the person, when they can help
     this.halted = null;
     this.backEvent = null;       // the latest recovery observation, for first 'back' replay
     this.changes = [];           // ordered replay buffer for the first 'change' subscriber
@@ -1025,7 +1028,9 @@ export class ManagedRun {
         // The library's own answer that cleanup is owed: it stays owed, whatever else is known about the route.
         if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' } };
         // A missing or unreadable record is never confirmed cleanup: the debt path retains the handle.
-        if (['route_not_found', 'provider_unavailable', 'busy', 'route_conflict'].includes(normalized.code))
+        // A lasting route's provider that is stopped or signed out (`setup_required`) removed nothing either: its rule may still stand.
+        if (['route_not_found', 'provider_unavailable', 'busy', 'route_conflict'].includes(normalized.code) ||
+            (handle.kind === 'durable' && normalized.code === 'setup_required'))
           return { cleanup: { state: 'unconfirmed' }, unknownRoute: normalized.code === 'route_not_found' };
         throw normalized;
       }
@@ -1410,10 +1415,12 @@ export class ManagedRun {
               if (!canWait || normalizeError(error).code !== 'provider_unavailable') throw error;
               // Unknown provider state is neither a new approval nor proof that the owned rule is gone.
               // Preserve the exact handle while waiting; stop wakes this same backoff.
+              this.waitWords = error.waitWords ?? null;
               await this.markDown('provider');
               await this.nap(this.backoff(Math.min(attempt, 30)));
             }
           }
+          this.waitWords = null;
         }
         if (recovered) return { ...recovered, reattached: true };
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
@@ -1591,9 +1598,10 @@ export class ManagedRun {
       if (['route_not_found', 'ambiguous_route', 'provider_unavailable', 'verification_failed', 'busy'].includes(normalized.code)) return null;
       throw normalized;
     }
-    // A lasting route whose provider does not answer is listed as `unknown`, with the reason; it is no error of the call.
-    if (retryUnavailable && view?.state === 'unknown' && view.verification?.failure?.reason === 'PROVIDER_UNAVAILABLE')
-      throw gozarError('provider_unavailable', 'The provider of the retained route does not answer');
+    if (retryUnavailable) {
+      const wait = this.notReadyYet(view, saved);
+      if (wait) throw wait;
+    }
     if (!this.viewQualifies(view) || view.consentFactsDigest !== saved.factsDigest) return null;
     let current;
     try { current = await this.pinnedCandidate(kind, saved.provider); }
@@ -1609,9 +1617,32 @@ export class ManagedRun {
     return { view, kind, candidate: current };
   }
 
+  /**
+   * Why a start waits for its approved lasting address, or null when waiting proves nothing. The provider does not answer or is not
+   * connected yet (listed as `unknown`, with the reason), or the exact approved rule stands and only the check through the address
+   * got no answer. A rule that is gone, changed or renamed has another state, and a wrong answer is an answer: neither is waited for.
+   */
+  notReadyYet(view, saved) {
+    const failure = view?.verification?.failure;
+    if (view?.state === 'unknown' && failure?.reason === 'PROVIDER_UNAVAILABLE')
+      return gozarError('provider_unavailable', 'The provider of the retained route does not answer');
+    // Starting, stopped and signed out look the same here. Only the person can end the last two, so the wait says what to do.
+    if (view?.state === 'unknown' && failure?.reason === 'PROVIDER_NOT_RUNNING')
+      return Object.assign(gozarError('provider_unavailable', 'The provider of the retained route is not connected'), { waitWords: NOT_CONNECTED });
+    if (view?.state === 'unverified' && inconclusive(failure) && view.cleanup?.state === 'none' &&
+        view.consentFactsDigest === saved.factsDigest && this.servesTarget(view))
+      return gozarError('provider_unavailable', 'The retained address does not answer yet');
+    return null;
+  }
+
   viewQualifies(view) {
     if (view?.state !== 'usable' || view.verification?.status !== 'verified' || typeof view.published !== 'string' ||
         !view.published || view.cleanup?.state !== 'none') return false;
+    return this.servesTarget(view);
+  }
+
+  /** The route still forwards to the app's target, under the consent the person gave. */
+  servesTarget(view) {
     if (view.consentChange && view.consentChange.oldDigest !== view.consentChange.newDigest) return false;
     const target = view.hostConfiguration?.target;
     return target?.known === true && target.value === this.target;
@@ -2209,7 +2240,7 @@ export class ManagedRun {
       step: fenced ? null : this.step,
       progress: stage ? { stage, words: STAGE_WORDS[stage] } : null,
       down: status === 'down' ? { since: this.downSince ?? this.halted?.downSince ?? this.proof?.validUntil ?? null, cause: this.downCause ?? 'unknown',
-        retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : 'Not reachable right now. Gozar keeps trying.' } : null,
+        retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : this.waitWords ?? 'Not reachable right now. Gozar keeps trying.' } : null,
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
           words: 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }

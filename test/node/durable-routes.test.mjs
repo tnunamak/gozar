@@ -996,6 +996,17 @@ test('25. a missing socket, a denied request, a 404, a reply without Etag, or an
     assert.equal(result.published, null);
     assert.equal(result.verification.failure.reason, reason);
   }
+  // Tailscale answers, but is starting, stopped or signed out: a removal then removes nothing.
+  w.state.failure = null;
+  for (const backendState of ['Starting', 'Stopped', 'NeedsLogin']) {
+    w.state.backendState = backendState;
+    const { result } = await w.run('apiStatus', { handle });
+    assert.deepEqual([result.state, result.verification.failure.reason], ['unknown', 'PROVIDER_NOT_RUNNING']);
+  }
+  w.state.backendState = 'Running';
+  w.state.backendState = 'Stopped';
+  assert.equal((await w.run('apiClose', { handle, mode: 'remove' })).error.code, 'setup_required');
+  w.state.backendState = 'Running';
   w.state.failure = 'no-etag';
   assert.equal((await w.run('release', { routeId: 'coordinator' })).error.code, 'provider_unsupported');
   assert.equal((await w.records()).length, 1);

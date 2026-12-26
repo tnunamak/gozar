@@ -2204,7 +2204,16 @@ const unread = (s, reason) => request => {
 };
 const offline = () => { throw Object.assign(new Error('fixture provider offline'), { code: 'provider_unavailable' }); };
 
-for (const how of ['listed as unknown', 'an error of the call'])
+// The exact approved rule stands, but the check through the address failed this way.
+const silent = (s, reason, change = {}) => async request => {
+  const view = routeView({ handle: request.handle, state: 'unverified', target: `127.0.0.1:${s.port}`,
+    consentFactsDigest: (await s.state()).approval.factsDigest });
+  return { ...view, verification: { ...view.verification, failure: { step: 'check', request: 'identity', reason, elapsedMs: 0, limit: null } }, ...change };
+};
+const waits = { 'listed as unknown': s => unread(s, 'PROVIDER_UNAVAILABLE'), 'an error of the call': () => offline,
+  'started, not connected yet': s => unread(s, 'PROVIDER_NOT_RUNNING'), 'a relay that answers 502': s => silent(s, 'HTTP_502'),
+  'a relay that does not answer': s => silent(s, 'TIMEOUT') };
+for (const how of Object.keys(waits))
 test(`an approved durable startup waits on an unavailable provider and reattaches the same route: ${how}`, async t => {
   const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
   const first = s.start();
@@ -2212,12 +2221,14 @@ test(`an approved durable startup waits on an unavailable provider and reattache
   await until(first, x => x.status === 'on');
   const before=await s.state();
   await first.release();
-  s.w.statusScript=how==='listed as unknown'?unread(s,'PROVIDER_UNAVAILABLE'):offline;
+  s.w.statusScript=waits[how](s);
   const second=s.start();
   t.after(()=>second.stop().catch(()=>{}));
   const waiting=await until(second,x=>x.status==='down'||x.status==='cleanup-unconfirmed'||x.status==='off');
   assert.equal(waiting.status,'down');
   assert.equal(waiting.down.retrying,true);
+  // Only a person can start the provider or sign in: the wait says so.
+  assert.equal(/signed in/.test(waiting.down.words),how==='started, not connected yet');
   assert.equal(waiting.address,null);
   assert.deepEqual((await s.state()).run.handle,before.run.handle);
   assert.equal(s.count('closeRoute'),0);
@@ -2274,4 +2285,43 @@ test('a provider that refuses this app is not waited for: the start goes on as b
   t.after(() => second.stop().catch(() => {}));
   const next = await until(second, x => x.status !== 'starting');
   assert.notEqual(next.down?.retrying, true);
+});
+
+for (const [name, answer] of Object.entries({
+  'something else answers': s => silent(s, 'WRONG_IDENTITY'),
+  'the rule is gone': s => silent(s, 'HTTP_502', { state: 'lost' }),
+  'the rule was changed': s => silent(s, 'HTTP_502', { state: 'uncertain', cleanup: { state: 'unconfirmed' } }),
+  'the computer was renamed': s => silent(s, 'HTTP_502', { state: 'address_changed' }),
+  'the consent changed': s => silent(s, 'HTTP_502', { consentChange: { oldDigest: 'a', newDigest: 'b' } }),
+  'it leads to another target': s => silent(s, 'HTTP_502', { hostConfiguration: { target: { known: true, value: '127.0.0.1:1' } } }),
+})) test(`a start does not wait for its approved address when ${name}: it is removed first`, async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  await first.release();
+  s.w.statusScript = answer(s);
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  await until(second, () => s.count('closeRoute') > 0);
+  assert.equal(s.w.calls.find(([call]) => call === 'closeRoute')[1].keepIfEnded, true);
+});
+
+test('a lasting address whose provider stopped is not called removed: the removal is tried again until it is confirmed', async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const { closeRoute } = s.w.api;
+  let refused = 0;
+  s.w.api.closeRoute = async () => { refused++; throw Object.assign(new Error('fixture provider not running'), { code: 'setup_required' }); };
+  s.w.statusScript = unread(s, 'PROVIDER_NOT_RUNNING');
+  s.clock.at += 3_600_000;
+  const owed = await until(route, x => refused > 1 && x.cleanup.state === 'unconfirmed');
+  assert.equal(owed.down.retrying, true, JSON.stringify(owed));
+  assert.equal(owed.cleanup.next.retrying, true);
+  s.w.api.closeRoute = closeRoute;
+  s.w.statusScript = null;
+  assert.equal((await until(route, x => x.status === 'on')).status, 'on');
 });

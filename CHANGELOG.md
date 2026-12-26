@@ -5,8 +5,9 @@
 - **An app can read why a paused public address waits.** When somebody closed it outside Gozar, for example with Tailscale's own command, `routeStatus`, `listRoutes` and `watchRoutes` now carry `reason: 'ended-outside'`. A pause by the app carries none.
 - The contract now says that a new approval without an `operationId` comes back with `operationId: null`. Pass a new one if your app compares it.
 - **An app can say why the check of a lasting address failed.** `verification.failure` now has the reason there too: no answer, a late answer, or an answer that is not from this app.
-- **One unanswered check no longer takes a lasting address down.** While your app keeps running, `routeStatus` keeps an address that was good a moment ago and shows the `failure` beside it. A wrong answer, a pause, a stop or a fourth unanswered check takes it down.
-- **An approved lasting address comes back by itself when Tailscale starts after the app.** A managed start waits, shows `down` with `retrying: true`, and puts the same address on again. Before, the start ended and the person had to switch it on by hand.
+- **One unanswered check no longer takes a lasting address down.** While your app keeps running, `routeStatus` keeps an address within 15 seconds of a good check and shows the `failure` beside it. A wrong answer, a pause, a stop or a fourth unanswered check takes it down.
+- **An approved lasting address comes back by itself when Tailscale starts after the app.** A managed start waits while Tailscale starts, is not connected, or does not carry the address yet. It shows `down` with `retrying: true`, and puts the same address on again. When Tailscale is not connected, `down.words` says to start it and sign in. Before, the start ended and the person had to switch it on by hand.
+- **A removal that Tailscale could not do while it was stopped is tried again.** Until then `cleanup` is `unconfirmed`.
 - The Tailscale setup steps show a command only on a system where it works, and with the real user name in it.
 
 ## 0.7.6
