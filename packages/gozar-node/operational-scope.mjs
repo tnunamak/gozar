@@ -8,7 +8,7 @@
 // `operationalRevision` (a host's own adapter, a test fixture) keeps the full registry identity, so it never loses coverage.
 import { createHash } from 'node:crypto';
 
-const DEFINITION_WORDS = ['label', 'needs', 'person', 'setupCopy', 'notOfferedReason'];
+const DEFINITION_WORDS = ['label', 'needs', 'person', 'setupCopy', 'notOfferedReason', 'approvedScopes'];
 
 const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => [key, canonical(value[key])]))

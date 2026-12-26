@@ -59,6 +59,26 @@ export function consentReview({ scope, typedDisclosures, facts }) {
   return { canonicalInput, canonicalJson, consentFactsDigest: `consent-v1:${createHash('sha256').update(canonicalJson, 'utf8').digest('hex')}` };
 }
 
+// Compatibility evidence exists only on reviews produced from the loaded adapter definition; it is not a field a
+// caller can set in a catalog or a saved record. Keep the approved digest unchanged and compare a reconstructed
+// historical digest with exactly one substituted operational scope. A list never carries over transitively.
+const compatibility = new WeakMap();
+const scopePattern = /^operational-v1:[0-9a-f]{64}$/;
+const digestPattern = /^consent-v1:[0-9a-f]{64}$/;
+
+export function consentMatches(approvedDigest, current) {
+  if (typeof approvedDigest !== 'string' || !digestPattern.test(approvedDigest) || !current ||
+      typeof current.consentFactsDigest !== 'string' || !digestPattern.test(current.consentFactsDigest)) return false;
+  if (approvedDigest === current.consentFactsDigest) return true;
+  const trusted = compatibility.get(current);
+  if (!trusted || trusted.digest !== current.consentFactsDigest) return false;
+  try {
+    const input = current.canonicalInput ?? { scope: current.scope, typedDisclosures: current.disclosures, facts: current.facts };
+    const recomputed = consentReview(input);
+    return recomputed.canonicalJson === trusted.canonicalJson && trusted.approvedDigests.includes(approvedDigest);
+  } catch { return false; }
+}
+
 // Keep the selected fields explicit: observations and polling dates do not grant authority.
 export function routeConsentReview({ registryId, adapter, providerId, usage, configuration, target, origin, ownership, properties, disclosure, facts }) {
   // `portInAddress` and `portNote` are display hints written for an app to show; they grant nothing. Leaving them out
@@ -66,12 +86,22 @@ export function routeConsentReview({ registryId, adapter, providerId, usage, con
   const { portInAddress, portNote, ...address } = properties.address;
   const cost = canonicalConsentValue(properties.cost);
   if (validateShape('Cost', cost).length) return invalid();
-  return consentReview({ scope: { kind: 'route', registryId, operationalScope: operationalScopeOf(adapter, registryId), providerId, configurationRevision: configuration.revision,
+  const review = consentReview({ scope: { kind: 'route', registryId, operationalScope: operationalScopeOf(adapter, registryId), providerId, configurationRevision: configuration.revision,
     scopeId: configuration.scopeId, query: { usage, reach: properties.reach, transport: properties.transport, target, expectedOrigin: origin ?? null } },
   typedDisclosures: { ownership, reach: properties.reach, transport: properties.transport, traffic: properties.traffic,
     address, cost, lifetimes: properties.lifetimes,
     supervision: properties.supervision, protocols: properties.protocols, disclosure },
     facts });
+  const earlier = adapter?.definition?.approvedScopes;
+  const scope = review.canonicalInput.scope;
+  if (adapter?.id === providerId && Number.isInteger(adapter.definition.operationalRevision) &&
+      scopePattern.test(scope.operationalScope) && Array.isArray(earlier) && earlier.every(value => typeof value === 'string' && scopePattern.test(value)) &&
+      new Set(earlier).size === earlier.length) {
+    const approvedDigests = earlier.map(operationalScope => consentReview({ ...review.canonicalInput,
+      scope: { ...scope, operationalScope } }).consentFactsDigest);
+    compatibility.set(review, { digest: review.consentFactsDigest, canonicalJson: review.canonicalJson, approvedDigests });
+  }
+  return review;
 }
 
 // A browser handoff is live authorization data, even when its action is public.
@@ -94,6 +124,9 @@ export function setupConsentReview({ registryId, adapter, providerId, configurat
 
 /** Display exactly the redacted authority-bearing values; timestamps carry no approval. */
 export function consentSnapshot(review){
-  return structuredClone({scope:review.canonicalInput.scope,consentFactsDigest:review.consentFactsDigest,
+  const snapshot = structuredClone({scope:review.canonicalInput.scope,consentFactsDigest:review.consentFactsDigest,
     facts:review.canonicalInput.facts.map(row=>({...row,asOf:null})),disclosures:review.canonicalInput.typedDisclosures});
+  const trusted = compatibility.get(review);
+  if (trusted) compatibility.set(snapshot, trusted);
+  return snapshot;
 }

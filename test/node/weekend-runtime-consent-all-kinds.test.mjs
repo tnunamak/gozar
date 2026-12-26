@@ -223,3 +223,32 @@ test('public attached review preserves disclosures without another SDK allocatio
   assert.equal((await api.closeRoute({home,handle:retained,mode:'remove'})).cleanup.state,'confirmed');retained=null;
   assert.equal(resources.size,0);assert.doesNotMatch(JSON.stringify(harness.events),/weekend-synthetic-canary/);
 });
+
+test('owner-kept route clears only recorded consent drift after the approved facts return',async t=>{
+  const {readFile,writeFile}=await import('node:fs/promises');
+  const {join}=await import('node:path');
+  const {createHash}=await import('node:crypto');
+  const home=await scratch(t),owner='fixture-reason', {target}=await localApp(t);
+  const harness=await createTestingGozar({effects:[{kind:'network',operation:'fetch',handle:async request=>{
+    const url=new URL(request.url);return forward('http://'+target+url.pathname+url.search,request.headers);
+  }}]});
+  const api=harness.gozar;
+  const q=query({home,owner,target,origin:'https://owner.fixture.invalid',providerId:'own-address',operationId:'fixture-reason',usage:{kind:'durable',routeId:'fixture-reason'},requirements:{reach:'internet',transport:'https',payloadAccess:'allow-provider',address:'stable',setup:'allow',protocols:[]}});
+  const choice=(await api.catalogRoutes(q)).candidates[0];
+  const route=await api.ensureRoute({...q,approval:approvalFor(choice)});
+  t.after(async()=>{try{await api.closeRoute({home,handle:route.handle,mode:'remove'});}finally{await harness.close();}});
+  assert.equal(route.verification.status,'verified');
+  const path=join(home,'services',createHash('sha256').update(q.origin).digest('hex')+'.json');
+  const original=JSON.parse(await readFile(path,'utf8'));
+  const bytes=JSON.stringify(original.embedding.consentReview);
+  for(const reason of ['consent-changed','review-requested','fresh-proof-failed',undefined]){
+    const saved=structuredClone(original);saved.embedding.reviewRequired=true;
+    if(reason)saved.embedding.reviewRequiredReason=reason;
+    await writeFile(path,JSON.stringify(saved));
+    const view=await api.routeStatus({home,handle:route.handle});
+    assert.equal(view.verification.status,reason==='consent-changed'?'verified':'unverified',String(reason));
+    const after=JSON.parse(await readFile(path,'utf8'));
+    assert.equal(JSON.stringify(after.embedding.consentReview),bytes);
+    assert.equal(after.embedding.reviewRequired,reason!=='consent-changed');
+  }
+});

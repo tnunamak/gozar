@@ -24,3 +24,27 @@ test('ambiguous values and duplicate IDs fail before an approval can be issued',
  for(const rows of [[fact('a',0),fact('a',1)], [fact('a',NaN)], [fact('a',undefined)], [fact('a',{})],[fact('a',null,{known:false})]])assert.throws(()=>review(rows),{code:'invalid_input'});
  assert.throws(()=>consentReview({scope:{ambiguous:undefined},typedDisclosures:{},facts:[]}),{code:'invalid_input'});
 });
+
+test('a listed exact operational scope keeps only the same route consent and never mutates the original', async () => {
+ const { routeConsentReview, consentSnapshot, consentMatches } = await import('../../packages/gozar-node/consent-facts.mjs');
+ const { operationalScopeOf } = await import('../../packages/gozar-node/operational-scope.mjs');
+ const makeAdapter = (revision, scopes) => ({ id:'fixture', definition:{ id:'fixture', operationalRevision:revision, ...(scopes ? {approvedScopes:scopes} : {}) } });
+ const make = (adapter, options={}) => routeConsentReview({ registryId:'reg', adapter, providerId:adapter.id,
+   usage:{kind:'durable'}, configuration:{revision:options.config??'r1',scopeId:'scope'}, target:'http://127.0.0.1:3000', origin:null,
+   ownership:'gozar-owned', properties:{reach:'public',transport:'https',traffic:{tlsTermination:'provider',providerCanReadPayload:true,readers:['provider'],metadataVisibleTo:['provider'],evidenceRef:null},address:{stability:'durable',scope:'owner-managed',conditions:[],ports:null},cost:{kind:'free',summary:'Free'},lifetimes:['durable'],supervision:'host-supervised',protocols:{sse:true,streamableHttp:true,oauthDcr:false}},
+   disclosure:{revision:options.disclosure??'d1',text:'Publish'}, facts:[fact('sample',options.value??false)] });
+ const a = makeAdapter(1), b = makeAdapter(2), old = make(a), oldBytes=JSON.stringify(old);
+ const scopeA=operationalScopeOf(a,'reg'), scopeB=operationalScopeOf(b,'reg');
+ const allowed = makeAdapter(2,[scopeA]);
+ assert.equal(operationalScopeOf(allowed,'reg'),scopeB);
+ assert.equal(consentMatches(old.consentFactsDigest,make(b)),false);
+ assert.equal(consentMatches(old.consentFactsDigest,make(allowed)),true);
+ assert.equal(consentMatches(old.consentFactsDigest,consentSnapshot(make(allowed))),true);
+ assert.equal(consentMatches(old.consentFactsDigest, structuredClone(consentSnapshot(make(allowed)))),false);
+ for(const changed of [{value:true},{disclosure:'d2'},{config:'r2'}]) assert.equal(consentMatches(old.consentFactsDigest,make(allowed,changed)),false);
+ assert.equal(consentMatches(old.consentFactsDigest,make(makeAdapter(3,[scopeB]))),false);
+ assert.equal(consentMatches(old.consentFactsDigest,make(makeAdapter(2,['bogus']))),false);
+ const mutated = consentSnapshot(make(allowed)); mutated.scope.configurationRevision='r99';
+ assert.equal(consentMatches(old.consentFactsDigest,mutated),false);
+ assert.equal(JSON.stringify(old),oldBytes);
+});

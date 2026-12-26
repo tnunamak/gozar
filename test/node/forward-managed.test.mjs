@@ -2196,3 +2196,31 @@ test('a manager started while a released manager is still recording its address 
   await c.stop();
   assert.equal(s.w.routes.size, 0);
 });
+
+test('an explicitly compatible durable scope recovers the retained handle without rewriting the approval', async t => {
+  const { routeConsentReview, consentSnapshot } = await import('../../packages/gozar-node/consent-facts.mjs');
+  const { operationalScopeOf } = await import('../../packages/gozar-node/operational-scope.mjs');
+  const s = await scripted(t, {kind:'durable'});
+  const makeAdapter=(revision,approvedScopes)=>({id:'fixture-run',definition:{id:'fixture-run',operationalRevision:revision,...(approvedScopes ? {approvedScopes} : {})}});
+  const old=makeAdapter(1); let current=old;
+  s.w.rows=query=>{
+    if(query.usage.kind!=='durable')return [];
+    const row=candidate({kind:'durable',stability:'stable',target:query.target,token:`tok-${++s.w.serial}`});
+    const review=routeConsentReview({registryId:'reg-test',adapter:current,providerId:row.providerId,usage:{...query.usage,routeId:"forward-faravan"},configuration:row.configuration,target:query.target,origin:null,ownership:row.ownership,properties:row.properties,disclosure:row.disclosure,facts:[]});
+    return [{...row,consentFactsDigest:review.consentFactsDigest,consent:consentSnapshot(review)}];
+  };
+  const first=s.start();
+  await first.answer(answerOf((await until(first,x=>x.status==='needs-you')).step));
+  assert.ok(await until(first,x=>x.status==='on'));
+  const before=await s.state();
+  await first.release();
+  current=makeAdapter(2,[operationalScopeOf(old,'reg-test')]);
+  const resumed=s.start();t.after(()=>resumed.stop().catch(()=>{}));
+  const result=await until(resumed,x=>x.status==='on'||x.status==='needs-you');
+  assert.equal(result?.status,'on');
+  const after=await s.state();
+  assert.deepEqual(after.approval,before.approval);
+  assert.deepEqual(after.run.handle,before.run.handle);
+  assert.equal(s.count('expose'),1);
+  await resumed.stop();
+});

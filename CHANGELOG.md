@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A provider may explicitly list prior operational scopes whose retained route approvals still cover the same consent; fresh proof and explicit reviews are unchanged.
+
 ## 0.7.6
 
 ### Changed

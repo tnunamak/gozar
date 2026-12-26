@@ -61,7 +61,7 @@ import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
 import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } from './forward-policy.mjs';
-import { consentReview, safeSetupAction } from './consent-facts.mjs';
+import { consentReview, safeSetupAction, consentMatches } from './consent-facts.mjs';
 import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
@@ -170,7 +170,7 @@ function approvalIdentity(candidate, protection = 'unknown') {
   return { fingerprint: `sha256:${sha256(review.canonicalJson)}`, provider: candidate.providerId,
     disclosureRevision: candidate.disclosure.revision, factsDigest: consent.consentFactsDigest,
     registryId: typeof consent.scope.registryId === 'string' ? consent.scope.registryId : null,
-    content: `sha256:${sha256(content.canonicalJson)}`, protection };
+    content: `sha256:${sha256(content.canonicalJson)}`, protection, consent };
 }
 
 /**
@@ -178,8 +178,11 @@ function approvalIdentity(candidate, protection = 'unknown') {
  * protection the app stated (a 0.5 approval stated none: 'unknown'), and never once the provider ended it.
  */
 const assentMatches = (saved, identity) => !!saved && !saved.endedAt && saved.provider === identity.provider &&
-  saved.factsDigest === identity.factsDigest && saved.disclosureRevision === identity.disclosureRevision &&
-  saved.fingerprint === identity.fingerprint && (saved.protection ?? 'unknown') === (identity.protection ?? 'unknown');
+  saved.disclosureRevision === identity.disclosureRevision && (saved.protection ?? 'unknown') === (identity.protection ?? 'unknown') &&
+  ((saved.factsDigest === identity.factsDigest && saved.fingerprint === identity.fingerprint) ||
+    (saved.fingerprint === saved.factsDigest?.replace('consent-v1:', 'sha256:') &&
+     identity.fingerprint === identity.factsDigest?.replace('consent-v1:', 'sha256:') &&
+     consentMatches(saved.factsDigest,identity.consent)));
 
 /** Why an approval is asked for again: the typed cause a renderer can explain. */
 function approvalReason(saved, identity) {
@@ -1447,7 +1450,7 @@ export class ManagedRun {
     if (view && this.viewQualifies(view) && typeof view.consentFactsDigest === 'string') {
       try {
         const listed = await this.catalog(kind);
-        current = listed.find(candidate => candidate.consent?.consentFactsDigest === view.consentFactsDigest) ?? null;
+        current = listed.find(candidate => candidate.consent?.consentFactsDigest === view.consentFactsDigest || consentMatches(view.consentFactsDigest,candidate.consent)) ?? null;
       } catch { current = null; }
       if (current) {
         const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy, needs: this.needs, way: this.way });
@@ -1456,7 +1459,11 @@ export class ManagedRun {
     }
     if (current) {
       const identity = approvalIdentity(current, this.protection);
-      await this.save(content => ({ run: { ...seedRun('active'), provider: current.providerId }, approval: savedApproval(identity),
+      const approved = view.consentFactsDigest === identity.factsDigest ? savedApproval(identity) : {
+        ...savedApproval(identity), factsDigest: view.consentFactsDigest, fingerprint: view.consentFactsDigest.replace('consent-v1:', 'sha256:'),
+        content: view.consentFactsDigest.replace('consent-v1:', 'sha256:'), registryId: null,
+      };
+      await this.save(content => ({ run: { ...seedRun('active'), provider: current.providerId }, approval: approved,
         origin: content?.origin ?? null, downSince: null, cleanup: { certainty: 'settled', debt: null }, step: null, journal: null }));
       return { view, kind, candidate: current };
     }
@@ -1574,14 +1581,15 @@ export class ManagedRun {
       if (['route_not_found', 'ambiguous_route', 'provider_unavailable', 'verification_failed', 'busy'].includes(normalized.code)) return null;
       throw normalized;
     }
-    if (!this.viewQualifies(view) || view.consentFactsDigest !== saved.factsDigest) return null;
+    if (!this.viewQualifies(view)) return null;
     let current;
     try { current = await this.pinnedCandidate(kind, saved.provider); }
     catch { return null; }  // no current SDK authority is read: conservative, the route is settled instead
     if (!current) return null;
     const outcome = selectForwardCandidate({ candidates: [{ kind, candidate: current }], policy: this.policy, needs: this.needs, way: this.way });
     if (outcome.outcome !== 'selected' || outcome.candidate !== current) return null;
-    if (!assentMatches(saved, approvalIdentity(current, this.protection))) return null;
+    const identity = approvalIdentity(current, this.protection);
+    if (!assentMatches(saved, identity) || (view.consentFactsDigest !== saved.factsDigest && view.consentFactsDigest !== identity.factsDigest)) return null;
     await this.save(content => ({ ...content, run: { ...content.run, phase: 'active', provider: saved.provider } }));
     return { view, kind, candidate: current };
   }
@@ -1885,7 +1893,8 @@ export class ManagedRun {
     const saved = (await this.readRecord())?.approval ?? null;
     // Approval does not end from time alone: a saved approval whose provider, canonical facts, grant and
     // protection match this fresh catalog read is reused with the fresh token, without asking.
-    if (!assentMatches(saved, identity) || this.forcedReason) {
+    const reuse = assentMatches(saved, identity) && !this.forcedReason;
+    if (!reuse) {
       const reason = this.forcedReason ?? approvalReason(saved, identity);
       const descriptor = this.consentDescriptor(kind, candidate);
       const answer = await this.ask(descriptor, { purpose: 'consent', provider: candidate.providerId, words: this.consentWords(descriptor, candidate),
@@ -1903,7 +1912,7 @@ export class ManagedRun {
       candidate = fresh;
     }
     // Saved user assent bound to the CURRENT exact candidate — identities only, persisted before effects.
-    await this.save(content => ({ ...content, step: null, approval: savedApproval(identity) }));
+    await this.save(content => ({ ...content, step: null, approval: reuse ? saved : savedApproval(identity) }));
     this.forcedReason = null;
     const view = await this.allocate(kind, candidate, identity);
     return view ? { view, kind, candidate } : null;

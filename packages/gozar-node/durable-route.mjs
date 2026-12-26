@@ -22,7 +22,7 @@ import { issueConsentToken,redeemConsentToken, consentBinding, canonicalDigest }
 import { defaultHome } from './default-home.mjs';
 import { adoptDisclosureRevision, consentDisclosureRevision } from './adopt-disclosure.mjs';
 import {currentRouteReview} from './route-consent.mjs';
-import {consentReview,consentSnapshot} from './consent-facts.mjs';
+import {consentReview,consentSnapshot,consentMatches} from './consent-facts.mjs';
 import {instructionAction} from './error-normalizer.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
@@ -120,12 +120,25 @@ async function currentConsent(record){
 }
 async function consentCurrent(record){
   const current=await currentConsent(record);if(!current){if(scopedRuntime.getStore()?.embeddingServices){record.consentChange={reason:'legacy-consent-scope-unknown',nextAction:instructionAction('close-legacy-route','Close and review this legacy route','Close this retained handle, then request a fresh exact catalog and approval before starting again.')};return false;}return true;}
-  if(current.review.consentFactsDigest!==record.consentReview?.consentFactsDigest){
+  const matches=consentMatches(record.consentReview?.consentFactsDigest,current.review);
+  if(record.consentChange && record.consentChange.reason!=='consent-changed')return false;
+  if(!matches){
     const change={oldDigest:record.consentReview?.consentFactsDigest??'',newDigest:current.review.consentFactsDigest,nextAction:reviewAction(),reason:'consent-changed'};
     const runtime=scopedRuntime.getStore();
-    const withdraw=async dir=>{const fresh=await load(dir,record.routeId);if(!fresh||fresh.generation!==record.generation||['releasing','handing-back','suspending','suspended'].includes(fresh.state))return;Object.assign(record,{state:'unverified',consentChange:change,pendingFacts:current.facts});await save(dir,record);};
+    const withdraw=async dir=>{const fresh=await load(dir,record.routeId);if(!fresh||fresh.generation!==record.generation||['releasing','handing-back','suspending','suspended'].includes(fresh.state))return;if(fresh.consentChange&&fresh.consentChange.reason!=='consent-changed')return;Object.assign(record,{state:'unverified',consentChange:change,pendingFacts:current.facts});await save(dir,record);};
     if(heldReservation.getStore())await withdraw(heldReservation.getStore());else await reserved(runtime.home,withdraw);
     return false;
+  }
+  if(record.consentChange?.reason==='consent-changed'){
+    const runtime=scopedRuntime.getStore();
+    const clear=async dir=>{
+      const fresh=await load(dir,record.routeId);
+      if(!fresh||fresh.generation!==record.generation||fresh.consentReview?.consentFactsDigest!==record.consentReview?.consentFactsDigest||
+         fresh.consentChange?.reason!=='consent-changed'||['releasing','handing-back','suspending','suspended'].includes(fresh.state))return;
+      delete fresh.consentChange; delete fresh.pendingFacts; await save(dir,fresh);
+      delete record.consentChange; delete record.pendingFacts;
+    };
+    if(heldReservation.getStore())await clear(heldReservation.getStore());else await reserved(runtime.home,clear);
   }
   return !record.consentChange;
 }
@@ -150,7 +163,7 @@ export async function reviewDurableConsent({home,handle}){
  return reserved(home,async dir=>{
   const record=await load(dir,handle.id);if(!record||record.generation!==handle.generation)throw refuse('route_conflict','This route handle is stale');
   const current=await currentConsent(record);if(!current||!record.receipt)throw refuse('unsupported','This route has no current consent authority');
-  record.state='unverified';record.consentChange??={reason:'review-requested',nextAction:reviewAction(),oldDigest:record.consentReview.consentFactsDigest,newDigest:current.review.consentFactsDigest};await save(dir,record);
+  record.state='unverified';if(!record.consentChange||record.consentChange.reason==='consent-changed')record.consentChange={reason:'review-requested',nextAction:reviewAction(),oldDigest:record.consentReview.consentFactsDigest,newDigest:current.review.consentFactsDigest};await save(dir,record);
   const {review,binding}=reviewBinding(record,current,handle);
   const issued=await issueConsentToken({home,binding,grant:{adapterId:record.adapterId,planDigest:canonicalDigest(binding),observedResource:record.providerResource}});
   return {...consentSnapshot(review),subject:record.verification?.subject??null,approvalToken:issued.token,expiresAt:issued.expiresAt};

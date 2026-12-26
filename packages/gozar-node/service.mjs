@@ -11,7 +11,7 @@ import { noncePattern, trustedDirectory, canonicalHome, privateDirectory, readRe
   canonicalAuthority, transcript, verification } from './service-state.mjs';
 import {currentRouteReview} from './route-consent.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
-import {consentReview,consentSnapshot} from './consent-facts.mjs';
+import {consentReview,consentSnapshot,consentMatches} from './consent-facts.mjs';
 import {issueConsentToken,redeemConsentToken,consentBinding,canonicalDigest} from './consent-token.mjs';
 const serviceContext=new AsyncLocalStorage();
 export const withServiceContext=(context,action)=>serviceContext.run(context,action);
@@ -98,11 +98,22 @@ async function present(route) {
  // Records without a generation predate the current handle contract: history only.
  if((route.generation??0)===0)return {...route,verification:{status:'unverified',checkedAt:null,observedAt:null,subject:null}};
  const runtime=serviceContext.getStore(),current=await currentExternal(route);
- const consentChanged=Boolean(current&&current.review.consentFactsDigest!==route.embedding.consentReview.consentFactsDigest);
+ const consentChanged=Boolean(current&&!consentMatches(route.embedding.consentReview.consentFactsDigest,current.review));
  let checked;
- if(consentChanged){
-  route.embedding.reviewRequired=true;
-  await mutate(route.embedding.request.home,route.origin,async dir=>{const fresh=await stored(join(dir,filename(route.origin)),filename(route.origin));if(fresh.embedding?.consentReview.consentFactsDigest===route.embedding.consentReview.consentFactsDigest)await atomicWrite(join(dir,filename(route.origin)),{...fresh,embedding:{...fresh.embedding,reviewRequired:true}});});
+ if(current&&(consentChanged||route.embedding.reviewRequiredReason==='consent-changed')){
+  await mutate(route.embedding.request.home,route.origin,async dir=>{
+   const path=join(dir,filename(route.origin)),fresh=await stored(path,filename(route.origin));
+   if(fresh.generation!==route.generation||fresh.embedding?.consentReview.consentFactsDigest!==route.embedding.consentReview.consentFactsDigest)return;
+   // A legacy or explicit review/fresh-proof failure cannot be cleared by compatibility.
+   if(fresh.embedding.reviewRequired&&fresh.embedding.reviewRequiredReason!=='consent-changed'){
+    route.embedding={...route.embedding,reviewRequired:true,reviewRequiredReason:fresh.embedding.reviewRequiredReason};return;
+   }
+   fresh.embedding.reviewRequired=consentChanged;
+   if(consentChanged)fresh.embedding.reviewRequiredReason='consent-changed';else delete fresh.embedding.reviewRequiredReason;
+   await atomicWrite(path,fresh);route.embedding=fresh.embedding;
+  });
+  // Never present the route as usable when drift was detected even if a concurrent writer prevented the save.
+  if(consentChanged)route.embedding.reviewRequired=true;
  }
  if(current&&route.embedding.reviewRequired)checked={status:'unverified',checkedAt:null,observedAt:null,subject:null};
  else checked=await (runtime?.verify??verification)(route);
@@ -195,7 +206,7 @@ export async function reviewExternalConsent({home,handle}){
  return mutate(home,handle.id,async dir=>{
   const path=join(dir,filename(handle.id)),route=await stored(path,filename(handle.id));
   const {review,subject,binding}=await externalReview(route,handle);
-  route.embedding.reviewRequired=true;await atomicWrite(path,route);
+  route.embedding.reviewRequired=true;route.embedding.reviewRequiredReason='review-requested';await atomicWrite(path,route);
   const issued=await issueConsentToken({home,binding,grant:{adapterId:route.adapterId,planDigest:canonicalDigest(binding),observedResource:route.origin}});
   return {...consentSnapshot(review),subject,approvalToken:issued.token,expiresAt:issued.expiresAt};
  });
@@ -207,10 +218,10 @@ export async function approveExternalConsent({home,handle,approvalToken,consentF
   if(review.consentFactsDigest!==consentFactsDigest)throw refuse('consent_mismatch','The owner-route review changed');
   await redeemConsentToken({home,token:approvalToken,binding,providerId:route.adapterId});
   const runtime=serviceContext.getStore(),checked=await (runtime.verify??verification)(route);
-  if(checked.status!=='verified'){route.embedding.reviewRequired=true;await atomicWrite(path,route);throw refuse('verification_failed','The owner route did not pass fresh proof');}
+  if(checked.status!=='verified'){route.embedding.reviewRequired=true;route.embedding.reviewRequiredReason='fresh-proof-failed';await atomicWrite(path,route);throw refuse('verification_failed','The owner route did not pass fresh proof');}
   const previousRegistry=route.embedding.consentReview.canonicalInput.scope.registryId,use={home,owner:route.embedding.request.owner,providerId:route.adapterId,handle};
   await runtime.embeddingServices.registerConfigurationUse({...use,revision:current.configuration.revision});
-  route.embedding={...route.embedding,consentReview:current.review,reviewRequired:false};await atomicWrite(path,route);
+  route.embedding={...route.embedding,consentReview:current.review,reviewRequired:false};delete route.embedding.reviewRequiredReason;await atomicWrite(path,route);
   if(previousRegistry!==runtime.registryId)await releaseRecordedConfigurationUse({...use,registryId:previousRegistry},runtime);
   return {...route,verification:{...checked,subject,observedAt:checked.checkedAt,validUntil:new Date(Date.parse(checked.checkedAt)+15000).toISOString()}};
  });

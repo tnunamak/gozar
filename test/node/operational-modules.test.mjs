@@ -3,6 +3,7 @@
 // to a provider module fails here until its author decides one of two things and records it.
 //   - The edit changes what the provider does (a command, an address, a port, what it publishes, which secret it uses): raise
 //     `operationalRevision` in that provider's definition.json, so every retained route of that provider is asked once.
+//     An approvedScopes entry is a second, explicit author/reviewer decision: nobody new can reach or read anything, no new cost, account or secret.
 //   - The edit is only words or structure: leave the revision as it is.
 // Then run `PIN_OPERATIONAL_MODULES=1 node --test test/node/operational-modules.test.mjs` to record the new hashes.
 import { test } from 'node:test';
@@ -33,5 +34,5 @@ test('every provider module matches the hash recorded when its operational revis
   }
   const pinned = JSON.parse(await readFile(pinFile, 'utf8')).modules;
   const changed = Object.keys({ ...current, ...pinned }).filter(name => current[name] !== pinned[name]);
-  assert.deepEqual(changed, [], 'These provider modules changed. If an edit changes what a provider does, raise `operationalRevision` in its definition.json. Then run PIN_OPERATIONAL_MODULES=1 node --test test/node/operational-modules.test.mjs');
+  assert.deepEqual(changed, [], 'These provider modules changed. If an edit changes what a provider does, raise `operationalRevision` in its definition.json (raising asks again; an approvedScopes entry is a second decision: nobody new can reach or read anything, no new cost, account or secret). Then run PIN_OPERATIONAL_MODULES=1 node --test test/node/operational-modules.test.mjs');
 });

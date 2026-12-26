@@ -30,7 +30,7 @@ import { validateQuery, adapterRequest, readContextFor, loadRuntime, consentDisc
 import { supportedPlatform } from './platform.mjs';
 import { bindConfiguration } from './adapter-configuration.mjs';
 import { recordController, controllerAlive, stopController, withCleanupOutcome } from './controller-start.mjs';
-import { routeConsentReview,consentSnapshot,canonicalConsentValue } from './consent-facts.mjs';
+import { routeConsentReview,consentSnapshot,canonicalConsentValue,consentMatches } from './consent-facts.mjs';
 import { completeProperties, checksFor } from './route-view.mjs';
 import { registryIdentity } from './registry-identity.mjs';
 import { startEmbeddingBroker, connectEmbeddingBroker } from './embedding-broker.mjs';
@@ -1117,12 +1117,14 @@ export async function runAttachedController(directory, runtime = {}) {
     catch (error) { if(!consentObservationCurrent(observed))return false;if(!settingsUnreadable(error))await withdrawInvalidObservation();throw error; }
     if(!commitConsentEvidence(observed,current))return false;
     current=current?.review;
-    if(current&&current.consentFactsDigest!==lease.approvedReview.consentFactsDigest){
+    if(lease.consentChange&&lease.consentChange.reason!=='consent-changed'){lease.state='unverified';return false;}
+    if(current&&!consentMatches(lease.approvedReview.consentFactsDigest,current)){
       lease.state='unverified';lease.consentChange={oldDigest:lease.approvedReview.consentFactsDigest,newDigest:current.consentFactsDigest,
         nextAction:safeRefresh()?instructionAction('review-route-consent','Review changed route consent','Call reviewRouteConsent with this route handle, show the returned review and approveRouteConsent after approval.'):null,
         reason:safeRefresh()?'consent-changed':'proof-refresh-unsupported'};
       await save();return false;
     }
+    if(current&&lease.consentChange?.reason==='consent-changed'){delete lease.consentChange;await save();}
     if(lease.consentChange){lease.state='unverified';return false;}
     return true;
   }

@@ -75,6 +75,7 @@
         },
         "notOfferedReason": { "type": "string" },
         "operationalRevision": { "type": "integer", "minimum": 1 },
+        "approvedScopes": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^operational-v1:[0-9a-f]{64}$" } },
         "setupCopy": {
           "type": "object",
           "additionalProperties": {
