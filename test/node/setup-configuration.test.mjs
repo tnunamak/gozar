@@ -834,21 +834,29 @@ test('the server rejecting a stale serve-config snapshot does not trigger anothe
   assert.deepEqual(seen.map(({ method, headers }) => [method, headers['If-Match']]), [['POST', '"stale-snapshot"']]);
 });
 
-test('a serve-config write tailscaled rejects fails closed: one conditional write, nothing changed', async () => {
+test('a serve-config write tailscaled rejects fails closed: one conditional write, then one read that tells whether anything changed', async () => {
   const { setServeConfig } = await import('../../adapters/providers/_shared/tailscale-localapi.mjs');
   const etag = '"fake-7"';
-  const { ctx, seen } = localApi(({ path, method, headers }) => {
-    assert.equal(path, '/localapi/v0/serve-config');
-    assert.equal(method, 'POST');
-    assert.equal(headers['If-Match'], etag);
-    return { status: 500, headers: {}, body: '' };
-  });
-  await assert.rejects(setServeConfig({ TCP: { 8443: { HTTPS: true } } }, etag, ctx), error => {
-    assert.equal(error.code, 'provider_failed');
-    assert.equal(error.provider, 'tailscale');
-    assert.equal(error.message, 'Tailscale rejected the serve config change; nothing else was changed');
-    assert.equal(error.nextAction, 'retry; check the tailscaled logs if it persists');
-    return true;
-  });
-  assert.equal(seen.length, 1, 'the rejected write was attempted once, never retried');
+  for (const { now, body = '', readStatus = 200, applied } of [
+    { now: etag, applied: false },
+    { now: '"fake-8"' },
+    { now: etag, readStatus: 500 },
+    { now: etag, body: '{"error":"updating config: writing ServeConfig to StateStore: no space left on device"}' },
+  ]) {
+    const { ctx, seen } = localApi(({ path, method, headers }) => {
+      assert.equal(path, '/localapi/v0/serve-config');
+      if (method === 'GET') return { status: readStatus, headers: { etag: now }, body: 'null' };
+      assert.equal(headers['If-Match'], etag);
+      return { status: 500, headers: {}, body };
+    });
+    await assert.rejects(setServeConfig({ TCP: { 8443: { HTTPS: true } } }, etag, ctx), error => {
+      assert.equal(error.code, 'provider_failed');
+      assert.equal(error.provider, 'tailscale');
+      assert.equal(error.message, 'Tailscale rejected the serve config change; nothing else was changed');
+      assert.equal(error.nextAction, 'retry; check the tailscaled logs if it persists');
+      assert.equal(error.applied, applied, 'only an unchanged configuration proves that nothing was written');
+      return true;
+    });
+    assert.equal(seen.filter(({ method }) => method === 'POST').length, 1, 'the rejected write was attempted once, never retried');
+  }
 });

@@ -96,7 +96,7 @@ What makes this acceptable:
 `ensureRoute` takes the reservation lock, then loads the record for `routeId` **before** it computes any candidate or chooses a port.
 - **No record:** this is a first allocation. It needs an approval token (see "Approval tokens"). The adapter is the one in the token's grant. `origin` may be absent.
 - **Record exists:** the record is the **pin**: its origin and adapter never move. A caller `origin` that differs is refused with `origin_changed`. An absent `origin` means "the recorded one", never "unpinned". No token is needed, and a token that is passed is not used. A different preference, a different catalog order or a token for another adapter never moves the pin.
-- **Record in `lost`, `suspended`, `address_changed`, `uncertain` or `releasing`:** never treated as a new allocation. `lost` and `suspended` may be restored at the pinned origin (below); the other states need `releaseRoute` or `adoptRoute` first.
+- **Record in `lost`, `suspended`, `address_changed`, `uncertain` or `releasing`:** never treated as a new allocation. `lost` and `suspended` may be restored at the pinned origin (below). `uncertain` is looked at again: with a receipt the route can go on (see "Suspend and resume"), without one it needs `releaseRoute` or `adoptRoute` first. So do `address_changed` and `releasing`.
 
 A restore re-computes the recipe digest for the recorded adapter. If it differs from the digest saved on the record, the recipe changed since the route was made, and the call fails with `adapter_changed`. Gozar mutates nothing.
 
@@ -116,7 +116,7 @@ An adapter can offer a durable route only if it declares `addressStability: 'sta
 
 `creating → (usable | unverified) → (lost | address_changed) → releasing → released`, plus `uncertain`.
 
-- `lost`: the provider route is absent. Gozar does **not** re-create it on its own. The host decides, normally by calling `ensureRoute` on start. That restores a private route only if the result would have the pinned origin. A public one needs a new approval (see "Ended outside").
+- `lost`: the provider route is absent. Gozar does **not** re-create it on its own. The host decides, normally by calling `ensureRoute` on start. That restores a private route only if the result would have the pinned origin. A public one that stood needs a new approval (see "Ended outside").
 - `address_changed`: the provider would give, or gives, a different origin. **Terminal for publication.** Gozar never reports the new origin as the route's origin. The host must release, then create a new route with new consent.
 - `unverified`: the receipt exists (Gozar made the rule), but the challenge through the origin failed. No origin is published. The next `ensureRoute` or `statusServices` re-verifies. Because the receipt proves ownership, `releaseRoute` may remove the rule.
 - `creating`: an interrupted create with an exact empty-slot intent match can be finished by ensure or removed by release, even before a receipt exists.
@@ -188,6 +188,23 @@ The next call finishes it before it answers, also for a user's stop.
 | `closeRoute` | Removes the route and this file. A new route needs an approval anyway. |
 | `closeRoute` with `keepIfEnded: true` | For an app that saves the approval itself. Closes the address, keeps the route and fails like `ensureRoute`. The app ends its saved approval, then closes without the option. `forward` removes every durable route this way. |
 | `routeStatus`, `watchRoutes` | Write nothing. They show `lost` or `uncertain`. |
+
+**The gate.** A start looks more than once, and somebody can close the address between any two looks. So the looks don't
+decide whether a public address is opened again. One check does, directly before the only write that restores an address:
+without a new approval, Gozar's own record has to say that Gozar took the rule down (`suspended`) or that it never stood
+(`lost`), and there is no stop file. Everything else asks.
+
+A start that Tailscale refused, or that never reached it, saves `lost`: nothing stood, so nobody closed it, and the next
+start tries again without a question. Only when a write was sent and its outcome is unknown does the record stay
+`creating` or `uncertain`, and a public address asks. An adapter says `applied: false` on an error only
+when it is certain; an error answer to a write is not enough, so the Tailscale adapter reads the rules again.
+
+A restart of Tailscale or of the computer is not an ending: Tailscale saves its rules, and has loaded them before it says
+that it runs. Signing out of Tailscale is different. Tailscale then forgets its rules, and after the next sign-in under
+the same computer name Gozar can't tell that from a person who closed the address, so it asks.
+
+[The model](https://github.com/tnunamak/gozar/tree/main/docs/design/address-model) checks these rules, with somebody
+closing the address between any two steps.
 
 An unreadable provider or another computer name is not an ending. A private "/" that
 is only gone is restored, as before.

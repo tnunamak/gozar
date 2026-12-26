@@ -1596,6 +1596,114 @@ test('who closed it: an address closed between our look and our own write counts
   await asks(opened, 'closed right after it opened');
 });
 
+// Every place between two looks or writes of one start, not only the known ones: the address is closed after the first look, after the
+// second, and so on, until the start needs no more looks.
+const starts = {
+  'an ordinary start': async () => {},
+  'a create that was killed after its write': null,
+  'a pause that was killed before its removal': async w => { w.state.crash = 'before-apply'; await suspend(w); assert.equal((await w.record()).state, 'suspending'); },
+  'a pause that nobody could confirm': async w => { w.state.beforePost = state => { state.failure = 'denied'; }; await suspend(w); w.state.failure = null; },
+};
+for (const [label, prepare] of Object.entries(starts)) test(`who closed it: a public address closed in the middle of a start, between any two looks, opens only with a new approval: ${label}`, async t => {
+  let closings = 0;
+  for (let look = 1; ; look++) {
+    assert.ok(look < 12, 'the start ends');
+    const w = await world(t), at = `closed after look ${look}`;
+    if (prepare) { await w.ensure(at8443); await prepare(w); } else { w.state.crash = 'after-apply'; await w.ensure(at8443); }
+    assert.ok(forwardTarget(w.state.config, dnsName, 8443), `${at}: the address stands`);
+    let closed = false;
+    w.state.afterGet = { left: look, run: state => { closed = forwardTarget(state.config, dnsName, 8443) !== null; state.config = {}; } };
+    const reply = await again(w), reached = w.state.afterGet === null;
+    w.state.afterGet = null;
+    // The start needed fewer looks, or our own pause had just taken the rule down: nobody closed anything, and the address is open.
+    if (!closed) assert.equal(reply.result?.route.state, 'usable', `${at}: ${JSON.stringify(reply)}`);
+    if (!reached) break;
+    if (!closed) continue;
+    closings++;
+    assert.equal(forwardTarget(w.state.config, dnsName, 8443), null, `${at}: it is not opened again: ${JSON.stringify(reply)}`);
+    await asks(w, at);
+  }
+  assert.ok(closings >= 2, 'the start looks at least twice');
+});
+
+test('who closed it: a private address that goes away in the middle of a start comes back by itself', async t => {
+  const w = await world(t);
+  await w.ensure(at8443, { adapterId: 'tailscale-private' });
+  w.state.afterGet = { left: 1, run: state => { state.config = {}; } };
+  assert.equal((await again(w)).result?.route.state, 'usable');
+  assert.ok(forwardTarget(w.state.config, dnsName, 8443));
+});
+
+test('who closed it: a start that Tailscale refused, or could not be asked, is nobody closing the address', async t => {
+  const refusals = {
+    'an error answer': w => { w.state.refusePost = { status: 500, body: '{"error":"updating config: Unable to turn on Funnel while shields-up is enabled"}' }; },
+    'no permission': w => { w.state.refusePost = { status: 403, body: 'serve config denied' }; },
+    'an old Tailscale': w => { w.state.refusePost = { status: 404 }; },
+    'Tailscale gone after a conflict': w => { w.state.beforePost = state => { state.failure = 'denied'; }; },
+  };
+  for (const [label, refuse] of Object.entries(refusals)) for (const first of [true, false]) {
+    const w = await world(t);
+    if (!first) { await w.ensure(at8443); await suspend(w); }
+    refuse(w);
+    const failed = first ? await w.ensure(at8443) : await again(w);
+    assert.ok(failed.error && failed.error.code !== 'stopped_by_user', `${label}: ${JSON.stringify(failed)}`);
+    assert.equal((await w.record()).state, 'lost', `${label}, first: ${first}`);
+    w.state.failure = null;
+    assert.equal(await reasonOf(w), undefined);
+    const next = await again(w);
+    assert.equal(next.result?.route.state, 'usable', `${label}, first: ${first}: ${JSON.stringify(next)}`);
+  }
+});
+
+test('who closed it: a write whose outcome is unknown stays noted, and the next start asks', async t => {
+  // Tailscale keeps the new rules in memory before it writes them to disk: after this error they can still appear.
+  const unsaved = { status: 500, body: '{"error":"updating config: writing ServeConfig to StateStore: no space left on device"}' };
+  for (const fail of [w => { w.state.refusePost = unsaved; }, w => { w.state.beforePost = state => { state.crash = 'before-apply'; state.client = null; }; }]) {
+    const w = await world(t);
+    await w.ensure(at8443); await suspend(w);
+    fail(w);
+    assert.ok((await again(w)).error);
+    assert.notEqual((await w.record()).state, 'lost');
+    await asks(w, 'an unknown outcome');
+  }
+});
+
+test('who closed it: a write that was applied although Tailscale answered with an error is still ours, and is removed', async t => {
+  const w = await world(t);
+  await w.ensure(at8443); await suspend(w);
+  w.state.refusePost = { status: 500, applied: true };
+  assert.ok((await again(w)).error);
+  assert.ok(forwardTarget(w.state.config, dnsName, 8443), 'the address stands');
+  assert.notEqual((await w.record()).state, 'lost');
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.providerRemoved, true);
+  assert.deepEqual(w.state.config, {});
+});
+
+test('who closed it: a watch shows that the address is gone and writes nothing', async t => {
+  const w = await world(t);
+  const { route } = (await w.ensure(at8443)).result;
+  clearProvider(w);
+  const folder = join(w.home, 'routes');
+  const files = async () => Object.fromEntries(await Promise.all((await readdir(folder)).sort().map(async name => [name, await readFile(join(folder, name), 'utf8').catch(error => error.code)])));
+  const before = await files(), writes = w.writes().length;
+  const events = (await w.run('apiWatch', { handle: { kind: 'durable', id: route.routeId, generation: route.generation } })).result;
+  assert.equal(events[0].route.state, 'lost', JSON.stringify(events));
+  assert.equal(events[0].route.published, null);
+  assert.deepEqual(await files(), before);
+  assert.equal(w.writes().length, writes);
+  await asks(w, 'after a watch');
+});
+
+test('a route whose computer was renamed in the middle of a start is removed with its rule under the old name', async t => {
+  const w = await world(t);
+  await w.ensure(at8443); await suspend(w);
+  w.state.afterPost = state => { state.dnsName = 'other.tailnet.test'; };
+  assert.equal((await again(w)).error?.code, 'address_changed');
+  assert.ok(forwardTarget(w.state.config, dnsName, 8443), 'the rule stands under the old name');
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.providerRemoved, true);
+  assert.deepEqual(w.state.config, {});
+});
+
 test('who closed it: our own pause, seen gone, never asks, also when the reply to the removal was lost', async t => {
   for (const lost of [false, true]) {
     const w = await world(t);

@@ -372,7 +372,7 @@ test('installed forward: the exact first documentation example runs on the impor
   assert.deepEqual(providerRules(w), []);
 });
 
-test('installed forward: provider rule loss withdraws the current url and re-establishes without another consent', async t => {
+test('installed forward: a public address whose rule is gone is withdrawn at once and opens again only after another approval', async t => {
   const w = await hostWorld(t);
   const source = `import * as gozar from '@tnunamak/gozar';
 const { port, ui } = globalThis.faravanHost;
@@ -386,7 +386,7 @@ try {
   const host = await runHost(t, { entry: 'lost-rule.mjs', env: w.env, source });
   await host.report('published');
   assert.equal(providerRules(w).length, 1);
-  // A lost provider rule is a vanished serve config (what `tailscale serve reset` or a reinstalled node leaves, and how the durable
+  // A lost provider rule is a vanished serve config (what `tailscale funnel ... off` or `tailscale serve reset` leaves, and how the durable
   // route suite models loss): the whole rule of TCP listener, web handler and Funnel flag is gone and tailscaled's ETag moves on.
   // Emptying only the web handler leaves a rule the SDK reads as changed, not lost (next test).
   w.state.config = {};
@@ -404,7 +404,7 @@ try {
   host.close();
   const done = await host.report('done');
   assert.deepEqual(await host.exited, { code: 0, signal: null }, host.stderr());
-  assert.equal(done.shown.length, 1, 'unchanged disclosure does not ask again during recovery');
+  assert.equal(done.shown.length, 2, 'somebody may have closed it, so the person is asked again');
   assert.equal(done.listenerSurvived, true);
   assert.deepEqual(providerRules(w), []);
 });

@@ -38,6 +38,9 @@ const unavailable = () => (platformNow() === 'darwin'
 const denied = () => typed('provider_denied', 'Tailscale LocalAPI denied access: run `sudo tailscale set --operator=$USER`, then retry', 'sudo tailscale set --operator=$USER');
 // The Tailscale app refused the token. The token is never in this message; the file it came from names the running app.
 const deniedByApp = () => typed('provider_denied', 'The Tailscale app refused the LocalAPI credentials: quit and reopen the Tailscale app, then retry', 'quit and reopen the Tailscale app');
+// `applied: false` on an error: the request was never sent, tailscaled refused to take it, or a fresh read shows the rules unchanged.
+// Without it nobody knows.
+const notApplied = error => Object.assign(error, { applied: false });
 const unsupported = () => typed('provider_unsupported', 'Tailscale LocalAPI does not offer serve config with an ETag: upgrade tailscaled', 'upgrade tailscaled');
 
 // Platform and app discovery are replaceable so that tests run the macOS path on any host.
@@ -70,7 +73,7 @@ async function locate() {
 }
 
 async function request(path, options = {}) {
-  const where = await locate();
+  const where = await locate().catch(error => { throw notApplied(error); });
   try { return await send(where, path, options); }
   catch (error) {
     // A socket file left behind by a stopped tailscaled refuses connections. On macOS the user may have moved
@@ -103,14 +106,14 @@ function send(where, path, { method = 'GET', headers = {}, body = null } = {}) {
       reject(typed('provider_unavailable', 'Tailscale LocalAPI timed out: retry the request', 'retry'));
       req.destroy();
     });
-    req.on('error', error => reject(['EACCES', 'EPERM'].includes(error.code) ? denied()
-      : ['ECONNREFUSED', 'ENOENT'].includes(error.code) ? Object.assign(unavailable(), { refused: true }) : unavailable()));
+    req.on('error', error => reject(['EACCES', 'EPERM'].includes(error.code) ? notApplied(denied())
+      : ['ECONNREFUSED', 'ENOENT'].includes(error.code) ? Object.assign(notApplied(unavailable()), { refused: true }) : unavailable()));
     req.end(payload ?? undefined);
   }));
 }
 function checkStatus(reply) {
-  if (reply.status === 401 || reply.status === 403) throw reply.app ? deniedByApp() : denied();
-  if (reply.status === 404 || reply.status === 405) throw unsupported();
+  if (reply.status === 401 || reply.status === 403) throw notApplied(reply.app ? deniedByApp() : denied());
+  if (reply.status === 404 || reply.status === 405) throw notApplied(unsupported());
 }
 const isMap = value => value === undefined || (value !== null && typeof value === 'object' && !Array.isArray(value));
 
@@ -136,7 +139,13 @@ export async function setServeConfig(config, etag,ctx) {
   const reply = await requestFor(ctx,'/localapi/v0/serve-config', { method: 'POST', headers: { 'If-Match': etag }, body: config });
   checkStatus(reply);
   if (reply.status === 412) return false;
-  if (reply.status !== 200) throw typed('provider_failed', 'Tailscale rejected the serve config change; nothing else was changed', 'retry; check the tailscaled logs if it persists');
+  if (reply.status !== 200) {
+    const rejected = typed('provider_failed', 'Tailscale rejected the serve config change; nothing else was changed', 'retry; check the tailscaled logs if it persists');
+    // An error answer alone proves nothing. The ETag is the hash of the rules: the same one means that they are as before our write.
+    // One exception, "writing ServeConfig to StateStore" (ipn/ipnlocal/serve.go): tailscaled can still load the new rules later.
+    const unchanged = !/StateStore/.test(reply.body) && await getServeConfig(ctx).then(now => now.etag === etag, () => false);
+    throw unchanged ? notApplied(rejected) : rejected;
+  }
   return true;
 }
 

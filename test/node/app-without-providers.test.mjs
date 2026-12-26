@@ -55,7 +55,9 @@ for (const state of ['missing', 'not started', 'NeedsLogin', 'Running'])
       'Confirm this computer in Tailscale', 'Allow the address in Tailscale', 'Turn on a Tailscale public address?'].filter((_, i) => i >= first && !(i === 1 && first === 0)));
     if (state === 'missing') assert.match(pages[0].text, /needs a Tailscale account/, 'the first step says that an account is needed, and with whom');
     for (const page of pages) {
-      assert.ok(page.text, `"${page.title}" says what to do`); assert.doesNotMatch(`${page.title} ${page.text} ${page.field}`, TECHNICAL);
+      assert.ok(page.text, `"${page.title}" says what to do`);
+      // A command to type is shown as it is. The words around it are for a person.
+      assert.doesNotMatch(`${page.title} ${page.text.replace(/(run this in a terminal: )sudo systemctl start tailscaled$/, '$1')} ${page.field}`, TECHNICAL);
       assert.equal(page.hint, /^(Install|Start|Approve|Allow) /.test(page.title) ? 'When it is done, the next step comes by itself.' : null, page.title);
       if (/Install|Approve|Allow/.test(page.title)) assert.match(page.link, /^https:\/\/(login\.)?tailscale\.com\//);
     }

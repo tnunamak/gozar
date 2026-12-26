@@ -347,8 +347,9 @@ async function whileEligible(home, record, action) {
   try { const held = heldReservation.getStore(); return held ? await run(held) : await reserved(home, run); }
   catch (error) { if (error.code === 'busy') return null; throw error; }
 }
-async function refuseUserStop(dir, routeId) {
-  if (await stopped(dir, routeId)) throw refuse('stopped_by_user', 'The user stopped this route');
+async function refuseStopped(dir, routeId) {
+  const reason = await stopReason(dir, routeId);
+  if (reason) throw reason === 'ended-outside' ? endedRefusal(routeId) : refuse('stopped_by_user', 'The user stopped this route');
 }
 // A missing record can still have a user-stop tombstone after completed removal.
 export async function isUserStopped({ home = defaultHome(), routeId }) {
@@ -592,6 +593,7 @@ function view(record, current = {}, extra = {}) {
 
 // Read, decide, write with the version of the read; on `conflict` mutate nothing and re-decide from a fresh read.
 // decide(observed) returns { write: { op: 'put' | 'delete', slot, rule } } to write, or { result } to stop without a write.
+// An error says `outcomeUnknown` when a write was sent and may have been applied. After every other error nothing was written.
 async function compareAndSet(facet, ctx, decide) {
   for (let attempt = 0; attempt < casAttempts; attempt++) {
     if (attempt) await pause(casBackoffMs * attempt * (0.5 + Math.random()));
@@ -599,9 +601,11 @@ async function compareAndSet(facet, ctx, decide) {
     const decision = await decide(observed);
     if (!decision.write) return { observed, decision, written: false };
     const { op, slot, rule, identity } = decision.write;
-    const outcome = await facet[op === 'put' ? 'put' : 'delete'](ctx, { snapshot: observed.snapshot, slot, rule, identity, version: observed.version });
+    let outcome;
+    try { outcome = await facet[op === 'put' ? 'put' : 'delete'](ctx, { snapshot: observed.snapshot, slot, rule, identity, version: observed.version }); }
+    catch (error) { throw error.applied === false ? error : Object.assign(error, { outcomeUnknown: true }); }
     if (outcome === 'written') return { observed, decision, written: true };
-    if (outcome !== 'conflict') throw refuse('provider_failed', 'The provider returned an unknown write outcome; nothing else was changed', { provider: facet.family ?? null });
+    if (outcome !== 'conflict') throw refuse('provider_failed', 'The provider returned an unknown write outcome; nothing else was changed', { provider: facet.family ?? null, outcomeUnknown: true });
   }
   throw providerConflict(facet);
 }
@@ -661,6 +665,8 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     return { write: { op: 'put', slot: admitted.slot, rule: admitted.listener } };
   }).catch(async error => {
     if(error.code==='provider_conflict')await settle();
+    // Refused, or never sent: our rule doesn't stand, and nobody closed it. The approval still counts for the next start.
+    else if(saved&&!error.outcomeUnknown)await save(dir,{...record,state:'lost'});
     else if(error.code==='provider_failed'&&saved)await save(dir,{...record,state:'uncertain',cleanupDebt:{reason:'write-outcome-unconfirmed',port:record.intent.port}});
     throw error;
   });
@@ -799,8 +805,9 @@ export async function ensureRoute(request, deps) {
       if (tombstone === 'ended-outside' && !reconsent) throw endedRefusal(routeId);
     }
     if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; show durable consent again, then pass reconsent: true with a fresh approval, or run `gozar allow --route ' + routeId + '`');
+    let grant = null;
     const finish = async (record, checked) => {
-      if (tombstone) await clearStop(dir, routeId);
+      if (tombstone || grant) await clearStop(dir, routeId);
       return { schemaVersion: 1, route: view(record, { state: record.state, verification: checked }) };
     };
     let record = await load(dir, routeId);
@@ -814,7 +821,6 @@ export async function ensureRoute(request, deps) {
       if (approval.disclosureRevision !== consentDisclosureRevision(durableEntry(adapters, grant.adapterId).adapter.definition)) throw stale();
       return grant;
     };
-    let grant = null;
     if (tombstone || !record) {
       if (!approval) throw refuse('consent_required', tombstone ? 'Clearing a user stop needs a fresh approval from the catalog' : 'A new durable route needs an approval token from the catalog');
       grant = await spend();
@@ -883,6 +889,12 @@ export async function ensureRoute(request, deps) {
         await save(dir, { ...record, state: current.state, cleanupDebt: current.cleanupDebt ?? null });
         throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
       }
+      // From here on the address is opened again: the only place that does it. What the looks above saw doesn't count, for somebody can
+      // close the address between any two of them. Without a new approval our own record has to say that Gozar took the rule down.
+      if (!grant && (await stopReason(dir, routeId) || (mayStand(record) && entry.facet.isPublic?.((record.receipt ?? record.intent).rule) === true))) {
+        await endRoute(dir, record, adapters, ctx);
+        throw endedRefusal(routeId);
+      }
       // Lost: restore only at the pinned origin, never re-allocate, and only the listener the
       // user approved: a changed durable recipe would publish a different rule.
       if (record.planDigest && record.planDigest !== planDigestOf(record.adapterId, capability, record.target, pinned))
@@ -921,7 +933,7 @@ export async function ensureRoute(request, deps) {
 // The look is part of the removal: who asks for it (a pause, or `keepIfEnded`) learns here that somebody else ended the address, also when
 // that happened a moment ago. `ended` finishes such an ending.
 async function removeListener(dir, record, adapters, ctx, { suspend = false, ended = false, keepIfEnded = false } = {}) {
-  const stood = mayStand(record);
+  const stood = mayStand(record), gone = !record.receipt && ['suspended', 'lost'].includes(record.state);
   if (!suspend && record.state === 'suspended') {
     await drop(dir, record.routeId);
     return { removed: true, providerRemoved: false, cleanupDebt: null };
@@ -948,8 +960,8 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   const entry = adapters.find(item => item.id === record.adapterId && item.durable);
   if (!entry) return keep('adapter-unavailable');
   const facet = entry.durable;
-  // Nothing of ours stands: whatever is there now is not ours to remove.
-  if (!stood && !record.receipt) return complete(false);
+  // Seen gone, or never written: whatever is there now is not ours to remove. `address_changed` says neither, so that one looks.
+  if (gone) return complete(false);
   let sent = false;
   const { decision, written } = await compareAndSet(facet, ctx, async observed => {
     sent = false;
@@ -995,7 +1007,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
   const adapters = await adaptersOf(deps), ctx = durableContext(home);
   return reserved(home, async dir => {
     const reason = await stopReason(dir, routeId);
-    if (reason === 'user') await refuseUserStop(dir, routeId);
+    if (reason === 'user') await refuseStopped(dir, routeId);
     let record = await load(dir, routeId);
     if (!record) throw refuse('not_found', 'No durable route has this ID');
     if (expectedGeneration !== undefined && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
@@ -1035,7 +1047,7 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
   forgetProofs(routeId, expectedGeneration);
   if (!['remove', 'hand-back', 'dismiss'].includes(mode)) throw refuse('invalid_input', 'mode must be remove, hand-back or dismiss');
   return reserved(home, async dir => {
-    if (mode !== 'remove') await refuseUserStop(dir, routeId);
+    if (mode !== 'remove') await refuseStopped(dir, routeId);
     const record = await load(dir, routeId);
     // A handle names one generation of a route; a replaced route is not ended by a stale handle.
     if (expectedGeneration !== undefined && record && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');

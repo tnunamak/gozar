@@ -395,7 +395,8 @@ export type InspectLegacyRouteRequest = {
 };
 
 /**
- * Requires usage.kind 'durable'. Clearing a user-stop tombstone needs a fresh `approval`;
+ * Requires usage.kind 'durable'. After `stopped_by_user`, by a stop of the user or because somebody closed the public address
+ * outside Gozar (`reason: 'ended-outside'`), it needs `reconsent: true` with a fresh `approval` for the same address;
  * `reconsent: true` without `approval` fails with consent_required (revision 3).
  */
 export type EnsureRouteRequest = Query & { intent?: 'create'; usage: { kind: 'durable'; routeId: string }; approval?: Approval; reconsent?: boolean };
