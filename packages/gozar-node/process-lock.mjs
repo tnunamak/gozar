@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { processIdentity } from './process-identity.mjs';
+import { channel } from 'node:diagnostics_channel';
 
 // One exclusive lock for Linux and macOS, with no flock(1) and no native code.
 //
@@ -67,6 +68,8 @@ const removeQuietly = (path, files) => files.unlink(path).catch(error => { if (e
 // process's identity as well as the path: a record left by an earlier process that had this PID is a
 // different holder, and taking over its stale record stays the file protocol's job below.
 const queues = new Map();
+// Says that a caller now waits here behind another caller of this process. Nothing listens in normal use.
+const queuedHere = channel('gozar.process-lock.queued');
 
 function advanceQueue(key, queue) {
   while (queue.waiters.length) {
@@ -116,6 +119,7 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
       waiter.timer = setTimeout(() => giveUp(busy('Lock is held by a running process')), Math.max(0, deadline - Date.now()));
       signal?.addEventListener('abort', waiter.onAbort, { once: true });
       queue.waiters.push(waiter);
+      queuedHere.publish({ path });
     });
     promoted = true; // this caller is the active one now, even if it then gives up or fails
   } else queue.active = true;
