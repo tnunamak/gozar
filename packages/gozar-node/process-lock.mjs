@@ -61,24 +61,107 @@ async function writePrivate(path, value, files) {
 
 const removeQuietly = (path, files) => files.unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
 
+// Callers in this process queue here first, one queue for each lock path, so only the caller at the
+// front looks at the file. Without this, parallel readers in one process each poll the file lock with
+// 5 to 50 ms pauses and the list they fill waits seconds for itself. The queue is keyed by this
+// process's identity as well as the path: a record left by an earlier process that had this PID is a
+// different holder, and taking over its stale record stays the file protocol's job below.
+const queues = new Map();
+
+function advanceQueue(key, queue) {
+  while (queue.waiters.length) {
+    const waiter = queue.waiters.shift();
+    if (waiter.settled) continue;
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    waiter.signal?.removeEventListener('abort', waiter.onAbort);
+    waiter.resolve();
+    return; // the front waiter is now the active caller; the queue stays held
+  }
+  queue.active = false;
+  if (queues.get(key) === queue) queues.delete(key);
+}
+
 /**
  * Acquire the lock at `path`. Resolves with a release function. Rejects with code 'busy' when a live holder
- * keeps it for the whole wait. waitMs 0 fails at once while a live holder has it.
+ * keeps it for the whole wait. waitMs 0 fails at once while a live holder has it, also in this process.
+ * A waiting caller gives up at its own limit (or when `signal` aborts) without blocking the ones behind it.
+ * Between two callers of this process the file lock is let go and taken again, so other processes get
+ * their turn instead of waiting for a whole queue here.
  */
-export async function acquireProcessLock(path, { waitMs = 0, identity = processIdentity, files = filesOnDisk } = {}) {
+export async function acquireProcessLock(path, { waitMs = 0, identity = processIdentity, files = filesOnDisk, signal } = {}) {
+  const deadline = Date.now() + waitMs;
+  const self = await identity(process.pid);
+  // A process that cannot identify itself cannot be told apart from a dead one by others: fail closed.
+  if (!self) throw new Error('Cannot verify this process identity for lock ownership');
+  if (signal?.aborted) throw signal.reason;
+  const key = `${path}\0${self}`;
+  let queue = queues.get(key);
+  if (!queue) queues.set(key, queue = { active: false, waiters: [] });
+  let promoted = false;
+  if (queue.active || queue.waiters.length) {
+    if (waitMs <= 0) throw busy('Lock is held by a running process');
+    await new Promise((resolve, reject) => {
+      const waiter = { settled: false, resolve, signal, timer: null, onAbort: null };
+      const giveUp = error => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        signal?.removeEventListener('abort', waiter.onAbort);
+        const at = queue.waiters.indexOf(waiter);
+        if (at >= 0) queue.waiters.splice(at, 1);
+        reject(error);
+      };
+      waiter.onAbort = () => giveUp(signal.reason);
+      waiter.timer = setTimeout(() => giveUp(busy('Lock is held by a running process')), Math.max(0, deadline - Date.now()));
+      signal?.addEventListener('abort', waiter.onAbort, { once: true });
+      queue.waiters.push(waiter);
+    });
+    promoted = true; // this caller is the active one now, even if it then gives up or fails
+  } else queue.active = true;
+  let release;
+  const queued = queue.waiters.length > 0 || promoted;
+  try {
+    if (signal?.aborted) throw signal.reason;
+    release = await acquireFileLock(path, { deadline, identity, files, self, signal, queued });
+  } catch (error) {
+    advanceQueue(key, queue);
+    throw error;
+  }
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    try { await release(); } finally { advanceQueue(key, queue); }
+  };
+}
+
+async function acquireFileLock(path, { deadline, identity, files, self, signal, queued }) {
   // The optional file operations let the lock protocol be tested without a real filesystem.
   const read = name => readRecord(name, files);
   const remove = name => removeQuietly(name, files);
   const ownerPath = `${path}.owner`;
   const directory = dirname(path), prefix = `${basename(path)}.break-`;
-  const self = await identity(process.pid);
-  // A process that cannot identify itself cannot be told apart from a dead one by others: fail closed.
-  if (!self) throw new Error('Cannot verify this process identity for lock ownership');
   const token = randomUUID();
   const record = { version: 1, token, pid: process.pid, identity: self };
   const candidatePath = `${path}.cand-${token}`;
-  const deadline = Date.now() + waitMs;
   let contentionDeadline = null;
+  if (queued) {
+    // A caller in another process that is waiting on the file has its candidate file in place the
+    // whole wait. If one is there, pause once past its longest poll pause before looking at the
+    // file, so a long queue here cannot slip past it turn after turn. With nobody waiting there,
+    // this costs one directory listing and no pause.
+    const names = await files.readdir(directory).catch(() => []);
+    for (const name of names) {
+      if (!name.startsWith(`${basename(path)}.cand-`)) continue;
+      const other = await read(join(directory, name)).catch(() => null);
+      if (other && !other.invalid && other.identity !== self &&
+          await identity(other.pid).then(current => current === other.identity).catch(() => false)) {
+        await sleep(pollMaxMs + 5);
+        break;
+      }
+    }
+  }
   await writePrivate(candidatePath, record, files);
   const alive = value => identity(value.pid).then(current => current === value.identity);
   let delay = pollMinMs, retries = 0;
@@ -96,6 +179,7 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
       if (outcome === 'contended') contentionDeadline ??= Date.now() + breakContentionCapMs;
       else contentionDeadline = null;
       const limit = outcome === 'contended' ? Math.max(deadline, contentionDeadline) : deadline;
+      if (signal?.aborted) throw signal.reason;
       if (Date.now() >= limit) throw busy(outcome === 'invalid' ? `Lock record ${ownerPath} is unreadable; remove it if no process holds the lock` : 'Lock is held by a running process');
       await sleep(Math.min(delay, Math.max(1, limit - Date.now())));
       delay = Math.min(pollMaxMs, delay * 2);

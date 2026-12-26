@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile, readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readdir, readFile, open, unlink } from 'node:fs/promises';
+import { link as linkCallback } from 'node:fs';
+import { promisify } from 'node:util';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { acquireProcessLock } from '../../packages/gozar-node/process-lock.mjs';
+import { acquireProcessLock, withProcessLock } from '../../packages/gozar-node/process-lock.mjs';
 import { withExclusiveLock } from '../../packages/gozar-node/service-state.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 
@@ -139,4 +141,97 @@ test('withExclusiveLock keeps its contract: busy code, bounded wait, private anc
   // A lock file with loose permissions is refused, as before.
   await writeFile(join(path, '..', 'loose.lock'), '', { mode: 0o644 });
   await assert.rejects(withExclusiveLock(join(path, '..', 'loose.lock'), async () => {}), /chmod 600/);
+});
+
+test('parallel callers in one process queue instead of pausing on the file lock', async t => {
+  const path = join(await scratch(t), 'j.lock');
+  // Count the pauses by their cause: a failed try at the owner file is what each 5 to 50 ms pause
+  // waits between. Queued callers never try while another caller here holds the lock.
+  let failedTries = 0;
+  const files = {
+    link: async (from, to) => {
+      try { return await promisify(linkCallback)(from, to); }
+      catch (error) { if (to === `${path}.owner` && error.code === 'EEXIST') failedTries++; throw error; }
+    },
+    open, readdir, unlink,
+  };
+  let inside = 0, peak = 0, finished = 0;
+  const worker = async () => {
+    const release = await acquireProcessLock(path, { waitMs: 20_000, files });
+    inside++; peak = Math.max(peak, inside);
+    await sleep(15);
+    inside--; finished++;
+    await release();
+  };
+  await Promise.all(Array.from({ length: 12 }, worker));
+  assert.equal(finished, 12);
+  assert.equal(peak, 1);
+  assert.equal(failedTries, 0, 'callers in this process paused on the file lock instead of queueing');
+});
+
+test('without a wait, a lock held in this process still fails at once as busy', async t => {
+  const path = join(await scratch(t), 'k.lock');
+  const release = await acquireProcessLock(path, { waitMs: 0 });
+  const waiting = acquireProcessLock(path, { waitMs: 10_000 });
+  await sleep(20); // the waiting caller is in the queue
+  const started = Date.now();
+  await assert.rejects(acquireProcessLock(path, { waitMs: 0 }), { code: 'busy' });
+  assert.ok(Date.now() - started < 1000);
+  await release();
+  await (await waiting)();
+});
+
+test('a waiting caller gives up at its own limit and does not block the ones behind it', async t => {
+  const path = join(await scratch(t), 'l.lock');
+  const release = await acquireProcessLock(path, { waitMs: 0 });
+  const short = acquireProcessLock(path, { waitMs: 120 });
+  await sleep(20);
+  const behind = acquireProcessLock(path, { waitMs: 10_000 });
+  await assert.rejects(short, { code: 'busy' });
+  await release();
+  await (await behind)();
+});
+
+test('a long queue in this process still lets another process take its turn', async t => {
+  const path = join(await scratch(t), 'm.lock');
+  const order = [];
+  const release = await acquireProcessLock(path, { waitMs: 0 });
+  const queued = [1, 2].map(n => (async () => {
+    const held = await acquireProcessLock(path, { waitMs: 10_000 });
+    order.push(`here-${n}`);
+    await sleep(10);
+    await held();
+  })());
+  await sleep(20); // both callers here are queued
+  const child = spawn(process.execPath, [holderScript, path], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  t.after(async () => { child.kill('SIGKILL'); await exited; });
+  const otherHeld = new Promise(resolve => child.stdout.once('data', () => { order.push('other'); resolve(); }));
+  await sleep(200); // the other process is waiting on the file lock
+  await release();
+  await otherHeld;
+  assert.deepEqual(order, ['other'], 'the queue here kept the file lock from the other process');
+  child.kill('SIGKILL');
+  await exited;
+  await Promise.all(queued);
+  assert.deepEqual(order, ['other', 'here-1', 'here-2']);
+});
+
+test('an error or an abort frees the next caller, and taking the lock inside its own turn is as before', async t => {
+  const path = join(await scratch(t), 'n.lock');
+  const failing = withProcessLock(path, async () => {
+    // Inside its own turn: no wait is busy at once, a wait gives up at its own limit.
+    await assert.rejects(acquireProcessLock(path, { waitMs: 0 }), { code: 'busy' });
+    await assert.rejects(acquireProcessLock(path, { waitMs: 120 }), { code: 'busy' });
+    throw new Error('boom');
+  }, { waitMs: 10_000 });
+  await sleep(20);
+  const controller = new AbortController();
+  const aborted = acquireProcessLock(path, { waitMs: 10_000, signal: controller.signal });
+  await sleep(20);
+  const behind = acquireProcessLock(path, { waitMs: 10_000 });
+  controller.abort();
+  await assert.rejects(aborted, { name: 'AbortError' });
+  await assert.rejects(failing, { message: 'boom' });
+  await (await behind)();
 });
