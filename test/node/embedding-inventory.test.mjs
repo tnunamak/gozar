@@ -250,7 +250,7 @@ const approvedWayCopy = {
   "sentenceName": "Tailscale",
   "address": "You get a public web address that stays the same.",
   "cost": "It is free and needs a Tailscale account.",
-  "needs": "Tailscale must already be installed and signed in on this computer, with Funnel allowed for your Tailscale network.",
+  "needs": "The Tailscale app, signed in on this computer, with Funnel allowed for your Tailscale network. The setup asks for what is missing, step by step.",
   "readers": "Tailscale carries everything that passes through but cannot read it. Only this computer can.",
   "confirm": {
    "title": "Turn on a Tailscale public address?",
@@ -310,7 +310,7 @@ const approvedWayCopy = {
   "sentenceName": "Tailscale",
   "address": "You get an address that works only on devices in your Tailscale network, and it stays the same.",
   "cost": "It needs a Tailscale account. Check your Tailscale plan for cost.",
-  "needs": "Tailscale must already be installed and signed in on this computer.",
+  "needs": "The Tailscale app, signed in on this computer. The setup asks for what is missing, step by step.",
   "readers": "Only this computer can read what passes through. Anyone your Tailscale network allows can connect, and on a shared network that can include other people.",
   "confirm": {
    "title": "Turn on an address on your Tailscale network?",

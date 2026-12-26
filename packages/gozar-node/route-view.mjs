@@ -190,9 +190,9 @@ const defaults = {
       if (!route) throw gozarError('route_not_found', `No durable route ${handle.id}`);
       return route;
     },
-    async close({ home, handle }, { adapters } = {}) {
+    async close({ home, handle, keepIfEnded }, { adapters } = {}) {
       const { releaseRoute } = await import('./durable-route.mjs');
-      return releaseRoute({ routeId: handle.id, mode: 'remove', home, expectedGeneration: handle.generation }, { adapters });
+      return releaseRoute({ routeId: handle.id, mode: 'remove', home, expectedGeneration: handle.generation, keepIfEnded: keepIfEnded === true }, { adapters });
     },
   },
   // A recorded session of an earlier Gozar version. This version never runs its controller: status is the recorded

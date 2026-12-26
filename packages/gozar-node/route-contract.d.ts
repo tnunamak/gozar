@@ -334,7 +334,9 @@ export type GozarErrorCode =
 export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; message: string; nextAction: Action | null } };
 
 /** What JS callers catch: `.code` and `.nextAction` carry the same data as the CLI GozarError envelope. */
-export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;reason?:import('./embedding-contract.js').ConfigurationMigrationReason;migration?:import('./embedding-contract.js').ConfigurationMigration }
+export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;
+  /** With `stopped_by_user`: 'ended-outside' when somebody ended or changed the address outside Gozar; absent for a stop by the user. */
+  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside';migration?:import('./embedding-contract.js').ConfigurationMigration }
 
 // --- Results and records ------------------------------------------------------------------------
 
@@ -447,7 +449,15 @@ export type ExposeRequest = Query & {
 
 export type RouteRef = { home: string; handle: Handle };
 export type SuspendRouteRequest = RouteRef & { handle: Handle & { kind: 'durable' } };
-export type CloseRouteRequest = RouteRef & { mode: 'remove' };
+export type CloseRouteRequest = RouteRef & {
+  mode: 'remove';
+  /**
+   * Durable routes only, for an app that saves its user's approval itself. When somebody ended the address outside Gozar, the call
+   * closes it, keeps the route and is refused with `stopped_by_user` and `reason: 'ended-outside'`. End your saved approval, then call
+   * again without this option. Without it the route is removed and nothing tells you who ended the address.
+   */
+  keepIfEnded?: boolean;
+};
 export type WatchRoutesRequest = RouteRef & { signal: AbortSignal; intervalMs?: number };
 export type SetRoutePreferencesRequest = {
   profileHome: string;

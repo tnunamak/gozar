@@ -21,7 +21,7 @@
       "sentenceName": "Tailscale",
       "address": "You get an address that works only on devices in your Tailscale network, and it stays the same.",
       "cost": "It needs a Tailscale account. Check your Tailscale plan for cost.",
-      "needs": "Tailscale must already be installed and signed in on this computer.",
+      "needs": "The Tailscale app, signed in on this computer. The setup asks for what is missing, step by step.",
       "readers": "Only this computer can read what passes through. Anyone your Tailscale network allows can connect, and on a shared network that can include other people.",
       "confirm": {
         "title": "Turn on an address on your Tailscale network?",
@@ -47,14 +47,14 @@
       "tailscale-operator": {
         "person": {
           "title": "Let this app control Tailscale",
-          "obtainHelp": "Open a terminal and run the command shown here, with the name you use on this computer in place of <local-user>.",
+          "obtainHelp": "Open a terminal and run: sudo tailscale set --operator=<local-user>. Put the name you use on this computer in place of <local-user>.",
           "fieldLabel": null
         }
       },
       "tailscale-daemon": {
         "person": {
           "title": "Start Tailscale",
-          "obtainHelp": "Open the Tailscale app and connect it. On Linux, run the command shown here in a terminal.",
+          "obtainHelp": "Open the Tailscale app and connect it. On Linux, run this in a terminal: sudo systemctl start tailscaled",
           "fieldLabel": null
         }
       },

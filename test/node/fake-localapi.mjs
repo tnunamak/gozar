@@ -6,7 +6,8 @@
 // Hooks: beforePost(state) runs when a POST arrives, before the ETag check, so a test can
 // inject a foreign edit between Gozar's GET and its POST. crash ('before-apply' | 'after-apply')
 // kills the client process around the write. createProxy makes the provider store a different
-// proxy than requested, to model a readback mismatch. failure selects a typed transport failure.
+// proxy than requested, to model a readback mismatch. afterPost(state) runs right after a write was applied, and dropReply loses
+// the reply to it. failure selects a typed transport failure.
 import http from 'node:http';
 
 export async function startFakeLocalApi(socketPath, initial = {}) {
@@ -29,7 +30,7 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
       }
       if (req.url !== '/localapi/v0/serve-config') return send(res, 404, '404 page not found');
       if (req.method === 'GET') {
-        if (state.pendingReadbackFailure) { state.pendingReadbackFailure = false; return send(res, 500, 'readback failed'); }
+        if (state.pendingReadbackFailure) { state.pendingReadbackFailure--; return send(res, 500, 'readback failed'); }
         if (state.failure === 'bad-shape') return send(res, 200, '[1,2]', { Etag: etag() });
         const empty = !Object.keys(state.config).length;
         return send(res, 200, empty ? 'null' : JSON.stringify(state.config), state.failure === 'no-etag' ? {} : { Etag: etag() });
@@ -50,7 +51,9 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
       state.writes.push(structuredClone(state.config));
       state.etag++;
       if (state.crash === 'after-apply') { state.crash = null; state.client?.kill('SIGKILL'); return req.socket.destroy(); }
-      if (state.failReadback) { state.failReadback = false; state.pendingReadbackFailure = true; }
+      if (state.afterPost) { const hook = state.afterPost; state.afterPost = null; hook(state); state.etag++; }
+      if (state.failReadback) { state.pendingReadbackFailure = Number(state.failReadback); state.failReadback = false; }
+      if (state.dropReply) { state.dropReply = false; return req.socket.destroy(); }
       send(res, 200, '');
     });
   });

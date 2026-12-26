@@ -998,11 +998,29 @@ export class ManagedRun {
 
   // --- Owned effects: removal, operation journal, setup operations ------------------------------------
 
-  /** Remove one owned route honestly: a confirmed receipt, an unconfirmed view, or a typed refusal. */
+  /** The provider side ended what the person approved: saved before anything else, so the next opening asks. */
+  endApproval() {
+    return this.save(content => content.approval && !content.approval.endedAt
+      ? { ...content, approval: { ...content.approval, endedAt: this.iso() } } : null);
+  }
+
+  /**
+   * Remove one owned route honestly: a confirmed receipt, an unconfirmed view, or a typed refusal. Every removal of this run goes
+   * through here. When somebody else ended a lasting address, the engine keeps the route until the approval saved here has ended
+   * too; a removal without that would forget who closed it.
+   */
   removeRoute(handle) {
     return this.track((async () => {
-      try { return await this.api.closeRoute({ home: this.home, handle, mode: 'remove' }); }
-      catch (error) {
+      const remove = extra => this.api.closeRoute({ home: this.home, handle, mode: 'remove', ...extra });
+      try {
+        if (handle.kind !== 'durable') return await remove();
+        try { return await remove({ keepIfEnded: true }); }
+        catch (error) {
+          if (error?.reason !== 'ended-outside') throw error;
+          await this.endApproval();
+          return await remove();
+        }
+      } catch (error) {
         const normalized = normalizeError(error);
         // The library's own answer that cleanup is owed: it stays owed, whatever else is known about the route.
         if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' } };
@@ -1948,6 +1966,8 @@ export class ManagedRun {
         return null;
       }
       await this.retainFailedAllocation(normalized, operationId);
+      // The engine still held this address from before, and somebody had ended it. It is settled now, so ask again.
+      if (normalized.reason === 'ended-outside') return null;
       throw normalized;
     }
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
@@ -2369,8 +2389,7 @@ export class ManagedRun {
     const consentMoved = view?.consentChange && view.consentChange.oldDigest !== view.consentChange.newDigest;
     if (type === 'consent_changed' || consentMoved) {
       // The provider side withdrew the consent this route ran under: that approval is ended, persisted first.
-      await this.save(content => content.approval && !content.approval.endedAt
-        ? { ...content, approval: { ...content.approval, endedAt: this.iso() } } : null);
+      await this.endApproval();
       return 'lost';
     }
     if (type === 'terminal' || GONE_STATES.has(view?.state) ||

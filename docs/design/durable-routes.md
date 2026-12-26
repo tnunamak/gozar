@@ -116,7 +116,7 @@ An adapter can offer a durable route only if it declares `addressStability: 'sta
 
 `creating → (usable | unverified) → (lost | address_changed) → releasing → released`, plus `uncertain`.
 
-- `lost`: the provider route is absent. Gozar does **not** re-create it on its own. The host decides, normally by calling `ensureRoute` on start. That restores the route only if the result would have the pinned origin.
+- `lost`: the provider route is absent. Gozar does **not** re-create it on its own. The host decides, normally by calling `ensureRoute` on start. That restores a private route only if the result would have the pinned origin. A public one needs a new approval (see "Ended outside").
 - `address_changed`: the provider would give, or gives, a different origin. **Terminal for publication.** Gozar never reports the new origin as the route's origin. The host must release, then create a new route with new consent.
 - `unverified`: the receipt exists (Gozar made the rule), but the challenge through the origin failed. No origin is published. The next `ensureRoute` or `statusServices` re-verifies. Because the receipt proves ownership, `releaseRoute` may remove the rule.
 - `creating`: an interrupted create with an exact empty-slot intent match can be finished by ensure or removed by release, even before a receipt exists.
@@ -157,26 +157,46 @@ A failed or conflicting delete retains the receipt; it never abandons ownership.
 `ensureRoute` looks again. If exactly the receipted rule stands, the route goes on
 and nothing is written; `suspendRoute` does the same for `uncertain`. If nothing
 stands there and only the outcome of Gozar's own removal was unknown, it finishes
-the pause and restores. A private route is also restored when the rule that was in
+the pause and restores a private route; for a public one it asks. A private route is also restored when the rule that was in
 its place is gone. Another program's rule keeps a private route `uncertain`.
 
 **Ended outside.** Whoever ends a public address with the provider's own tools has
 the last word on it. `tailscale funnel --https=PORT off` removes "/" itself, and
-`tailscale serve` makes it private. So when a look succeeds, the computer has the
-same name, and the public "/" of a receipted route is gone, private or another
-program's, `ensureRoute` and `suspendRoute` treat the route as stopped. The same
-holds when the reach of a private "/" was changed. In this order, so that a kill in
-between loses nothing:
+`tailscale serve` makes it private. Every entrance asks the same question, in
+`endedOutside`: by the record the route's rule may stand (`creating`, `usable`,
+`unverified`, `uncertain`, `suspending`, `releasing`), a look succeeded under the
+same computer name, the rule is public, and exactly this rule is not there. Then
+somebody ended it. The same holds when the reach of a private "/" was changed.
+
+A program can be killed after Gozar's own removal and before its note. From outside
+that looks the same, so Gozar asks then too. It avoids the question where it can:
+when the answer to a removal is lost or the look after it fails, it looks once more
+in the same step, and a rule that is gone then was removed by Gozar.
+
+In this order, so that a kill in between loses nothing:
 1. write the stop file with `reason: "ended-outside"` (never over a user's stop);
 2. remove "/" if it is still the route's own entry, whatever the switch says;
 3. save the record as `suspended`. It keeps the origin, the slot and the approval.
 
-`ensureRoute` then answers `stopped_by_user` until it gets `reconsent: true` with a
-fresh approval for the same adapter and address. That approval replaces the saved
-one, and the file goes last, after the address is open again. `suspendRoute` answers
-`suspended`, so an update is never held up. Removing the route removes this file too.
+A stop file beside a record whose rule may stand means that the closing was cut off.
+The next call finishes it before it answers, also for a user's stop.
+
+| Call | Ended outside |
+|---|---|
+| `ensureRoute` | Fails with `stopped_by_user` and `reason: "ended-outside"` until it gets `reconsent: true` with a fresh approval for the same adapter and address. That approval replaces the saved one, and the file goes last, after the address is open again. |
+| `suspendRoute` | Answers `suspended`, so an update is never held up. |
+| `closeRoute` | Removes the route and this file. A new route needs an approval anyway. |
+| `closeRoute` with `keepIfEnded: true` | For an app that saves the approval itself. Closes the address, keeps the route and fails like `ensureRoute`. The app ends its saved approval, then closes without the option. `forward` removes every durable route this way. |
+| `routeStatus`, `watchRoutes` | Write nothing. They show `lost` or `uncertain`. |
+
 An unreadable provider or another computer name is not an ending. A private "/" that
 is only gone is restored, as before.
+
+**Not proven to be Gozar's.** Two rules at the route's own place are never removed:
+one with another switch when there is no receipt, and one that somebody put back
+after Gozar had seen its own gone. The route then shows `uncertain`, not
+`suspended`, because the address is not closed. A new approval for exactly this
+address takes over exactly this rule, without a provider write.
 
 The table names engine refusals. At the route API and CLI boundary, `uncertain`
 becomes `cleanup_debt`; `adapter_changed`, `port_occupied`, `reserved` and
@@ -191,7 +211,7 @@ becomes `cleanup_debt`; `adapter_changed`, `port_occupied`, `reserved` and
 | `reserved` | Another route or session holds the listener or slot. Resolve that reservation before resuming. |
 | `route_conflict` | The handle generation is stale. Read the current route before acting. |
 | `handing_back`, `route_releasing` | Finish the hand-back or release before suspending. |
-| `stopped_by_user` | Resume is blocked by a user stop. Only renewed consent or `gozar allow` can clear it. |
+| `stopped_by_user` | Resume is blocked by a user stop, or somebody ended the address outside Gozar (`reason: "ended-outside"`). Only renewed consent or `gozar allow` can clear it. |
 
 Provider failures keep the recorded intent and receipt for retry. Hand-back of a
 suspended route is refused because there is no receipt to transfer (`not_owned`,
@@ -244,7 +264,7 @@ The record and its exact intended rule are written and fsynced before the provid
 
 | Recovery observation | Status and next action |
 |---|---|
-| Intent, no receipt, rule absent | `lost`; ensure may restore only the pinned origin. |
+| Intent, no receipt, rule absent | `lost`; ensure may restore only the pinned origin. A public one asks first. |
 | Intent with empty-slot evidence, exact deep-equal rule at the pinned identity and slot, no foreign claim | `creating`; ensure reads back, saves a receipt, verifies and publishes without another provider write. Release or user stop removes by exact compare-and-delete. |
 | Intent with missing empty-slot evidence, a different rule, or a foreign claim | `uncertain`; release keeps cleanup debt and dismiss may drop that released record while leaving the rule. |
 | Receipt present | Normal reconciliation and exact compare-and-delete. |

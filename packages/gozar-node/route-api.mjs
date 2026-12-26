@@ -98,7 +98,7 @@ export function createRouteApi(deps = {}) {
       const review=setupConsentReview({registryId:resolved.registryId,adapter,providerId:adapter.id,configuration,draftId,action,facts:catalogFactsFor(inspection&&inspection.live!==false?inspection:{adapter})});
       return {...safeSetupAction(action),consent:consentSnapshot(review),...(!needsSetupOperation(action)&&{review:{canonicalInput:review.canonicalInput}})};
     } }); };
-  const publicError=cause=>{const normalized=normalizeError(cause),error=gozarError(normalized.code,normalized.message,normalized.nextAction?(needsSetupOperation(normalized.nextAction)?safeSetupAction(normalized.nextAction):structuredClone(normalized.nextAction)):null);if(normalized.route)error.route=structuredClone(normalized.route);if(cause?.code==='configuration_migration_required'){const migration=publicMigrationDetails(cause.migration);if(migration){error.reason=migration.reason;error.migration=migration;}}return error;};
+  const publicError=cause=>{const normalized=normalizeError(cause),error=gozarError(normalized.code,normalized.message,normalized.nextAction?(needsSetupOperation(normalized.nextAction)?safeSetupAction(normalized.nextAction):structuredClone(normalized.nextAction)):null);if(normalized.route)error.route=structuredClone(normalized.route);if(normalized.reason==='ended-outside')error.reason=normalized.reason;if(cause?.code==='configuration_migration_required'){const migration=publicMigrationDetails(cause.migration);if(migration){error.reason=migration.reason;error.migration=migration;}}return error;};
   const guard = async action => { try { return structuredClone(await action()); } catch (error) { throw publicError(error); } };
   const setupDeps=async request=>{
     const context=await shared(request);
