@@ -798,13 +798,17 @@ test('output without an owned resource yields no diagnostics and consumes no seq
 });
 
 test('initial create URL is handled by the core result and never re-emitted as a route change', async t => {
-  const recipe = { kind: 'spawn', program, args: ['-e', 'process.stdout.write("https://a.lhr.life\\n");setTimeout(()=>process.stdout.write("https://b.lhr.life\\n"),120);setInterval(()=>{},1000)'],
-    timeoutMs: 1000, maxOutputBytes: 4096, longRunning: true, collectMs: 30 };
-  const { driver } = await fixture(t, { create: recipe });
+  const { driver, directory } = await fixture(t, {});
+  // The second address is printed only when the test asks for it, after the create has returned. By the clock alone, a busy machine can
+  // deliver both at once, and then both belong to the create result.
+  const ask = join(directory, 'print-the-second');
+  const recipe = { kind: 'spawn', program, args: ['-e', 'const fs=require("node:fs");process.stdout.write("https://a.lhr.life\\n");const wait=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(wait);process.stdout.write("https://b.lhr.life\\n");setInterval(()=>{},1000);}},20)', ask],
+    timeoutMs: 20_000, maxOutputBytes: 4096, longRunning: true, collectMs: 30 };
+  driver.adapters[0].recipes.create = recipe;
   const lines = [];
   let timeout;
   const laterRoute = new Promise((resolve, reject) => {
-    timeout = setTimeout(() => reject(new Error('Timed out waiting for the later route output')), 2000);
+    timeout = setTimeout(() => reject(new Error('Timed out waiting for the later route output')), 30_000);
     driver.onProcessOutput = event => {
       if (event.completeLine === undefined) return;
       lines.push(event.completeLine);
@@ -815,6 +819,8 @@ test('initial create URL is handled by the core result and never re-emitted as a
     await persist(driver);
     const result = await driver.execute(effect(recipe, 'create'));
     assert.equal(result.ok, true);
+    assert.equal(result.result.stdout, 'https://a.lhr.life\n');
+    await writeFile(ask, '');
     await laterRoute;
     assert.deepEqual(lines, ['https://b.lhr.life']);
   } finally {

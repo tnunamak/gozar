@@ -254,13 +254,11 @@ test('the expose request field ingress: { mark } is checked before anything is s
 /** A controller module whose stub adapter records the address its provider would forward to. The gate is on: no `validation: 'none'`. */
 async function gatedController(t, { failCreate = false } = {}) {
   const dir = await scratch(t), seen = join(dir, 'gate-target.txt'), module = join(dir, 'controller.mjs');
-  await writeFile(module, `import { readFileSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { properties, stubAdapter } from ${JSON.stringify(helperUrl)};
+  await writeFile(module, `import { writeFileSync } from 'node:fs';
+import { adoptFixtureIdentity, properties, stubAdapter } from ${JSON.stringify(helperUrl)};
 export default async function () {
   // The proof names this controller's identity; the owner side would write it from the embedding host.
-  const file = process.argv[3] + '/bootstrap.json', bootstrap = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: randomUUID() } }));
+  adoptFixtureIdentity(process.argv[3]);
   const caps = properties(), adapter = stubAdapter('stub-a'), { create } = adapter;
   // The provider's origin is the gate itself, so the controller's own proof reaches the gate it started.
   adapter.create = async (ctx, plan) => { writeFileSync(${JSON.stringify(seen)}, plan.effects[0].target);

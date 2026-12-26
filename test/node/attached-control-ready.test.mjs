@@ -19,10 +19,9 @@ async function delayedControlFixture(t, { failCreate }) {
   const dir = await scratch(t), marks = join(dir, 'marks.log'), module = join(dir, 'controller.mjs');
   await writeFile(module, `import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { stubAdapter } from ${JSON.stringify(helperUrl)};
+import { adoptFixtureIdentity, stubAdapter } from ${JSON.stringify(helperUrl)};
 const mark = event => appendFileSync(${JSON.stringify(marks)}, event + '\\n');
 const rename = fsp.rename;
 fsp.rename = async (from, to) => {
@@ -32,8 +31,7 @@ fsp.rename = async (from, to) => {
 syncBuiltinESMExports();
 export default async function () {
   const directory = process.argv[3];
-  const file = join(directory, 'bootstrap.json'), bootstrap = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: randomUUID() } }));
+  adoptFixtureIdentity(directory);
   const adapter = stubAdapter('stub-a');
   const { create, remove } = adapter;
   adapter.create = async (...args) => {
@@ -97,10 +95,9 @@ async function lateCloseFixture(t) {
   await writeFile(module, `import fsp from 'node:fs/promises';
 import net from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { stubAdapter } from ${JSON.stringify(helperUrl)};
+import { adoptFixtureIdentity, stubAdapter } from ${JSON.stringify(helperUrl)};
 const mark = event => appendFileSync(${JSON.stringify(marks)}, event + '\\n');
 let failed = false, held = false, closeArrived, retirementBegan;
 const closeRequest = new Promise(resolve => { closeArrived = resolve; });
@@ -133,8 +130,7 @@ fsp.lstat = async (path, ...rest) => {
 syncBuiltinESMExports();
 export default async function () {
   const directory = process.argv[3];
-  const file = join(directory, 'bootstrap.json'), bootstrap = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: randomUUID() } }));
+  adoptFixtureIdentity(directory);
   mark('pid=' + process.pid);
   const adapter = stubAdapter('stub-a');
   adapter.verify = async () => { failed = true; return { status: 'failed', checkedAt: new Date().toISOString() }; };

@@ -31,12 +31,12 @@ async function world(t, mode = 'ok') {
   let dispose;
   const home = await scratch({ after: hook => { dispose = hook; } });
   const directory = join(home, `port-${PORT}`), module = join(home, 'controller.mjs'), owner = join(home, 'owner.mjs');
-  await writeFile(module, `import { readFileSync, writeFileSync } from 'node:fs';
+  await writeFile(module, `import { writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { stubAdapter } from ${url('test/node/route-schema-check.mjs')};
+import { adoptFixtureIdentity, stubAdapter } from ${url('test/node/route-schema-check.mjs')};
 export default async function () {
-  const directory = process.argv[3], file = directory + '/bootstrap.json', bootstrap = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: 'fixture-host-boot' } }));
+  const directory = process.argv[3];
+  adoptFixtureIdentity(directory, 'fixture-host-boot');
   const adapter = stubAdapter('stub-b'), create = adapter.create.bind(adapter), remove = adapter.remove.bind(adapter);
   const mode = ${JSON.stringify(mode)};
   adapter.create = async (ctx, plan) => {

@@ -52,9 +52,10 @@ export class SessionAllocation {
     const parser = this.adapters.find(item => item.id === row.adapterId)?.recipes?.create?.parser;
     const prefix = parser?.kind === 'url' ? parser.prefix : undefined;
     if (!prefix || !line.includes(prefix)) return;
-    // Candidate tokens only: a prefix up to the next space or escape. The core's parser alone accepts or refuses each one.
+    // Candidate tokens only: a prefix up to the next space, escape or quotation mark (some relays announce in JSON). The core's parser
+    // reads the whole line and alone accepts or refuses each one.
     for (let at = line.indexOf(prefix); at !== -1; at = line.indexOf(prefix, at + 1)) {
-      const origin = line.slice(at).split(/[\s\u001b]/, 1)[0];
+      const origin = line.slice(at).split(/[\s"\u001b]/, 1)[0];
       let verdict;
       try {
         verdict = this.step({ state: this.state, adapters: this.adapters, requirements: this.requirements, host: { ...this.driver.host, nowMs: this.driver.nowMs() },

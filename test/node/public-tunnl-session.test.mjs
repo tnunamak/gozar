@@ -123,6 +123,17 @@ test('the invalid canned hostname of a generic fixture is refused: no route is p
  for(const {child} of w.ledger.values())assert.ok(child.exitCode!==null||child.signalCode!==null);
 });
 
+test('two addresses in the first output: neither is published or checked, and nothing stays owned',async t=>{
+ const w=await world(t,{announce:()=>EVENT('https://first-name.tunnl.gg')+EVENT('https://second-name.tunnl.gg')});
+ const c=await w.candidate();assert.ok(c.candidateToken);
+ const error=await w.api.expose({...w.q,wait:'verified',approval:w.approval(c)}).then(()=>null,e=>e);
+ assert.ok(error,'the start says that it failed');
+ assert.equal(error.route?.published??null,null);
+ assert.deepEqual(w.fetched,[]);
+ assert.equal((await w.api.closeRoute({home:w.home,handle:error.route.handle,mode:'remove'})).cleanup.state,'confirmed');
+ for(const {child} of w.ledger.values())assert.ok(child.exitCode!==null||child.signalCode!==null);
+});
+
 // A provider the library has never heard of, written as data only: same recipe lifecycle (private known_hosts, owned
 // installation identity, output parser), a different relay hostname and a different JSON event shape. It runs on the same
 // generic runtime, so the runtime holds no tunnl-specific code path.
