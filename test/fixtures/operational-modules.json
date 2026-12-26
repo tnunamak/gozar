@@ -7,7 +7,7 @@
     "providers/_shared/stream-proof.mjs": "fc8fc7f3ce8b36303d4eabc5462d8ecb7178510d234d613edf56cea26e05a2e4",
     "providers/_shared/tailscale-adopt.mjs": "a265c0bcd587c9b8bf8b28c59eda12517b8efc7e6a00b7f708f71419511355da",
     "providers/_shared/tailscale-app-discovery.mjs": "82612faef8d6e89ef21e7cba87cb54a01f0f0a529cb90ae262fa608231b9354a",
-    "providers/_shared/tailscale-localapi.mjs": "e41a60a92bb715c4eefc90bfe5d0ca506b5d9e0e58f434031129b036e63cb927",
+    "providers/_shared/tailscale-localapi.mjs": "cfdb1d64087e5daac0692d3d4a422463c0c86d8e1da164944b3f7af4548150e9",
     "providers/_shared/tailscale-program.mjs": "63802b8b89216568fb357d1379572a965a9724d0f4bab9083d22f179fae2cbc8",
     "providers/_shared/tailscale-serve.mjs": "c58290b47ec13cbf01075488ff23367eb9a19021b0d0a123d17a201ea1358fe1",
     "providers/_shared/token-process.mjs": "497eeb8fc11d74a742b10404e54d8afdd9875928ef795f0a788b3ef2aec03efd",
