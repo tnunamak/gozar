@@ -54,6 +54,8 @@ export function tailscaleDurable(definition, { transport = localapi } = {}) {
     own: (snapshot, slot, identity = snapshot.dnsName) => rootAt(snapshot.config, identity, slot),
     // The same "/" to the same target, also when somebody changed the port's public switch: it may still be removed.
     sameEntry: (current, rule) => isDeepStrictEqual({ ...current, funnel: null }, { ...rule, funnel: null }),
+    // Open to the whole internet. Whoever ends such an address has the last word: it opens again only with a new approval.
+    isPublic: rule => rule?.funnel === true,
     placeable: (snapshot, slot, rule) => placeable(snapshot.config, snapshot.dnsName, slot, rule),
     foreign: (snapshot, slot, identity = snapshot.dnsName) => Boolean(foreground(snapshot.config, identity, slot)),
     occupied: (snapshot, slot) => occupied(snapshot.config, snapshot.dnsName, slot),

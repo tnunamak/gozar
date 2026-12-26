@@ -157,8 +157,26 @@ A failed or conflicting delete retains the receipt; it never abandons ownership.
 `ensureRoute` looks again. If exactly the receipted rule stands, the route goes on
 and nothing is written; `suspendRoute` does the same for `uncertain`. If nothing
 stands there and only the outcome of Gozar's own removal was unknown, it finishes
-the pause and restores. In every other case somebody changed or removed the rule:
-the refusal stays, because opening again would undo what they did.
+the pause and restores. A private route is also restored when the rule that was in
+its place is gone. Another program's rule keeps a private route `uncertain`.
+
+**Ended outside.** Whoever ends a public address with the provider's own tools has
+the last word on it. `tailscale funnel --https=PORT off` removes "/" itself, and
+`tailscale serve` makes it private. So when a look succeeds, the computer has the
+same name, and the public "/" of a receipted route is gone, private or another
+program's, `ensureRoute` and `suspendRoute` treat the route as stopped. The same
+holds when the reach of a private "/" was changed. In this order, so that a kill in
+between loses nothing:
+1. write the stop file with `reason: "ended-outside"` (never over a user's stop);
+2. remove "/" if it is still the route's own entry, whatever the switch says;
+3. save the record as `suspended`. It keeps the origin, the slot and the approval.
+
+`ensureRoute` then answers `stopped_by_user` until it gets `reconsent: true` with a
+fresh approval for the same adapter and address. That approval replaces the saved
+one, and the file goes last, after the address is open again. `suspendRoute` answers
+`suspended`, so an update is never held up. Removing the route removes this file too.
+An unreadable provider or another computer name is not an ending. A private "/" that
+is only gone is restored, as before.
 
 The table names engine refusals. At the route API and CLI boundary, `uncertain`
 becomes `cleanup_debt`; `adapter_changed`, `port_occupied`, `reserved` and
@@ -314,7 +332,7 @@ The reference for request shapes and the `If-Match`/412 behaviour is the officia
 - Another path beside "/" doesn't change the route. It stays usable, and pause and resume keep its address.
 - Removing or pausing takes "/" away. With another path on the port, that path, the switch and the TCP entry stay. Without one, the whole entry goes.
 - A route comes back beside another path only if the switch already is what the route needs. Otherwise `port_occupied`, nothing is written, and the approval is kept. Gozar never changes the switch while another path is on the port: that would make somebody's private path public, or cut off a public one.
-- When somebody changes the switch under a standing route, the route is `uncertain` and Gozar doesn't change it back. Release and user stop still remove "/". A pause is refused.
+- When somebody changes the switch under a standing route, Gozar doesn't change it back. It takes "/" away and waits for a new approval ("Ended outside", under Suspend and resume).
 - A first address and an adoption still need a port with nothing else on it.
 
 Port choice uses the node's `funnel-ports` capability (candidates 443, 8443, 10000; only 443/8443/10000 can be Funnel ports), and occupied ports are refused, never replaced. Removal works after Funnel permission is revoked, because it only deletes the listener from the config. Continuity across restarts compares the node DNS name and the exact rule. Gozar does not claim stronger node identity than that. Session recipes stay foreground; since 0.2.1 a Funnel session takes 8443, or 10000 when 8443 is in use, and never 443.

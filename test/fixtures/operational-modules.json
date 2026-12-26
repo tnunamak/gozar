@@ -9,7 +9,7 @@
     "providers/_shared/tailscale-app-discovery.mjs": "82612faef8d6e89ef21e7cba87cb54a01f0f0a529cb90ae262fa608231b9354a",
     "providers/_shared/tailscale-localapi.mjs": "e41a60a92bb715c4eefc90bfe5d0ca506b5d9e0e58f434031129b036e63cb927",
     "providers/_shared/tailscale-program.mjs": "63802b8b89216568fb357d1379572a965a9724d0f4bab9083d22f179fae2cbc8",
-    "providers/_shared/tailscale-serve.mjs": "415065b6957bcd6c5d87dd2d55ef0eaa3f453add744de4fc424f913d3a2d06e4",
+    "providers/_shared/tailscale-serve.mjs": "c58290b47ec13cbf01075488ff23367eb9a19021b0d0a123d17a201ea1358fe1",
     "providers/_shared/token-process.mjs": "497eeb8fc11d74a742b10404e54d8afdd9875928ef795f0a788b3ef2aec03efd",
     "providers/cloudflare-named/index.mjs": "fee6aea28ae06c95f42a4b9daf7a147cfdc4e3977fb0497d8e02856870a8537b",
     "providers/cloudflare-named/managed-setup.mjs": "5c69900033a5b6c5e91995739d0362bbef4b5055435c6af58abde3536f6414f6",

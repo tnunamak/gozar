@@ -326,10 +326,13 @@ const save = (dir, record) => atomicWrite(recordPath(dir, record.routeId), recor
 export async function syncDirectory(dir) { const fd = await open(dir, 'r'); try { await fd.sync(); } finally { await fd.close(); } }
 export async function removeFile(path) { try { await unlink(path); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } }
 async function drop(dir, routeId) { await removeFile(recordPath(dir, routeId)); await syncDirectory(dir); }
-async function stopped(dir, routeId) {
-  try { await readRecord(tombstonePath(dir, routeId)); return true; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+// Why this route may not open without a new approval: 'user' (a stop here), 'ended-outside' (somebody ended or changed the
+// address with the provider's own tools), or null. Both are the same file, written before anything else.
+async function stopReason(dir, routeId) {
+  try { return (await readRecord(tombstonePath(dir, routeId))).reason ?? 'user'; }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+const stopped = async (dir, routeId) => await stopReason(dir, routeId) !== null;
 const ineligibleStates = ['releasing', 'handing-back', 'suspending', 'suspended'];
 // A status call runs unlocked: the route is still this generation, not ending and not stopped by the user.
 async function statusEligible(dir, record) {
@@ -481,10 +484,35 @@ function matchesEmptyIntent(record, facet, observed, current, same = isDeepStric
     same(current, record.intent.rule);
 }
 
+// Did somebody else end or change this address? Only a receipt and a look that succeeded can say so. The address of a
+// public route is gone or belongs to another program, or the reach of our own entry is not the approved one any more. While our
+// own removal is under way, an empty slot is our own work, unless that removal had already found the rule changed.
+function endedOutside(record, facet, observed) {
+  if (!record.receipt || !['usable', 'unverified', 'uncertain', 'suspending'].includes(record.state)) return false;
+  const { dnsName, port, rule } = record.receipt;
+  if (observed.identity !== dnsName) return false;
+  const current = ownAt(facet, observed.snapshot, port);
+  if (isDeepStrictEqual(current, rule)) return false;
+  if (current !== null && sameEntry(facet, current, rule)) return true;
+  if (facet.isPublic?.(rule) !== true) return false;
+  return current !== null || record.state !== 'suspending' || ['rule-changed', 'post-removal-mismatch'].includes(record.cleanupDebt?.reason);
+}
+// The stop is written first, then our own entry goes, and the record stays paused: origin, slot and approval are kept for the
+// person's next yes. A stop by the user is never replaced by this weaker reason.
+async function endRoute(dir, record, adapters, ctx) {
+  if (!await stopped(dir, record.routeId))
+    await atomicWrite(tombstonePath(dir, record.routeId), { schemaVersion: 1, routeId: record.routeId, stoppedAt: new Date().toISOString(), reason: 'ended-outside' });
+  if (record.receipt) await removeListener(dir, record, adapters, ctx, { suspend: true, ended: true });
+  return load(dir, record.routeId);
+}
+const endedRefusal = routeId => refuse('stopped_by_user', 'Somebody ended or changed this address outside Gozar. Show durable consent again, then pass reconsent: true with a fresh approval for the same address, or run `gozar allow --route ' + routeId + '`',
+  { reason: 'ended-outside' });
+
 // `uncertain`, and a pause that could not be confirmed, end by a fresh look, never by themselves:
 //   - exactly the receipted rule stands: the route goes on, and nothing was written;
 //   - nothing stands, and only the outcome of our own removal was unknown: the pause can be finished;
-//   - anything else: somebody changed or removed the rule. It stays as it is, because opening again would undo that.
+//   - nothing stands any more where another rule was, and the route is not public: it can be restored;
+//   - anything else stays as it is.
 async function settled(dir, record, facet, observed) {
   if (!record.receipt || !(record.state === 'uncertain' || (record.state === 'suspending' && record.cleanupDebt))) return record;
   const { dnsName, port, rule } = record.receipt;
@@ -495,6 +523,7 @@ async function settled(dir, record, facet, observed) {
     return record;
   }
   if (current === null && record.cleanupDebt?.reason === 'pause-outcome-unconfirmed') return record;
+  if (current === null && facet.isPublic?.(rule) === false) return { ...record, state: 'unverified', cleanupDebt: null };
   throw refuse('uncertain', record.state === 'suspending'
     ? 'The last pause could not be confirmed. Retry the pause or remove the route before resuming.' : 'Route is uncertain; release or adopt it first');
 }
@@ -738,7 +767,13 @@ export async function ensureRoute(request, deps) {
   const adapters = await adaptersOf(deps), ctx = durableContext(home,owner);
   return reserved(home, async dir => {
     // A user stop is a consent revocation until the user approves again.
-    const tombstone = await stopped(dir, routeId);
+    const tombstone = await stopReason(dir, routeId);
+    // A kill can come between the note and the removal, so finish it before anything is answered.
+    if (tombstone === 'ended-outside') {
+      const ended = await load(dir, routeId);
+      if (ended?.receipt && !['releasing', 'handing-back'].includes(ended.state)) await endRoute(dir, ended, adapters, ctx);
+      if (!reconsent) throw endedRefusal(routeId);
+    }
     if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; show durable consent again, then pass reconsent: true with a fresh approval, or run `gozar allow --route ' + routeId + '`');
     const finish = async (record, checked) => {
       if (tombstone) await clearStop(dir, routeId);
@@ -768,7 +803,16 @@ export async function ensureRoute(request, deps) {
       if (record.state === 'address_changed' || (record.state === 'uncertain' && !record.receipt)) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
       const entry = durableEntry(adapters, record.adapterId);
       const { capability } = entry;
-      if (record.state === 'uncertain' || (record.state === 'suspending' && record.cleanupDebt)) record = await settled(dir, record, entry.facet, await entry.facet.observe(ctx));
+      if (tombstone && grant) {
+        // The new approval is for this address, or for none. It replaces the one that ended.
+        if (grant.adapterId !== record.adapterId || grant.planDigest !== planDigestOf(record.adapterId, capability, record.target, pinned)) throw stale();
+        record = await authorizeRecord(record, request, entry.adapter, grant);
+        delete record.consentChange;
+      } else if (record.receipt) {
+        const seen = await entry.facet.observe(ctx);
+        if (endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
+        record = await settled(dir, record, entry.facet, seen);
+      }
       if (record.state === 'suspending') {
         await removeListener(dir, record, adapters, ctx, { suspend: true });
         record = await load(dir, routeId);
@@ -828,7 +872,7 @@ export async function ensureRoute(request, deps) {
 
 // Remove by exact compare-and-set from the receipt or empty-slot intent. A rule Gozar cannot attribute stays in place,
 // and the record stays as visible cleanup debt until the rule is gone or the user dismisses it.
-async function removeListener(dir, record, adapters, ctx, { suspend = false } = {}) {
+async function removeListener(dir, record, adapters, ctx, { suspend = false, ended = false } = {}) {
   if (!suspend && record.state === 'suspended') {
     await drop(dir, record.routeId);
     return { removed: true, providerRemoved: false, cleanupDebt: null };
@@ -861,11 +905,12 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false } = 
     // receipted rule may still sit under the old identity, and an equal rule under the new one is not ours.
     const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
     if (current === null) return { result: 'absent' };
-    const same = suspend ? isDeepStrictEqual : (now, rule) => sameEntry(facet, now, rule);
+    const same = suspend && !ended ? isDeepStrictEqual : (now, rule) => sameEntry(facet, now, rule);
     if (!record.receipt && !matchesEmptyIntent(record, facet, observed, current, same)) return { result: 'unattributed-rule' };
     // A pause forgets the rule and resume writes it again, so it needs the exact rule: else resume would undo what
     // somebody changed around it, for example make an address public again.
-    if (!same(current, pin.rule)) return { result: 'rule-changed' };
+    // An address that somebody else ended: another program's rule there means that nothing of ours is left.
+    if (!same(current, pin.rule)) return { result: ended ? 'absent' : 'rule-changed' };
     return { write: { op: 'delete', slot: pin.port, rule: pin.rule, identity: pin.dnsName } };
   });
   if (!written) {
@@ -883,7 +928,8 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
   forgetProofs(routeId, expectedGeneration);
   const adapters = await adaptersOf(deps), ctx = durableContext(home);
   return reserved(home, async dir => {
-    await refuseUserStop(dir, routeId);
+    const reason = await stopReason(dir, routeId);
+    if (reason === 'user') await refuseUserStop(dir, routeId);
     let record = await load(dir, routeId);
     if (!record) throw refuse('not_found', 'No durable route has this ID');
     if (expectedGeneration !== undefined && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
@@ -892,6 +938,9 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     if (record.state === 'releasing') throw refuse('route_releasing', 'Route is releasing; finish releasing it first');
     const { facet } = durableEntry(adapters, record.adapterId);
     const observed = await facet.observe(ctx);
+    // Ended by somebody else: it is closed as in a pause, and only a new approval opens it again.
+    if (record.receipt && (reason === 'ended-outside' || endedOutside(record, facet, observed)))
+      return { schemaVersion: 1, route: view(await endRoute(dir, record, adapters, ctx)) };
     if (record.state === 'uncertain') record = await settled(dir, record, facet, observed);
     const current = await reconcile(record, facet, observed, { verify: false });
     if (['uncertain', 'address_changed'].includes(current.state)) throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
@@ -933,7 +982,10 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
       await drop(dir, routeId);
       return { schemaVersion: 1, routeId, removed: true, providerRemoved: false, cleanupDebt: record.cleanupDebt };
     }
-    return { schemaVersion: 1, routeId, ...await removeListener(dir, record, await adaptersOf(deps), durableContext(home,record.owner)) };
+    const done = await removeListener(dir, record, await adaptersOf(deps), durableContext(home,record.owner));
+    // The route is over. A new one needs an approval anyway, so only a stop by the user stays.
+    if (done.removed && await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
+    return { schemaVersion: 1, routeId, ...done };
   });
 }
 
@@ -1103,7 +1155,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   for (const name of (await readdir(dir)).sort()) {
     if (!/^[0-9a-f]{64}\.stopped$/.test(name)) continue;
     const tombstone = await readRecord(join(dir, name));
-    if (routeId === undefined || tombstone.routeId === routeId) stoppedRoutes.push({ routeId: tombstone.routeId, stoppedAt: tombstone.stoppedAt, allow: `gozar allow --route ${tombstone.routeId}` });
+    if (routeId === undefined || tombstone.routeId === routeId) stoppedRoutes.push({ routeId: tombstone.routeId, stoppedAt: tombstone.stoppedAt, ...(tombstone.reason ? { reason: tombstone.reason } : {}), allow: `gozar allow --route ${tombstone.routeId}` });
   }
   if (!records.length) return { schemaVersion: 1, routes: [], stoppedRoutes };
   const adapters = await adaptersOf(deps), ctx = durableContext(home);

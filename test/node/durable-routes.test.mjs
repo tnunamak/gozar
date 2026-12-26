@@ -342,10 +342,10 @@ test('6. restart with an omitted origin uses the recorded pin; a conflicting ori
 
 test('7. a saved lost record is restored only at the pinned origin and never re-allocated unpinned', async t => {
   const w = await world(t, { funnelPorts: [8443, 10000] });
-  await w.ensure({ operationId: 'original-operation' });
+  await w.ensure({ operationId: 'original-operation', origin: w.origin }, { adapterId: 'tailscale-private' });
   w.edit(state => { state.config = {}; });
   assert.equal((await w.run('status', {})).result.routes[0].state, 'lost');
-  const restored = await w.run('ensure', { ...w.request, operationId: 'restoring-operation' });
+  const restored = await w.run('ensure', { ...w.request, origin: w.origin, operationId: 'restoring-operation' });
   assert.equal(restored.result.route.state, 'usable');
   assert.equal(restored.result.route.origin, w.origin);
   const restoredRecord = await w.record();
@@ -361,7 +361,7 @@ test('7. a saved lost record is restored only at the pinned origin and never re-
 
 test('7. a lost record is restored only with the listener the user approved: a changed plan digest gives adapter_changed and writes nothing', async t => {
   const w = await world(t);
-  await w.ensure();
+  await w.ensure({ origin: w.origin }, { adapterId: 'tailscale-private' });
   w.edit(state => { state.config = {}; });
   const path = join(w.home, 'routes', (await w.records())[0]);
   await writeFile(path, JSON.stringify({ ...(await w.record()), planDigest: 'sha256:' + '0'.repeat(64) }));
@@ -1349,15 +1349,14 @@ test('31. a route never comes back beside another path when the public switch wo
   }
 });
 
-test('31. a switch changed under a standing route is never changed back, and the route is not usable', async t => {
+test('31. a switch changed under a standing route is never changed back: the route is not usable, and the next start takes only the own "/" away', async t => {
   for (const { adapterId, funnel } of kinds) {
     const w = await world(t);
     await w.ensure(at8443, { adapterId });
     w.edit(addPath(!funnel));
-    const changed = structuredClone(w.state.config);
     assert.equal((await w.run('status', {})).result.routes[0].state, 'uncertain');
-    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
-    assert.deepEqual(w.state.config, changed);
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'stopped_by_user');
+    assert.deepEqual(w.state.config, onlyPath(!funnel));
   }
 });
 
@@ -1371,8 +1370,8 @@ test('31. a switch that somebody changes in the middle of a pause stops the paus
     assert.equal(paused.error?.code, 'uncertain', JSON.stringify(paused));
     const changed = structuredClone(w.state.config);
     assert.equal(changed.AllowFunnel?.[hostPort8443] ?? false, !funnel);
-    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
-    assert.deepEqual(w.state.config, changed);
+    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'stopped_by_user');
+    assert.deepEqual(w.state.config, {}, 'the own "/" is gone, whatever its switch said');
     // Ending the route still works, and leaves nothing of it.
     assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
     assert.deepEqual(w.state.config, {});
@@ -1399,6 +1398,155 @@ test('31. the listener arithmetic refuses to change a public switch that somebod
   // After a rename the old name's rule can share its port with a rule under the new name: TCP is one entry for both.
   const renamed = { TCP: { 8443: { HTTPS: true } }, Web: { [hostPort8443]: listener('http://127.0.0.1:5'), 'new.tailnet.test:8443': listener('http://127.0.0.1:6') } };
   assert.deepEqual(serveListener.without(renamed, dnsName, 8443), { TCP: { 8443: { HTTPS: true } }, Web: { 'new.tailnet.test:8443': listener('http://127.0.0.1:6') } });
+});
+
+// --- An address that somebody else ends ---
+// The commands in the comments are what a person types; the edits are what they leave in the serve config.
+const reasonOf = async w => (await w.run('status', {})).result.stoppedRoutes[0]?.reason;
+const again = w => w.run('ensure', { ...w.request, ...at8443 });
+const press = async (w, adapterId, extra = {}) => { const m = await w.mint({ ...at8443, ...extra }, { adapterId }); return w.run('ensure', { ...m.query, reconsent: true, approval: m.approval }); };
+const endings = [
+  { name: 'public, closed with `tailscale funnel --https=8443 off`', adapterId: 'tailscale-funnel', edit: state => { state.config = {}; }, left: {} },
+  { name: 'public, made private with `tailscale serve --bg`', adapterId: 'tailscale-funnel', edit: ({ config }) => { delete config.AllowFunnel; }, left: {} },
+  { name: 'public, a private path added', adapterId: 'tailscale-funnel', edit: addPath(false), left: onlyPath(false) },
+  { name: 'public, closed beside a public path', adapterId: 'tailscale-funnel', edit: state => { state.config = structuredClone(onlyPath(true)); }, left: onlyPath(true) },
+  { name: 'public, taken by another program', adapterId: 'tailscale-funnel', edit: foreignRule(8443, 'http://127.0.0.1:9'),
+    left: { TCP: { 8443: { HTTPS: true } }, Web: { [hostPort8443]: listener('http://127.0.0.1:9') }, AllowFunnel: { [hostPort8443]: true } } },
+  { name: 'private, made public with `tailscale funnel --bg`', adapterId: 'tailscale-private', edit: ({ config }) => { config.AllowFunnel = { [hostPort8443]: true }; }, left: {} },
+  { name: 'private, a public path added', adapterId: 'tailscale-private', edit: addPath(true), left: onlyPath(true) },
+];
+for (const { name, adapterId, edit, left } of endings) for (const first of ['ensure', 'suspend']) {
+  test(`ended outside: ${name}: found by ${first}, it opens again only with a new approval`, async t => {
+    const w = await world(t);
+    const created = await w.ensure(at8443, { adapterId });
+    const opened = structuredClone(w.state.config);
+    w.edit(edit);
+    const found = first === 'ensure' ? await again(w) : await suspend(w);
+    if (first === 'ensure') assert.equal(found.error?.code, 'stopped_by_user', JSON.stringify(found));
+    else assert.equal(found.result?.route.state, 'suspended', JSON.stringify(found));
+    assert.deepEqual(w.state.config, left, 'only the own "/" is gone');
+    assert.equal(await reasonOf(w), 'ended-outside');
+    assert.equal((await w.record()).state, 'suspended');
+    // It stays closed, also when the port is free, and a pause inside an update is not refused.
+    w.edit(state => { state.config = {}; });
+    assert.equal((await again(w)).error?.code, 'stopped_by_user');
+    assert.equal((await suspend(w)).result?.route.state, 'suspended');
+    assert.equal((await again(w)).error?.code, 'stopped_by_user');
+    assert.deepEqual(w.state.config, {});
+    const pressed = await press(w, adapterId);
+    assert.equal(pressed.result?.route.state, 'usable', JSON.stringify(pressed));
+    assert.equal(pressed.result.route.origin, created.result.route.origin);
+    assert.equal(pressed.result.route.generation, 2);
+    assert.deepEqual(w.state.config, opened);
+    assert.equal(await reasonOf(w), undefined);
+    assert.equal((await again(w)).result?.route.state, 'usable', 'and from now on it opens as before');
+  });
+}
+
+test('ended outside: a kill after the note, before or after the removal, never opens the address and never leaves the own "/"', async t => {
+  for (const crash of ['before-apply', 'after-apply']) for (const next of ['ensure', 'suspend']) for (const { adapterId, funnel } of kinds) {
+    const w = await world(t);
+    await w.ensure(at8443, { adapterId });
+    w.edit(addPath(!funnel));
+    w.state.crash = crash;
+    assert.equal((await again(w)).crashed, 'SIGKILL');
+    assert.equal(await reasonOf(w), 'ended-outside', 'the note is written first');
+    const reply = next === 'ensure' ? await again(w) : await suspend(w);
+    if (next === 'ensure') assert.equal(reply.error?.code, 'stopped_by_user', JSON.stringify(reply));
+    else assert.equal(reply.result?.route.state, 'suspended', JSON.stringify(reply));
+    assert.deepEqual(w.state.config, onlyPath(!funnel), `${crash} ${next} ${adapterId}`);
+    assert.equal((await w.record()).state, 'suspended');
+  }
+});
+
+test('ended outside: a kill between the note and the saved pause, with another program at the address, leaves that program alone', async t => {
+  for (const next of ['ensure', 'suspend']) for (const { adapterId } of kinds.filter(kind => kind.funnel)) {
+    const w = await world(t);
+    await w.ensure(at8443, { adapterId });
+    const [name] = await w.records();
+    const path = join(w.home, 'routes', name);
+    const open = await readFile(path);
+    w.edit(foreignRule(8443, 'http://127.0.0.1:9'));
+    const foreign = structuredClone(w.state.config);
+    assert.equal((await again(w)).error?.code, 'stopped_by_user');
+    await writeFile(path, open, { mode: 0o600 });
+    assert.equal(await reasonOf(w), 'ended-outside', 'the note stands, the record still says open');
+    const writes = w.writes().length;
+    const reply = next === 'ensure' ? await again(w) : await suspend(w);
+    if (next === 'ensure') assert.equal(reply.error?.code, 'stopped_by_user', JSON.stringify(reply));
+    else assert.equal(reply.result?.route.state, 'suspended', JSON.stringify(reply));
+    assert.equal((await w.record()).state, 'suspended');
+    assert.equal((await press(w, adapterId)).error?.code, 'port_occupied');
+    assert.deepEqual(w.state.config, foreign);
+    assert.equal(w.writes().length, writes);
+    // The press opened nothing, so it is not kept for later either.
+    w.edit(state => { state.config = {}; });
+    assert.equal((await again(w)).error?.code, 'stopped_by_user');
+    assert.deepEqual(w.state.config, {});
+  }
+});
+
+test('ended outside: a new approval counts only for the same address, and a kill before it is open asks again', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(state => { state.config = {}; });
+  assert.equal((await again(w)).error?.code, 'stopped_by_user');
+  const other = await w.mint({ origin: `https://${dnsName}:10000` });
+  assert.equal((await w.run('ensure', { ...other.query, origin: undefined, reconsent: true, approval: other.approval })).error !== undefined, true);
+  const wrong = await w.mint(at8443, { adapterId: 'tailscale-private' });
+  assert.equal((await w.run('ensure', { ...wrong.query, reconsent: true, approval: wrong.approval })).error?.code, 'claim_mismatch');
+  assert.equal((await w.run('ensure', { ...w.request, ...at8443, reconsent: true })).error?.code, 'consent_required');
+  assert.deepEqual(w.state.config, {});
+  w.state.crash = 'before-apply';
+  assert.equal((await press(w, 'tailscale-funnel')).crashed, 'SIGKILL');
+  assert.deepEqual(w.state.config, {});
+  assert.equal((await again(w)).error?.code, 'stopped_by_user', 'a press that was cut off opens nothing later');
+  assert.deepEqual(w.state.config, {});
+  assert.equal((await press(w, 'tailscale-funnel')).result?.route.state, 'usable');
+});
+
+test('ended outside: a stop by the user is stronger, and removing the route ends the weaker one', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(state => { state.config = {}; });
+  assert.equal((await again(w)).error?.code, 'stopped_by_user');
+  await w.gozar('stop', '--route', 'coordinator');
+  assert.equal((await w.run('status', {})).result.stoppedRoutes.length, 1);
+  assert.equal(await reasonOf(w), undefined);
+  const r = await world(t);
+  await r.ensure(at8443);
+  r.edit(state => { state.config = {}; });
+  assert.equal((await again(r)).error?.code, 'stopped_by_user');
+  assert.equal((await r.run('release', { routeId: 'coordinator' })).result?.removed, true);
+  assert.equal((await again(r)).error?.code, 'consent_required');
+});
+
+test('ended outside: `gozar allow`, which the refusal names, opens the same address again', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  const opened = structuredClone(w.state.config);
+  w.edit(state => { state.config = {}; });
+  const refused = await again(w);
+  assert.equal(refused.error?.code, 'stopped_by_user');
+  assert.match(refused.error.message, /gozar allow --route coordinator/);
+  await w.gozar('allow', '--route', 'coordinator', '--yes');
+  assert.equal((await again(w)).result?.route.state, 'usable');
+  assert.deepEqual(w.state.config, opened);
+});
+
+test('ended outside: Tailscale away, or a computer with another name, is nobody ending the address', async t => {
+  for (const change of [state => { state.failure = 'denied'; }, state => { state.dnsName = 'other.tailnet.test'; }]) {
+    const w = await world(t);
+    await w.ensure(at8443);
+    w.edit(change);
+    assert.ok((await again(w)).error);
+    w.state.failure = null;
+    assert.equal(await reasonOf(w), undefined);
+  }
+  const p = await world(t);
+  await p.ensure(at8443, { adapterId: 'tailscale-private' });
+  p.edit(state => { state.config = {}; });
+  assert.equal((await again(p)).result?.route.state, 'usable', 'a private address comes back by itself');
 });
 
 // An adopt-only slot: the private Serve adapter can take over an app's existing rule on its legacy port 9443 with no
@@ -1471,6 +1619,12 @@ test('34. S1 suspend deletes only its exact receipt with CAS; foreign edits and 
       assert.equal(reply.result?.route.state, 'suspended', JSON.stringify(reply));
       assert.equal(w.state.config.Web?.[`${dnsName}:8443`], undefined);
       assert.equal(w.writes().length, writes + 1);
+    } else if (scenario === 'changed') {
+      // Another program has the address: nothing of ours is left to close, and it opens again only with a new approval.
+      assert.equal(reply.result?.route.state, 'suspended', JSON.stringify(reply));
+      assert.equal(await reasonOf(w), 'ended-outside');
+      assert.deepEqual(w.state.config, before);
+      assert.equal(w.writes().length, writes);
     } else {
       assert.equal(reply.error?.code, scenario.startsWith('identity') ? 'address_changed' : 'uncertain', JSON.stringify(reply));
       if (scenario.endsWith('race')) assert.deepEqual((await w.record()).cleanupDebt, {
@@ -1486,7 +1640,7 @@ test('34. S1 suspend deletes only its exact receipt with CAS; foreign edits and 
 
 test('a refused pause withdraws publication without allowing resume to remove the rule', async t => {
   const w = await world(t);
-  await w.ensure();
+  await w.ensure(at8443, { adapterId: 'tailscale-private' });
   const original = structuredClone(w.state.config);
   w.state.beforePost = foreignRule(8443, 'http://127.0.0.1:9');
   const writes = w.writes().length;
@@ -1499,11 +1653,11 @@ test('a refused pause withdraws publication without allowing resume to remove th
 
   // While another rule stands there, resume changes nothing.
   const foreign = structuredClone(w.state.config);
-  assert.equal((await w.run('ensure', w.request)).error?.code, 'uncertain');
+  assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
   assert.deepEqual(w.state.config, foreign);
   // The original rule can become observable again before a later resume. Then the route goes on, without a write.
   w.edit(state => { state.config = structuredClone(original); });
-  const resume = await w.run('ensure', w.request);
+  const resume = await w.run('ensure', { ...w.request, ...at8443 });
   assert.equal(resume.result?.route.state, 'usable', JSON.stringify(resume));
   assert.equal(resume.result.route.cleanupDebt, null);
   assert.deepEqual(w.state.config, original);
@@ -1540,23 +1694,21 @@ test('a pause whose removal never reached the provider: resume goes on with the 
   assert.equal(w.writes().length, writes);
 });
 
-test('uncertain ends when exactly the own rule stands again, for a start and for a pause, and only then', async t => {
-  for (const { adapterId, funnel } of kinds) for (const next of ['ensure', 'suspend']) {
+test('uncertain is not final for a private route: it goes on when its own rule stands again, and is restored when the other rule is gone', async t => {
+  for (const found of ['ensure', 'race in a pause']) for (const next of ['ensure', 'suspend']) for (const later of ['own rule again', 'port free']) {
     const w = await world(t);
-    await w.ensure(at8443, { adapterId });
+    await w.ensure(at8443, { adapterId: 'tailscale-private' });
     const original = structuredClone(w.state.config);
-    w.edit(addPath(!funnel));
-    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain');
-    assert.equal((await w.record()).state, 'uncertain');
-    // Somebody changed the address and then removed all of it: that is no way back, nothing opens.
-    w.edit(state => { state.config = {}; });
-    const writes = w.writes().length;
-    assert.equal((await w.run('ensure', { ...w.request, ...at8443 })).error?.code, 'uncertain', adapterId);
-    assert.deepEqual(w.state.config, {});
-    assert.equal(w.writes().length, writes);
-    w.edit(state => { state.config = structuredClone(original); });
-    const reply = next === 'ensure' ? await w.run('ensure', { ...w.request, ...at8443 }) : await suspend(w);
-    assert.equal(reply.result?.route.state, next === 'ensure' ? 'usable' : 'suspended', JSON.stringify(reply));
+    if (found === 'ensure') w.edit(foreignRule(8443, 'http://127.0.0.1:9')); else w.state.beforePost = foreignRule(8443, 'http://127.0.0.1:9');
+    assert.equal((found === 'ensure' ? await again(w) : await suspend(w)).error?.code, 'uncertain');
+    const foreign = structuredClone(w.state.config);
+    assert.equal((await again(w)).error?.code, 'uncertain');
+    assert.equal((await suspend(w)).error?.code, 'uncertain');
+    assert.deepEqual(w.state.config, foreign);
+    w.edit(state => { state.config = later === 'port free' ? {} : structuredClone(original); });
+    const reply = next === 'ensure' ? await again(w) : await suspend(w);
+    assert.equal(reply.result?.route.state, next === 'ensure' ? 'usable' : 'suspended', `${found} ${next} ${later} ${JSON.stringify(reply)}`);
+    assert.deepEqual(w.state.config, next === 'ensure' ? original : {});
     assert.equal((await w.record()).cleanupDebt, null);
   }
 });
