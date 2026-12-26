@@ -47,14 +47,14 @@
       "tailscale-operator": {
         "person": {
           "title": "Let this app control Tailscale",
-          "obtainHelp": "Open a terminal and run: sudo tailscale set --operator=<local-user>. Put the name you use on this computer in place of <local-user>.",
+          "obtainHelp": "Ask the administrator to allow the account running this app to use Tailscale.",
           "fieldLabel": null
         }
       },
       "tailscale-daemon": {
         "person": {
           "title": "Start Tailscale",
-          "obtainHelp": "Open the Tailscale app and connect it. On Linux, run this in a terminal: sudo systemctl start tailscaled",
+          "obtainHelp": "Open Tailscale and make sure it is running on this computer.",
           "fieldLabel": null
         }
       },
