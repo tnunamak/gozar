@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, readdir, readFile, open, unlink } from '
 import { link as linkCallback } from 'node:fs';
 import { promisify } from 'node:util';
 import { spawn } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,11 @@ import { processIdentity } from '../../packages/gozar-node/process-identity.mjs'
 
 const holderScript = fileURLToPath(new URL('./fixtures/lock-holder.mjs', import.meta.url));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Settles when `count` more callers of this process wait in the queue for `path`.
+const callersQueued = (path, count = 1) => new Promise(resolve => {
+  const seen = message => { if (message.path === path && --count === 0) { unsubscribe('gozar.process-lock.queued', seen); resolve(); } };
+  subscribe('gozar.process-lock.queued', seen);
+});
 
 async function scratch(t) {
   const base = process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests');
@@ -172,8 +178,9 @@ test('parallel callers in one process queue instead of pausing on the file lock'
 test('without a wait, a lock held in this process still fails at once as busy', async t => {
   const path = join(await scratch(t), 'k.lock');
   const release = await acquireProcessLock(path, { waitMs: 0 });
+  const joined = callersQueued(path);
   const waiting = acquireProcessLock(path, { waitMs: 10_000 });
-  await sleep(20); // the waiting caller is in the queue
+  await joined;
   const started = Date.now();
   await assert.rejects(acquireProcessLock(path, { waitMs: 0 }), { code: 'busy' });
   assert.ok(Date.now() - started < 1000);
@@ -184,10 +191,13 @@ test('without a wait, a lock held in this process still fails at once as busy', 
 test('a waiting caller gives up at its own limit and does not block the ones behind it', async t => {
   const path = join(await scratch(t), 'l.lock');
   const release = await acquireProcessLock(path, { waitMs: 0 });
-  const short = acquireProcessLock(path, { waitMs: 120 });
-  await sleep(20);
+  let joined = callersQueued(path);
+  const short = assert.rejects(acquireProcessLock(path, { waitMs: 120 }), { code: 'busy' });
+  await joined;
+  joined = callersQueued(path);
   const behind = acquireProcessLock(path, { waitMs: 10_000 });
-  await assert.rejects(short, { code: 'busy' });
+  await joined;
+  await short;
   await release();
   await (await behind)();
 });
@@ -196,18 +206,26 @@ test('a long queue in this process still lets another process take its turn', as
   const path = join(await scratch(t), 'm.lock');
   const order = [];
   const release = await acquireProcessLock(path, { waitMs: 0 });
-  const queued = [1, 2].map(n => (async () => {
+  const turn = async n => {
     const held = await acquireProcessLock(path, { waitMs: 10_000 });
     order.push(`here-${n}`);
     await sleep(10);
     await held();
-  })());
-  await sleep(20); // both callers here are queued
+  };
+  const queued = [];
+  for (const n of [1, 2]) { const joined = callersQueued(path); queued.push(turn(n)); await joined; }
   const child = spawn(process.execPath, [holderScript, path], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise(resolve => child.once('exit', resolve));
   t.after(async () => { child.kill('SIGKILL'); await exited; });
   const otherHeld = new Promise(resolve => child.stdout.once('data', () => { order.push('other'); resolve(); }));
-  await sleep(200); // the other process is waiting on the file lock
+  // Its candidate file stands beside the lock for as long as it waits.
+  const otherWaits = async () => {
+    for (const name of await readdir(join(path, '..'))) {
+      if (name.startsWith('m.lock.cand-') && JSON.parse(await readFile(join(path, '..', name), 'utf8').catch(() => '') || '{}').pid === child.pid) return true;
+    }
+    return false;
+  };
+  for (const end = Date.now() + 20_000; !await otherWaits(); await sleep(5)) assert.ok(Date.now() < end, 'the other process never came to the lock');
   await release();
   await otherHeld;
   assert.deepEqual(order, ['other'], 'the queue here kept the file lock from the other process');
@@ -219,19 +237,72 @@ test('a long queue in this process still lets another process take its turn', as
 
 test('an error or an abort frees the next caller, and taking the lock inside its own turn is as before', async t => {
   const path = join(await scratch(t), 'n.lock');
+  let endTurn, turnStarted;
+  const turnEnds = new Promise(resolve => { endTurn = resolve; }), inTurn = new Promise(resolve => { turnStarted = resolve; });
   const failing = withProcessLock(path, async () => {
     // Inside its own turn: no wait is busy at once, a wait gives up at its own limit.
     await assert.rejects(acquireProcessLock(path, { waitMs: 0 }), { code: 'busy' });
     await assert.rejects(acquireProcessLock(path, { waitMs: 120 }), { code: 'busy' });
+    turnStarted();
+    await turnEnds;
     throw new Error('boom');
   }, { waitMs: 10_000 });
-  await sleep(20);
+  const failed = assert.rejects(failing, { message: 'boom' });
+  await inTurn;
   const controller = new AbortController();
-  const aborted = acquireProcessLock(path, { waitMs: 10_000, signal: controller.signal });
-  await sleep(20);
+  const joined = callersQueued(path, 2);
+  const aborted = assert.rejects(acquireProcessLock(path, { waitMs: 10_000, signal: controller.signal }), { name: 'AbortError' });
   const behind = acquireProcessLock(path, { waitMs: 10_000 });
+  await joined;
   controller.abort();
-  await assert.rejects(aborted, { name: 'AbortError' });
-  await assert.rejects(failing, { message: 'boom' });
+  await aborted;
+  endTurn();
+  await failed;
   await (await behind)();
+});
+
+test('a short wait in the queue is not used up by the pause for another process', async t => {
+  const path = join(await scratch(t), 'o.lock');
+  // The waiting record of another live process, which never takes its turn in this test.
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  t.after(async () => { child.kill('SIGKILL'); await exited; });
+  await writeFile(`${path}.cand-other`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: await processIdentity(child.pid) }), { mode: 0o600 });
+  // The clock stands still, so this does not depend on the speed of the computer.
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const paused = [], timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { paused.push(ms); return timer(run, ms === 400 ? 20_000 : ms, ...rest); });
+  const release = await acquireProcessLock(path, { waitMs: 0 });
+  const joined = callersQueued(path);
+  const waiting = acquireProcessLock(path, { waitMs: 400 });
+  await joined;
+  await release();
+  await (await waiting)();
+  assert.deepEqual(paused, [400], 'the caller with 400 ms left paused before it looked at the free lock');
+});
+
+test('a very long limit, or one without an end, waits for the lock', async t => {
+  const path = join(await scratch(t), 'p.lock');
+  for (const waitMs of [2 ** 31, Infinity]) {
+    const release = await acquireProcessLock(path, { waitMs: 0 });
+    const joined = callersQueued(path);
+    const waiting = acquireProcessLock(path, { waitMs });
+    waiting.catch(() => {});
+    await joined;
+    await sleep(30); // a timer that is too long ends after 1 ms
+    await release();
+    await (await waiting)();
+  }
+});
+
+test('an abort while the lock file is being taken leaves the lock free', async t => {
+  const path = join(await scratch(t), 'q.lock');
+  const controller = new AbortController();
+  const files = {
+    link: async (from, to) => { await promisify(linkCallback)(from, to); if (to === `${path}.owner`) controller.abort(); },
+    open, readdir, unlink,
+  };
+  await assert.rejects(acquireProcessLock(path, { waitMs: 10_000, files, signal: controller.signal }), { name: 'AbortError' });
+  await (await acquireProcessLock(path, { waitMs: 0 }))();
 });

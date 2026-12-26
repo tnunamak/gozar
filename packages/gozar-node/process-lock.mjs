@@ -68,6 +68,7 @@ const removeQuietly = (path, files) => files.unlink(path).catch(error => { if (e
 // process's identity as well as the path: a record left by an earlier process that had this PID is a
 // different holder, and taking over its stale record stays the file protocol's job below.
 const queues = new Map();
+const longestTimer = 2 ** 31 - 1; // Node ends a longer timer at once
 // Says that a caller now waits here behind another caller of this process. Nothing listens in normal use.
 const queuedHere = channel('gozar.process-lock.queued');
 
@@ -116,7 +117,13 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
         reject(error);
       };
       waiter.onAbort = () => giveUp(signal.reason);
-      waiter.timer = setTimeout(() => giveUp(busy('Lock is held by a running process')), Math.max(0, deadline - Date.now()));
+      // A limit past the longest timer, also one without an end, is waited out in parts.
+      const watchLimit = () => {
+        const left = deadline - Date.now();
+        if (left <= 0) return giveUp(busy('Lock is held by a running process'));
+        waiter.timer = setTimeout(watchLimit, left < longestTimer ? left : longestTimer);
+      };
+      watchLimit();
       signal?.addEventListener('abort', waiter.onAbort, { once: true });
       queue.waiters.push(waiter);
       queuedHere.publish({ path });
@@ -128,6 +135,8 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
   try {
     if (signal?.aborted) throw signal.reason;
     release = await acquireFileLock(path, { deadline, identity, files, self, signal, queued });
+    // An abort while the file was being taken: the caller has stopped waiting, so let it go again.
+    if (signal?.aborted) { await release(); throw signal.reason; }
   } catch (error) {
     advanceQueue(key, queue);
     throw error;
@@ -150,18 +159,20 @@ async function acquireFileLock(path, { deadline, identity, files, self, signal, 
   const record = { version: 1, token, pid: process.pid, identity: self };
   const candidatePath = `${path}.cand-${token}`;
   let contentionDeadline = null;
-  if (queued) {
+  const turnPause = pollMaxMs + 5;
+  if (queued && !(deadline - Date.now() < 10 * turnPause)) {
     // A caller in another process that is waiting on the file has its candidate file in place the
     // whole wait. If one is there, pause once past its longest poll pause before looking at the
     // file, so a long queue here cannot slip past it turn after turn. With nobody waiting there,
-    // this costs one directory listing and no pause.
+    // this costs one directory listing and no pause. A caller near its own limit does not pause: it
+    // must not lose a lock that is free now.
     const names = await files.readdir(directory).catch(() => []);
     for (const name of names) {
       if (!name.startsWith(`${basename(path)}.cand-`)) continue;
       const other = await read(join(directory, name)).catch(() => null);
       if (other && !other.invalid && other.identity !== self &&
           await identity(other.pid).then(current => current === other.identity).catch(() => false)) {
-        await sleep(pollMaxMs + 5);
+        await sleep(turnPause);
         break;
       }
     }
