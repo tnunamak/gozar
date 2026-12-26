@@ -1,8 +1,8 @@
 # Gozar: remaining implementation and release plan
 
-**Status:** implementation backlog. The supported runtime remains the Linux source build with trial and public Funnel routes; other release goals below have explicit acceptance gates.
+**Status:** historical implementation plan as it stood at `c4c1981` (11 November 2026), retained for reference. For current support and usage, see the [README](../README.md), [route providers](providers.md) and [changelog](../CHANGELOG.md). The acceptance gates below describe the plan at that checkpoint, not the current release.
 
-**Baseline:** `c4c1981` (11 November 2026). R3a is landed: opaque credential/private-file materialization, exact typed transport mapping, controller handover and owned-process cleanup. Validation: 50 native tests, 134 native/WASM comparisons and 364 Node/adapter/e2e tests. JSON-record parsing, policy inspection and old private-config declaration normalization remain integration dependencies; no additional provider is admitted by this checkpoint.
+**Baseline at that checkpoint:** `c4c1981` (11 November 2026). R3a had landed: opaque credential/private-file materialization, exact typed transport mapping, controller handover and owned-process cleanup. Validation: 50 native tests, 134 native/WASM comparisons and 364 Node/adapter/e2e tests. JSON-record parsing, policy inspection and old private-config declaration normalization remained integration dependencies; no additional provider was admitted by this checkpoint.
 
 ## What the current build already demonstrates
 
