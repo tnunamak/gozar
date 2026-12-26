@@ -6,12 +6,14 @@
 // Hooks: beforePost(state) runs when a POST arrives, before the ETag check, so a test can
 // inject a foreign edit between Gozar's GET and its POST. crash ('before-apply' | 'after-apply')
 // kills the client process around the write. createProxy makes the provider store a different
-// proxy than requested, to model a readback mismatch. failure selects a typed transport failure.
+// proxy than requested, to model a readback mismatch. afterPost(state) runs right after a write was applied, and dropReply loses
+// the reply to it. afterGet { left, run(state) } runs right after that many reads of the serve config were answered. refusePost
+// { status, body, applied } answers one write with an error, and applies it only with `applied`. failure selects a typed transport failure.
 import http from 'node:http';
 
 export async function startFakeLocalApi(socketPath, initial = {}) {
   const state = { dnsName: 'node.tailnet.test', backendState: 'Running', funnelPorts: [8443], config: {}, etag: 1,
-    requests: [], writes: [], crash: null, createProxy: null, createDelayMs: 0, beforePost: null, failure: null, client: null, ...initial };
+    requests: [], writes: [], crash: null, createProxy: null, createDelayMs: 0, beforePost: null, afterGet: null, refusePost: null, failure: null, client: null, ...initial };
   const etag = () => `"fake-${state.etag}"`;
   const send = (res, status, body, headers = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...headers }); res.end(body); };
   const server = http.createServer((req, res) => {
@@ -29,10 +31,12 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
       }
       if (req.url !== '/localapi/v0/serve-config') return send(res, 404, '404 page not found');
       if (req.method === 'GET') {
-        if (state.pendingReadbackFailure) { state.pendingReadbackFailure = false; return send(res, 500, 'readback failed'); }
+        if (state.pendingReadbackFailure) { state.pendingReadbackFailure--; return send(res, 500, 'readback failed'); }
         if (state.failure === 'bad-shape') return send(res, 200, '[1,2]', { Etag: etag() });
         const empty = !Object.keys(state.config).length;
-        return send(res, 200, empty ? 'null' : JSON.stringify(state.config), state.failure === 'no-etag' ? {} : { Etag: etag() });
+        send(res, 200, empty ? 'null' : JSON.stringify(state.config), state.failure === 'no-etag' ? {} : { Etag: etag() });
+        if (state.afterGet && --state.afterGet.left === 0) { const hook = state.afterGet; state.afterGet = null; hook.run(state); state.etag++; }
+        return;
       }
       if (req.method !== 'POST') return send(res, 405, 'method not allowed');
       if (state.beforePost) { const hook = state.beforePost; if (!state.beforePostAlways) state.beforePost = null; hook(state); state.etag++; }
@@ -41,6 +45,12 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
       let config;
       try { config = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(res, 500, '{"error":"decoding config"}'); }
       if (state.createDelayMs) await new Promise(resolve => setTimeout(resolve, state.createDelayMs));
+      if (state.refusePost) {
+        const { status, body = '', applied = false } = state.refusePost;
+        state.refusePost = null;
+        if (applied) { state.config = config ?? {}; state.writes.push(structuredClone(state.config)); state.etag++; }
+        return send(res, status, body);
+      }
       if (state.crash === 'before-apply') { state.crash = null; state.client?.kill('SIGKILL'); return req.socket.destroy(); }
       if (state.createProxy) {
         for (const [hostPort, web] of Object.entries(config.Web ?? {}))
@@ -50,7 +60,9 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
       state.writes.push(structuredClone(state.config));
       state.etag++;
       if (state.crash === 'after-apply') { state.crash = null; state.client?.kill('SIGKILL'); return req.socket.destroy(); }
-      if (state.failReadback) { state.failReadback = false; state.pendingReadbackFailure = true; }
+      if (state.afterPost) { const hook = state.afterPost; state.afterPost = null; hook(state); state.etag++; }
+      if (state.failReadback) { state.pendingReadbackFailure = Number(state.failReadback); state.failReadback = false; }
+      if (state.dropReply) { state.dropReply = false; return req.socket.destroy(); }
       send(res, 200, '');
     });
   });

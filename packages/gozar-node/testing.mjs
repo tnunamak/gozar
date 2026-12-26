@@ -418,6 +418,8 @@ function durableFacet(definition) {
     occupied: (snapshot, slot) => snapshot[slot] !== undefined,
     expand: target => ({ forward: target }),
     expiresAt: () => null,
+    // As with a real provider: a rule that the internet reaches opens again only with a new approval once somebody else ended it.
+    isPublic: () => plain.properties().reach === 'internet',
     async put(ctx, { slot, rule, version }) {
       const state = read();
       if (version !== String(state.version)) return 'conflict';

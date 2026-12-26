@@ -38,6 +38,9 @@ export async function executeArtifact(action,{hostCapabilities={},executor,platf
  admitCurrent();
  return execute({artifact,effects,bytes});
 }
+/** Whether this app brought an installer and may use it. Without one, a setup sends the person to the download page. */
+export const mayInstall=({hostCapabilities,artifactExecutor}={})=>typeof artifactExecutor?.fetchArtifact==='function'&&
+ typeof artifactExecutor.executeArtifact==='function'&&hostCapabilities?.['installer.execute']?.value===true;
 export function capabilityPrerequisites(definition,hostCapabilities={}){
  return (definition.requiredCapabilities??[]).map(id=>{const seen=hostCapabilities[id];return {id,label:id,observation:seen??{known:false,reason:'host-capability-undeclared'},state:!seen?.known?'unknown':seen.value===true?'present':seen.value===false?'denied':'unsupported',observedAt:null,version:{known:false,reason:'not-observed'},remedy:null};});
 }

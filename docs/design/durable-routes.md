@@ -96,7 +96,7 @@ What makes this acceptable:
 `ensureRoute` takes the reservation lock, then loads the record for `routeId` **before** it computes any candidate or chooses a port.
 - **No record:** this is a first allocation. It needs an approval token (see "Approval tokens"). The adapter is the one in the token's grant. `origin` may be absent.
 - **Record exists:** the record is the **pin**: its origin and adapter never move. A caller `origin` that differs is refused with `origin_changed`. An absent `origin` means "the recorded one", never "unpinned". No token is needed, and a token that is passed is not used. A different preference, a different catalog order or a token for another adapter never moves the pin.
-- **Record in `lost`, `suspended`, `address_changed`, `uncertain` or `releasing`:** never treated as a new allocation. `lost` and `suspended` may be restored at the pinned origin (below); the other states need `releaseRoute` or `adoptRoute` first.
+- **Record in `lost`, `suspended`, `address_changed`, `uncertain` or `releasing`:** never treated as a new allocation. `lost` and `suspended` may be restored at the pinned origin (below). `uncertain` is looked at again: with a receipt the route can go on (see "Suspend and resume"), without one it needs `releaseRoute` or `adoptRoute` first. A saved `address_changed` and `releasing` need `releaseRoute`.
 
 A restore re-computes the recipe digest for the recorded adapter. If it differs from the digest saved on the record, the recipe changed since the route was made, and the call fails with `adapter_changed`. Gozar mutates nothing.
 
@@ -116,8 +116,8 @@ An adapter can offer a durable route only if it declares `addressStability: 'sta
 
 `creating → (usable | unverified) → (lost | address_changed) → releasing → released`, plus `uncertain`.
 
-- `lost`: the provider route is absent. Gozar does **not** re-create it on its own. The host decides, normally by calling `ensureRoute` on start. That restores the route only if the result would have the pinned origin.
-- `address_changed`: the provider would give, or gives, a different origin. **Terminal for publication.** Gozar never reports the new origin as the route's origin. The host must release, then create a new route with new consent.
+- `lost`: the provider route is absent. Gozar does **not** re-create it on its own. The host decides, normally by calling `ensureRoute` on start. That restores a private route only if the result would have the pinned origin. A public one that stood needs a new approval (see "Ended outside").
+- `address_changed`: the provider would give, or gives, a different origin. **Nothing is published while that is so.** Gozar never reports the new origin as the route's origin. The host must release, then create a new route with new consent. The first start under another name saves `address_changed` when the route's rule may still stand under the old name. Then the old name doesn't help any more. The route goes on under the old name only if no start happened under the other one, or if Gozar had taken the rule down before. A `suspended` or `lost` record keeps its state, because it holds the proof that Gozar took the rule down, or that none stood; `routeStatus` shows `address_changed` for it too.
 - `unverified`: the receipt exists (Gozar made the rule), but the challenge through the origin failed. No origin is published. The next `ensureRoute` or `statusServices` re-verifies. Because the receipt proves ownership, `releaseRoute` may remove the rule.
 - `creating`: an interrupted create with an exact empty-slot intent match can be finished by ensure or removed by release, even before a receipt exists.
 - `uncertain`: Gozar has an intent without empty-slot evidence or the slot has a foreign claim, **or** a `lost` route's pinned port now holds a rule Gozar cannot tell apart from its own changed rule. Not owned. Reported as cleanup debt. The route is never moved to another port.
@@ -153,6 +153,74 @@ with a null receipt. A retry of suspend finishes that transaction. `ensureRoute`
 first finishes an interrupted suspend, then restores through the same pinned path.
 A failed or conflicting delete retains the receipt; it never abandons ownership.
 
+`uncertain`, and a pause that could not be confirmed, are not final. The next
+`ensureRoute` looks again. If exactly the receipted rule stands, the route goes on
+and nothing is written; `suspendRoute` does the same for `uncertain`. If nothing
+stands there and only the outcome of Gozar's own removal was unknown, it finishes
+the pause and restores a private route; for a public one it asks. A private route is also restored when the rule that was in
+its place is gone. Another program's rule keeps a private route `uncertain`.
+
+**Ended outside.** Whoever ends a public address with the provider's own tools has
+the last word on it. `tailscale funnel --https=PORT off` removes "/" itself, and
+`tailscale serve` makes it private. Every entrance asks the same question, in
+`endedOutside`: by the record the route's rule may stand (`creating`, `usable`,
+`unverified`, `uncertain`, `suspending`, `releasing`, `address_changed`), a look
+succeeded, the rule is public, and exactly this rule is not there. The look is at
+the name that the rule was written under, whatever the computer's name is now. Then
+somebody ended it. The same holds when the reach of a private "/" was changed.
+
+A program can be killed after Gozar's own removal and before its note. From outside
+that looks the same, so Gozar asks then too. It avoids the question where it can:
+when the answer to a removal is lost or the look after it fails, it looks once more
+in the same step, and a rule that is gone then was removed by Gozar.
+
+In this order, so that a kill in between loses nothing:
+1. write the stop file with `reason: "ended-outside"` (never over a user's stop);
+2. remove "/" if it is still the route's own entry, whatever the switch says;
+3. save the record as `suspended`. It keeps the origin, the slot and the approval.
+
+A stop file beside a record whose rule may stand means that the closing was cut off.
+The next call finishes it before it answers, also for a user's stop.
+
+| Call | Ended outside |
+|---|---|
+| `ensureRoute` | Fails with `stopped_by_user` and `reason: "ended-outside"` until it gets `reconsent: true` with a fresh approval for the same adapter and address. That approval replaces the saved one, and the file goes last, after the address is open again. |
+| `suspendRoute` | Answers `suspended`, so an update is never held up. |
+| `closeRoute` | Removes the route and this file. A new route needs an approval anyway. |
+| `closeRoute` with `keepIfEnded: true` | For an app that saves the approval itself. Closes the address, keeps the route and fails like `ensureRoute`. The app ends its saved approval, then closes without the option. `forward` removes every durable route this way. |
+| `routeStatus`, `watchRoutes` | Write nothing. They show `lost` or `uncertain`. |
+
+**The gate.** A start looks more than once, and somebody can close the address between any two looks. So the looks don't
+decide whether a public address is opened again. One check does, directly before the only write that restores an address:
+without a new approval, Gozar's own record has to say that Gozar took the rule down (`suspended`) or that it never stood
+(`lost`), and there is no stop file. Everything else asks.
+
+A start that Tailscale refused, or that never reached it, saves `lost`: nothing stood, so nobody closed it, and the next
+start tries again without a question. Only when a write was sent and its outcome is unknown does the record stay
+`creating` or `uncertain`, and a public address asks. An adapter says `applied: false` on an error only
+when it is certain; an error answer to a write is not enough, so the Tailscale adapter reads the rules again.
+
+A restart of Tailscale or of the computer is not an ending: Tailscale saves its rules, and has loaded them before it says
+that it runs. Signing out of Tailscale, or switching to another Tailscale account, is different. The rules are
+then not there any more, and under the same computer name Gozar can't tell that from a person who closed the address, so
+it asks.
+
+[The model](https://github.com/tnunamak/gozar/tree/main/docs/design/address-model) checks these rules, with somebody
+closing the address between any two steps.
+
+**Another computer name** is not an ending, and it doesn't hide one. The rule stays under the old name. A start and a
+suspend can't go on there, so they answer `address_changed`, whoever closed the address. Every removal looks under the old
+name: a rule that stands is removed without a question, and when a public one is gone, `keepIfEnded` says so. That matters
+for `forward`, which removes the old route and opens a new one under the new name with the approval that it saved.
+
+An unreadable provider is not an ending. A private "/" that is only gone is restored, as before.
+
+**Not proven to be Gozar's.** Two rules at the route's own place are never removed:
+one with another switch when there is no receipt, and one that somebody put back
+after Gozar had seen its own gone. The route then shows `uncertain`, not
+`suspended`, because the address is not closed. A new approval for exactly this
+address takes over exactly this rule, without a provider write.
+
 The table names engine refusals. At the route API and CLI boundary, `uncertain`
 becomes `cleanup_debt`; `adapter_changed`, `port_occupied`, `reserved` and
 `route_releasing` become `route_conflict`. Other listed codes pass through.
@@ -166,7 +234,7 @@ becomes `cleanup_debt`; `adapter_changed`, `port_occupied`, `reserved` and
 | `reserved` | Another route or session holds the listener or slot. Resolve that reservation before resuming. |
 | `route_conflict` | The handle generation is stale. Read the current route before acting. |
 | `handing_back`, `route_releasing` | Finish the hand-back or release before suspending. |
-| `stopped_by_user` | Resume is blocked by a user stop. Only renewed consent or `gozar allow` can clear it. |
+| `stopped_by_user` | Resume is blocked by a user stop, or somebody ended the address outside Gozar (`reason: "ended-outside"`). Only renewed consent or `gozar allow` can clear it. |
 
 Provider failures keep the recorded intent and receipt for retry. Hand-back of a
 suspended route is refused because there is no receipt to transfer (`not_owned`,
@@ -219,7 +287,7 @@ The record and its exact intended rule are written and fsynced before the provid
 
 | Recovery observation | Status and next action |
 |---|---|
-| Intent, no receipt, rule absent | `lost`; ensure may restore only the pinned origin. |
+| Intent, no receipt, rule absent | `lost`; ensure may restore only the pinned origin. A public one asks first. |
 | Intent with empty-slot evidence, exact deep-equal rule at the pinned identity and slot, no foreign claim | `creating`; ensure reads back, saves a receipt, verifies and publishes without another provider write. Release or user stop removes by exact compare-and-delete. |
 | Intent with missing empty-slot evidence, a different rule, or a foreign claim | `uncertain`; release keeps cleanup debt and dismiss may drop that released record while leaving the rule. |
 | Receipt present | Normal reconciliation and exact compare-and-delete. |
@@ -293,7 +361,7 @@ The listener arithmetic (find a port's rule, tell absent from occupied, add or r
 
 Instead, the durable Tailscale adapter uses the LocalAPI directly, with **compare-and-set for create and for remove**:
 1. `GET /localapi/v0/serve-config` returns the config and an `Etag` header.
-2. Gozar checks that config: for create, the chosen port has no handler; for remove, the listener equals the receipt exactly.
+2. Gozar checks that config: for create, the chosen port has no handler; to restore, see "One port, several paths"; for remove, "/" on the port is the receipt's.
 3. Gozar writes the changed config with `POST /localapi/v0/serve-config` and `If-Match: <that ETag>`. On `412 Precondition Failed`, another program changed the config: Gozar mutates nothing, re-reads, and re-decides from the new state (at most a few attempts, then a typed error). It never retries the same write blindly.
 4. It reads back after the write and records the exact listener in the receipt.
 
@@ -302,6 +370,13 @@ The reference for request shapes and the `If-Match`/412 behaviour is the officia
 **Fail closed, no fallback to the CLI.** If the LocalAPI socket is missing, access is denied, the endpoint is absent, the reply has no `Etag`, or the body is not the expected shape, the adapter returns a typed error with a generic code, so apps need no provider knowledge: `provider_unavailable` (start tailscaled), `provider_denied` (run `sudo tailscale set --operator=$USER`), `provider_unsupported` (upgrade tailscaled), `provider_failed` (the provider rejected a write) and `provider_conflict` (retry later, another program is changing serve config). Each error carries `provider` (the provider family, `tailscale`, because the transport layer does not know the adapter id) and `nextAction` (the concrete step, also in the message). It never drops back to the racy CLI path.
 
 **Version range.** The tested tailscaled version is recorded here when the live contract test first runs: tailscaled 1.104.6 (Linux). The request shapes and status codes are cited from the Go client at tag v1.104.6. The ETag is a hash of the config content, so an edit that restores the same bytes between our read and write (ABA) is invisible; this is inside the attribution limit above. The serve-config endpoint with ETag has existed since the 2022 serve redesign; a tailscaled without it (404 or no `Etag`) gets `provider_unsupported`, never a fallback.
+
+**One port, several paths.** A route owns "/" on its port and nothing else. Another program can serve other paths there, and Tailscale has one public switch (AllowFunnel) for all paths of a port. `tailscale serve --set-path` turns it off and `tailscale funnel --set-path` turns it on. So:
+- Another path beside "/" doesn't change the route. It stays usable, and pause and resume keep its address.
+- Removing or pausing takes "/" away. With another path on the port, that path, the switch and the TCP entry stay. Without one, the whole entry goes.
+- A route comes back beside another path only if the switch already is what the route needs. Otherwise `port_occupied`, nothing is written, and the approval is kept. Gozar never changes the switch while another path is on the port: that would make somebody's private path public, or cut off a public one.
+- When somebody changes the switch under a standing route, Gozar doesn't change it back. It takes "/" away and waits for a new approval ("Ended outside", under Suspend and resume).
+- A first address and an adoption still need a port with nothing else on it.
 
 Port choice uses the node's `funnel-ports` capability (candidates 443, 8443, 10000; only 443/8443/10000 can be Funnel ports), and occupied ports are refused, never replaced. Removal works after Funnel permission is revoked, because it only deletes the listener from the config. Continuity across restarts compares the node DNS name and the exact rule. Gozar does not claim stronger node identity than that. Session recipes stay foreground; since 0.2.1 a Funnel session takes 8443, or 10000 when 8443 is in use, and never 443.
 
@@ -344,6 +419,9 @@ A provider's durable rules change only through an optional `durable` facet on it
 | `observe(ctx)` | Reads the provider's rules and returns `{ identity, snapshot, version }`. `version` is an opaque token for compare-and-set. |
 | `slots(snapshot)` | Lists the places a route can take, each as `{ slot, origin, permitted }`. |
 | `read(snapshot, slot)` | Returns the rule in a slot, or `null`. |
+| `own(snapshot, slot)` | Optional. The part of the slot that belongs to a route, or `null`, when others can share the slot. Without it, a route owns the whole slot. |
+| `sameEntry(current, rule)` | Optional. Says whether `current` is still the entry that `rule` wrote and may be removed, although something shared around it changed. Without it, only the exact rule. |
+| `placeable(snapshot, slot, rule)` | Optional. Says whether a route's rule can come back in the slot without changing what others have there. Without it, the slot has to be empty. |
 | `foreign(snapshot, slot)` | Says whether another program wrote the rule in a slot. A foreign rule is never changed. |
 | `occupied(snapshot, slot)` | Says whether anything is in the slot. An occupied slot is skipped. |
 | `put(ctx, { slot, rule, version })` | Writes a rule if `version` is still current. Returns `written` or `conflict`. |

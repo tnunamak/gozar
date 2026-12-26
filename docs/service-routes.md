@@ -9,9 +9,9 @@ The commands below use npx with an explicit package, so they need no global inst
 ```sh
 ORIGIN=https://service.example   # replace with your service's public HTTPS address
 TARGET=127.0.0.1:3000            # replace with the host and port your backend listens on
-npx --package=@tnunamak/gozar@0.7.5 gozar service add --origin "$ORIGIN" --target "$TARGET" --json
-npx --package=@tnunamak/gozar@0.7.5 gozar service status --origin "$ORIGIN" --json
-npx --package=@tnunamak/gozar@0.7.5 gozar service remove --origin "$ORIGIN" --json
+npx --package=@tnunamak/gozar@0.7.6 gozar service add --origin "$ORIGIN" --target "$TARGET" --json
+npx --package=@tnunamak/gozar@0.7.6 gozar service status --origin "$ORIGIN" --json
+npx --package=@tnunamak/gozar@0.7.6 gozar service remove --origin "$ORIGIN" --json
 ```
 
 Use a credential-free HTTPS origin without a path, query or fragment. Omitting `--origin` from `service status` lists every record. The target is `HOST:PORT` or `[IPv6]:PORT`, with port 1..65535. The proxy must preserve the application's expected public Host. Removing a record does not stop the service or edit the proxy. To change a target or verifier command, remove its record and add the replacement. Repeating an identical add is safe.
@@ -52,7 +52,7 @@ When source-IP filtering blocks the controller, supply a trusted command:
 ORIGIN=https://service.example                   # replace with your service's public HTTPS address
 TARGET=127.0.0.1:3000                            # replace with the host and port your backend listens on
 VERIFY_CMD=/absolute/path/check-existing-route   # replace with your own trusted check command
-npx --package=@tnunamak/gozar@0.7.5 gozar service add --origin "$ORIGIN" --target "$TARGET" --verify-cmd "$VERIFY_CMD" --json
+npx --package=@tnunamak/gozar@0.7.6 gozar service add --origin "$ORIGIN" --target "$TARGET" --verify-cmd "$VERIFY_CMD" --json
 ```
 
 The command must check the real HTTPS origin from an allowed vantage and establish that it reaches the exact target. An unrelated HTTP 200 is insufficient. Exit zero asserts success; nonzero or timeout reports failure. Gozar passes `GOZAR_SERVICE_ORIGIN`, `GOZAR_SERVICE_TARGET` and fresh `GOZAR_SERVICE_NONCE` through the environment. It does not interpolate them into the command or retain command output.
@@ -137,7 +137,7 @@ Requirements: Linux or macOS, Node.js 22.13 or newer, and a running Tailscale wh
 
 ```sh
 mkdir gozar-check && cd gozar-check
-npm install @tnunamak/gozar@0.7.5
+npm install @tnunamak/gozar@0.7.6
 node node_modules/@tnunamak/gozar/adapters/providers/_shared/check-tailscale-app.mjs
 ```
 
@@ -167,7 +167,7 @@ cat > q.json <<EOF
   "requirements": { "reach": "tailnet", "transport": "https", "payloadAccess": "allow-provider", "address": "stable", "setup": "none", "protocols": [] }
 }
 EOF
-npx --package=@tnunamak/gozar@0.7.5 gozar catalog --query-file q.json --json | node -e '
+npx --package=@tnunamak/gozar@0.7.6 gozar catalog --query-file q.json --json | node -e '
 const o = JSON.parse(require("fs").readFileSync(0, "utf8"));
 for (const c of o.candidates) if (c.display.label.startsWith("Tailscale")) console.log(c.display.label, "| eligible:", c.eligible, "| setup:", c.setup.state, "| token:", c.candidateToken ? "issued" : "none");'
 ```
@@ -207,10 +207,18 @@ await routeStatus({ home, handle: route.handle });
 await closeRoute({ home, handle: route.handle, mode: 'remove' });
 ```
 
-- **Idempotent and pinned.** Call `ensureRoute` on every start with the same query. The first allocation needs an approval. Later identical calls read the persisted pin and need none. The record is authoritative: Gozar never reports a different origin for the route, and a changed requirement does not move the pin. If the node's DNS name changes, the route is `address_changed`; close it and ask again with a new approval.
+- **Idempotent and pinned.** Call `ensureRoute` on every start with the same query. The first allocation needs an approval. Later identical calls read the persisted pin and need none. The record is authoritative: Gozar never reports a different origin for the route, and a changed requirement does not move the pin. If the node's DNS name changes, the route is `address_changed`; close it and ask again with a new approval. If the computer gets its old name back, the route goes on only if you had suspended it, or if no start happened under the other name. Otherwise it needs a new approval too.
 - **Approval.** A `candidateToken` is single-use, expires after 10 minutes, and is bound to the owner, home, target, usage, requirements, origin and disclosure revision, and to what Gozar observed at the provider when it issued the token. If the provider changed since, `ensureRoute` fails with `candidate_stale` and changes nothing. Ask the catalog again and show the new offer.
 - **Suspend before closing the listener.** `suspendRoute({ home, handle })` removes forwarding but keeps the pin, consent and reservation. Call `ensureRoute` on the next start to resume without approval. Wait for suspend to succeed before closing the listener. It is refused for adopt-only ports. See [Suspend and resume](design/durable-routes.md#suspend-and-resume).
-- **States.** `suspended` (no forwarding rule; ensure resumes at the pin), `suspending` (removal in progress), `usable`, `unverified` (rule present, challenge failed), `lost` (rule gone; the next `ensureRoute` restores it at the pinned origin only), `uncertain` (a rule Gozar cannot attribute), `address_changed`, `releasing` (cleanup debt) and `handing-back`.
+- **States.** `suspended` (no forwarding rule; ensure resumes at the pin), `suspending` (removal in progress), `usable`, `unverified` (rule present, challenge failed), `lost` (rule gone; the next `ensureRoute` restores a private address at the pinned origin only, and asks before it opens a public one), `uncertain` (a rule Gozar cannot attribute), `address_changed`, `releasing` (cleanup debt) and `handing-back`.
+- **Somebody closed the address outside Gozar.** A public address opens again only with a new approval when its rule is gone or changed: closed with Tailscale's own command, made private, or taken by another program. The next `ensureRoute` or `suspendRoute` notes it and removes Gozar's own "/" if it still stands. `ensureRoute` then fails with `stopped_by_user` and `reason: 'ended-outside'` until you pass `reconsent: true` with a fresh `approval` for the same address: ask the catalog with the route's own `origin`. While the computer has another name, `ensureRoute` fails with `address_changed`, and `closeRoute` with `keepIfEnded: true` still says who closed the address. A private address comes back by itself. While Tailscale is away, or after a restart of the computer, nothing changes.
+- **One question too many.** Where Gozar can't tell who closed a public address, it asks once, although it may have been nobody:
+  - a program was killed exactly between Gozar's own change and its note;
+  - Tailscale's answer to a change was lost, and the look after it failed too or found nothing;
+  - Tailscale answered that it couldn't save the change to disk;
+  - somebody signed out of Tailscale and in again, or switched to another Tailscale account, because the rules are then not there any more;
+  - 0.7.5 had noted before the update that Tailscale refused to open the address again, or that the computer had another name.
+- **Your own saved approval.** An app that saves the approval itself passes `keepIfEnded: true` to `closeRoute`. If somebody else ended the address, the call closes it and fails with the same code and reason. End the saved approval, then close again without the option. `forward` does this for you.
 - **Removal** reads the serve config and its ETag, requires an exact match with the receipt, and writes the config without that one listener with `If-Match`. A changed rule stays in place and the route shows cleanup debt (`cleanup.state: 'debt'`). When the foreign rule is gone, close again. `releaseRoute({ routeId, mode: 'dismiss' })` from `@tnunamak/gozar/service` drops the debt record. A `closeRoute` with a stale `handle.generation` fails with `route_conflict`.
 - **Hand-back** has two phases. `releaseRoute({ routeId, mode: 'hand-back' })` returns `{ claim, transfer }` and keeps the record; repeat calls return the same values. After the previous owner has taken the rule back, call `confirmHandBack({ routeId, transfer })`. `cancelHandBack` returns the route to Gozar. These stay in `@tnunamak/gozar/service`.
 - **Adoption.** `adoptRoute({ ...query, intent: 'adopt', origin, approval, handover: { from, generation } })` takes an existing rule with no teardown. Ask the catalog with the same query (`intent: 'adopt'` and the exact `origin`) to get the approval. Gozar looks for the one rule that is exactly this target's rule at `origin`, and requires the same match before and after verification. No match gives `candidate_stale`; more than one gives `ambiguous_route`; nothing changes in either case. The previous owner must already have fenced itself at `handover.generation`. The `claim` that hand-back returns is for the previous owner's rollback; adoption never needs it.
@@ -220,10 +228,10 @@ await closeRoute({ home, handle: route.handle, mode: 'remove' });
 The user can always see and stop durable routes without the app:
 
 ```sh
-npx --package=@tnunamak/gozar@0.7.5 gozar status                          # sessions, service routes and durable routes
-npx --package=@tnunamak/gozar@0.7.5 gozar status --route coordinator --json
-npx --package=@tnunamak/gozar@0.7.5 gozar stop --route coordinator        # compare-and-set removal; also blocks re-creation
-npx --package=@tnunamak/gozar@0.7.5 gozar allow --route coordinator       # shows the consent text again and lifts the stop
+npx --package=@tnunamak/gozar@0.7.6 gozar status                          # sessions, service routes and durable routes
+npx --package=@tnunamak/gozar@0.7.6 gozar status --route coordinator --json
+npx --package=@tnunamak/gozar@0.7.6 gozar stop --route coordinator        # compare-and-set removal; also blocks re-creation
+npx --package=@tnunamak/gozar@0.7.6 gozar allow --route coordinator       # shows the consent text again and lifts the stop
 ```
 
 `gozar status` shows each route as `owner-run`, says `forwards to 127.0.0.1:PORT whether or not OWNER is running`, and checks the target live: `app answering`, `nothing listening`, or the warning `another program is listening` with `gozar stop --route ID` as the next action. A user stop is sticky: the app's next `ensureRoute` or `adoptRoute` fails with `stopped_by_user` until the user runs `gozar allow --route ID` or the app passes `reconsent: true` together with a fresh `approval` right after the user approved again. No close mode clears it. Suspend, hand-back and dismiss refuse with `stopped_by_user`. Removal succeeds without a provider call if the stop already removed the record; after an interrupted stop, it runs the normal compare-and-set removal and reports any cleanup debt.

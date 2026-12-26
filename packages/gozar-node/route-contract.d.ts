@@ -190,6 +190,8 @@ export type Candidate = {
   consentFactsDigest:string;
   review:{canonicalInput:unknown};
   availability: Availability;
+  /** Whether this release offers the way to a person who did not choose it (see `offered` in `listProviders`). */
+  offered?: boolean;
   prerequisites: Prerequisite[];
   facts: Fact[];
   configuration: Configuration;
@@ -332,7 +334,9 @@ export type GozarErrorCode =
 export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; message: string; nextAction: Action | null } };
 
 /** What JS callers catch: `.code` and `.nextAction` carry the same data as the CLI GozarError envelope. */
-export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;reason?:import('./embedding-contract.js').ConfigurationMigrationReason;migration?:import('./embedding-contract.js').ConfigurationMigration }
+export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;
+  /** With `stopped_by_user`: 'ended-outside' when somebody ended or changed the address outside Gozar; absent for a stop by the user. */
+  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside';migration?:import('./embedding-contract.js').ConfigurationMigration }
 
 // --- Results and records ------------------------------------------------------------------------
 
@@ -391,7 +395,8 @@ export type InspectLegacyRouteRequest = {
 };
 
 /**
- * Requires usage.kind 'durable'. Clearing a user-stop tombstone needs a fresh `approval`;
+ * Requires usage.kind 'durable'. After `stopped_by_user`, by a stop of the user or because somebody closed the public address
+ * outside Gozar (`reason: 'ended-outside'`), it needs `reconsent: true` with a fresh `approval` for the same address;
  * `reconsent: true` without `approval` fails with consent_required (revision 3).
  */
 export type EnsureRouteRequest = Query & { intent?: 'create'; usage: { kind: 'durable'; routeId: string }; approval?: Approval; reconsent?: boolean };
@@ -445,7 +450,15 @@ export type ExposeRequest = Query & {
 
 export type RouteRef = { home: string; handle: Handle };
 export type SuspendRouteRequest = RouteRef & { handle: Handle & { kind: 'durable' } };
-export type CloseRouteRequest = RouteRef & { mode: 'remove' };
+export type CloseRouteRequest = RouteRef & {
+  mode: 'remove';
+  /**
+   * Durable routes only, for an app that saves its user's approval itself. When somebody ended the address outside Gozar, the call
+   * closes it, keeps the route and is refused with `stopped_by_user` and `reason: 'ended-outside'`. End your saved approval, then call
+   * again without this option. Without it the route is removed and nothing tells you who ended the address.
+   */
+  keepIfEnded?: boolean;
+};
 export type WatchRoutesRequest = RouteRef & { signal: AbortSignal; intervalMs?: number };
 export type SetRoutePreferencesRequest = {
   profileHome: string;
@@ -728,8 +741,12 @@ export type ForwardAnswer =
   | { approve: true; value: string }
   | { approve: true; secret: string };
 
-/** `onAction` runs inside `forward` for each step and returns the answer; an unanswered or unknown step is never approval. */
-export type ForwardActionHandler = (action: ForwardAction) => ForwardAnswer | Promise<ForwardAnswer>;
+/**
+ * `onAction` runs inside `forward` for each step and returns the answer; an unanswered or unknown step is never approval.
+ * A step of kind 'open-url' or 'instructions' is done elsewhere, and Gozar looks every two seconds whether it is done. Then the
+ * next step comes by itself: `signal` aborts, so take the shown step back; its answer is ignored.
+ */
+export type ForwardActionHandler = (action: ForwardAction, context: { signal: AbortSignal }) => ForwardAnswer | Promise<ForwardAnswer>;
 
 export type ForwardRequest = {
   /** 1 to 64 lowercase letters, digits or hyphens. Within one state scope, the same `app` is the same managed service. */
@@ -816,8 +833,9 @@ export type RouteStep = {
   reason: null | 'first-time' | 'changed' | 'library-updated' | 'approval-ended' | 'unknown';
   /**
    * What to show. For a route approval whose way has its own words, `title` and `body` are that way's confirmation with the app's
-   * name in it, and `help` is null. `support` is plain technical text for a "Copy details for support" button, never the page.
-   * It is set on a route approval and absent on other steps.
+   * name in it, and `help` is null. A setup step of a built-in way says in plain words what to do, for somebody who does not
+   * know the provider, and `help` says when the next step comes by itself. `support` is plain technical text for a "Copy details for support" button, never the page. It is absent
+   * on a step whose way has no such words.
    */
   words: { title: string | null; body: string | null; help: string | null; field?: string; support?: string | null };
   /**

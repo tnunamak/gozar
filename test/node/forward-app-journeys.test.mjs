@@ -190,7 +190,7 @@ const settled = snapshot => snapshot.status === 'on' || snapshot.status === 'off
 /** The answer a person would give a step: the same text for the same field in every journey. */
 function answerTo(step, overrides = {}) {
   const base = { stepId: step.id, stepRevision: step.revision, generation: step.generation };
-  const field = `${step.words.field ?? ''} ${step.words.title ?? ''}`;
+  const field = `${step.words.field ?? ''} ${step.words.title ?? ''} ${step.words.support ?? ''}`;
   switch (step.kind) {
     case 'secret': return { ...base, secret: overrides.secret ?? 'synthetic-secret-value' };
     case 'choice': return { ...base, choice: step.options[0].value };
@@ -216,7 +216,7 @@ async function drive(route, { answer = answerTo, max = 30 } = {}) {
     const snapshot = await untilSnapshot(route, settled);
     if (!snapshot.step) return { final: snapshot, steps, snapshots };
     if (snapshot.step.kind === 'wait') { await sleep(100); continue; }
-    steps.push({ id: snapshot.step.id, kind: snapshot.step.kind, title: snapshot.step.words.title, reason: snapshot.step.reason });
+    steps.push({ id: snapshot.step.id, kind: snapshot.step.kind, title: snapshot.step.words.title, support: snapshot.step.words.support, reason: snapshot.step.reason });
     await route.answer(answer(snapshot.step));
   }
   assert.fail(`still asking after ${max} steps: ${JSON.stringify(steps.slice(-3))}`);
@@ -306,7 +306,7 @@ test('a secret step after a saved value is taken (an earlier step saved a value,
     if (step.kind === 'secret') secrets++;
     // The account and zone are saved. Authorization expires while the owner is choosing the hostname,
     // before that answer can be applied. The engine must re-read and show the new authorization offer.
-    if (step.kind === 'value' && /Unused hostname/.test(step.words.title) && !expired) {
+    if (step.kind === 'value' && /Unused hostname/.test(step.words.support) && !expired) {
       expired = true;
       w.faults.expireFirstManagement = true;
     }
@@ -497,7 +497,7 @@ test('restart of the app process mid-setup, after approved run steps: those step
   for (;;) {
     const snapshot = await untilSnapshot(route, settled);
     assert.ok(snapshot.step, 'a step is waiting');
-    if (/proxied CNAME/.test(snapshot.step.words.title)) break;
+    if (/proxied CNAME/.test(snapshot.step.words.support)) break;
     await route.answer(answerTo(snapshot.step));
   }
   assert.equal(w.cloudflare.tunnels.size, 1);
@@ -506,7 +506,7 @@ test('restart of the app process mid-setup, after approved run steps: those step
   const restarted = w.start(w.forward(), { way: 'cloudflare-named:attached' });
   const { final, steps } = await drive(restarted);
   on(final);
-  assert.ok(!steps.some(step => /Create a Cloudflare tunnel|Map app/.test(step.title)), `answered run steps are not asked again: ${JSON.stringify(steps.map(step => step.title))}`);
+  assert.ok(!steps.some(step => /Create a Cloudflare tunnel|Map app/.test(step.support)), `answered run steps are not asked again: ${JSON.stringify(steps.map(step => step.title))}`);
   assert.equal(w.cloudflare.tunnels.size, 1, 'the tunnel was created once');
   assert.equal(w.cloudflare.dns.size, 1, 'the DNS record was created once');
 });
@@ -566,6 +566,46 @@ test('a second forward.start on one home, while the first holds the route: refus
   assert.equal(first.snapshot().status, 'on', 'the first manager is undisturbed');
   assert.equal((await first.stop()).cleanup.state, 'confirmed');
   assert.ok(w.quiet(), 'the second start did not leave a route behind');
+});
+
+// The saved approval is for the way, not for the computer's name. So a rename must not hide that somebody closed the address.
+const LASTING = { way: 'tailscale-funnel:durable' };
+const [FIRST_NAME, OTHER_NAME] = ['fixture.node.invalid', 'other.node.invalid'];
+const renamed = name => { tailnetNode.Self.DNSName = `${name}.`; if (tailnetNode.CertDomains) tailnetNode.CertDomains = [name]; };
+const openToAll = w => Object.keys(w.tailnet.config.AllowFunnel ?? {});
+const cleared = w => { w.tailnet.config = {}; w.tailnet.version++; };
+const nextAnswer = route => untilSnapshot(route, snapshot => snapshot.step !== null || snapshot.status === 'on');
+for (const [label, { act, asks }] of Object.entries({
+  'closed under the new name': { asks: true, act: async w => { renamed(OTHER_NAME); cleared(w); } },
+  'started under the new name, renamed back, then closed': { asks: true, act: async w => {
+    renamed(OTHER_NAME);
+    const between = w.start(w.forward(), LASTING);
+    on(await nextAnswer(between));
+    await between.release({ deadlineMs: 2000 });
+    renamed(FIRST_NAME); cleared(w);
+  } },
+  'closed by nobody': { asks: false, act: async () => { renamed(OTHER_NAME); } },
+})) test(`a computer that was renamed while the app was away: ${label}`, async t => {
+  t.after(() => renamed(FIRST_NAME));
+  const w = await world(t), first = w.start(w.forward(), LASTING);
+  on((await drive(first)).final);
+  await first.release({ deadlineMs: 0 }).catch(() => {});
+  assert.equal(openToAll(w).length, 1, 'the address stands without the app');
+  await act(w);
+  const next = await nextAnswer(w.start(w.forward(), LASTING));
+  if (!asks) { on(next); assert.deepEqual(openToAll(w).map(at => at.split(':')[0]), [OTHER_NAME], 'it moved, and nothing is left under the old name'); return; }
+  assert.equal(next.step?.reason, 'approval-ended', JSON.stringify(next));
+  assert.deepEqual(openToAll(w), [], 'nothing is open before the answer');
+});
+
+test('a computer that is renamed while the app runs: when somebody closes the address then, the app asks', async t => {
+  t.after(() => renamed(FIRST_NAME));
+  const w = await world(t), route = w.start(w.forward(), LASTING);
+  on((await drive(route)).final);
+  renamed(OTHER_NAME); cleared(w);
+  const next = await untilSnapshot(route, snapshot => snapshot.step !== null);
+  assert.equal(next.step.reason, 'approval-ended', JSON.stringify(next));
+  assert.deepEqual(openToAll(w), []);
 });
 
 test('settle while a live process manages the app is refused with busy, and the route stays on', async t => {

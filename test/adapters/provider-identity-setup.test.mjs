@@ -8,6 +8,7 @@ import test from 'node:test';
 import privateServe from '../../adapters/providers/tailscale-private/index.mjs';
 import funnel from '../../adapters/providers/tailscale-funnel/index.mjs';
 import { createNgrokAdapter } from '../../adapters/providers/ngrok-https-edge/index.mjs';
+import { ALLOW, fakeTailscaled } from '../node/fake-tailscaled.mjs';
 
 const account = 'owner@example.invalid';
 const tailnet = 'demo.ts.net';
@@ -34,7 +35,7 @@ async function cliFixture(t, initial) {
 const fs = require('node:fs');
 const path = ${JSON.stringify(statePath)};
 const state = JSON.parse(fs.readFileSync(path, 'utf8'));
-const args = process.argv.slice(2);
+const args = process.argv.slice(2).filter(arg => !arg.startsWith('--socket='));
 state.calls.push(args);
 const write = () => fs.writeFileSync(path, JSON.stringify(state));
 if (args[0] === 'up') {
@@ -58,10 +59,17 @@ if (args[0] === 'status') {
   process.exit(2);
 }
 `, { mode: 0o700 });
-  const previousPath = process.env.PATH;
-  process.env.PATH = path;
-  t.after(async () => { process.env.PATH = previousPath; await rm(path, { recursive: true, force: true }); });
-  return { read, edit: async fn => { const state = await read(); fn(state); await save(state); } };
+  // The local service answers on a socket of its own, so no test asks the Tailscale of this computer. It names no page at first.
+  const daemon = fakeTailscaled({ state: 'Running' }), previousPath = process.env.PATH, previousSocket = process.env.GOZAR_TAILSCALED_SOCKET;
+  daemon.answer = { Text: 'Ask an administrator.' };
+  await daemon.listen(t, join(path, 's'));
+  process.env.PATH = path; process.env.GOZAR_TAILSCALED_SOCKET = join(path, 's');
+  t.after(async () => {
+    process.env.PATH = previousPath;
+    if (previousSocket === undefined) delete process.env.GOZAR_TAILSCALED_SOCKET; else process.env.GOZAR_TAILSCALED_SOCKET = previousSocket;
+    await rm(path, { recursive: true, force: true });
+  });
+  return { daemon, read, edit: async fn => { const state = await read(); fn(state); await save(state); } };
 }
 
 const operation = { id: 'operation-1', cancelled: false, resources: [], connectorInputs: [], lastActionId: 'check-prerequisites' };
@@ -76,15 +84,15 @@ const setupContext = (config, extras = {}) => ({
   },
   ...extras,
 });
-const intended = () => ({ 'tailscale-account': account, 'tailscale-tailnet': tailnet });
 const observe = (adapter, ctx) => adapter.observeSetup(ctx, operation);
 const execute = (adapter, ctx, offer, extra = {}) => adapter.executeSetup(ctx, {
   action: { ...offer.nextAction, consent: { scope: { operation: { id: operation.id } } } }, ...extra,
 });
 
-test('Tailscale CLI login offers transient AuthURL, then independently verifies account, tailnet and exact node', async t => {
+test('Tailscale CLI login asks for no name, offers transient AuthURL, then shows which account and node it is', async t => {
   const cli = await cliFixture(t, { BackendState: 'NeedsLogin' });
-  const config = intended(), ctx = setupContext(config);
+  let now = Date.parse('2026-11-17T00:00:00Z');
+  const config = {}, ctx = setupContext(config, { now: () => now });
   const login = await observe(privateServe, ctx);
   assert.equal(login.nextAction.id, 'tailscale-login');
   assert.equal(login.nextAction.kind, 'gozar-runs');
@@ -101,8 +109,14 @@ test('Tailscale CLI login offers transient AuthURL, then independently verifies 
   assert.equal((await cli.read()).calls.filter(args => args[0] === 'up').length, 1);
 
   await cli.edit(value => { value.status = { ...status, User: { 123: { ID: 123, LoginName: 'other@example.invalid' } } }; });
-  assert.equal((await observe(privateServe, ctx)).nextAction.id, 'tailscale-identity-mismatch');
+  assert.deepEqual((await observe(privateServe, ctx)).nextAction.step.options.map(option => option.label), [`${dnsName} (other@example.invalid)`]);
+  await cli.edit(value => { value.status = { BackendState: 'Starting' }; });
+  assert.deepEqual([(await observe(privateServe, ctx)).state, (await observe(privateServe, ctx)).nextAction], ['pending', null], 'a start is waited for');
+  now += 20_000;
+  assert.equal((await observe(privateServe, ctx)).nextAction.id, 'tailscale-daemon', 'not for ever');
   await cli.edit(value => { value.status = { ...status, CurrentTailnet: { MagicDNSSuffix: 'other.ts.net' } }; });
+  assert.deepEqual([(await observe(privateServe, ctx)).state, (await observe(privateServe, ctx)).nextAction], ['pending', null], 'the name can come a moment later');
+  now += 20_000;
   assert.equal((await observe(privateServe, ctx)).nextAction.id, 'tailscale-identity-mismatch');
   await cli.edit(value => { value.status = status; });
   const confirm = await observe(privateServe, ctx);
@@ -119,7 +133,7 @@ test('Tailscale CLI login offers transient AuthURL, then independently verifies 
 
 test('Tailscale re-reads privilege, browser expiry, admin approval, HTTPS and permitted free ports', async t => {
   const cli = await cliFixture(t, { BackendState: 'NeedsLogin' });
-  const config = intended();
+  const config = {};
   let now = Date.parse('2026-11-17T00:01:00Z');
   const ctx = setupContext(config, { now: () => now });
   const login = await observe(funnel, ctx);
@@ -152,6 +166,53 @@ test('Tailscale re-reads privilege, browser expiry, admin approval, HTTPS and pe
   assert.equal(cancelled.nextAction, null);
   assert.deepEqual((await cli.read()).config, before);
   assert.ok((await cli.read()).calls.every(args => ['up', 'status', 'serve'].includes(args[0])));
+});
+
+test('waits without a step share one time, shorter than the 30 seconds of forward, and two setups do not disturb each other', async t => {
+  const cli = await cliFixture(t, { BackendState: 'Starting' }), { daemon } = cli;
+  let now = Date.parse('2026-11-18T00:00:00Z');
+  const ctx = setupContext({}, { now: () => now }), mine = { ...operation, id: 'setup-1' }, other = { ...operation, id: 'setup-2' };
+  const look = async (adapter = funnel, which = mine) => (await adapter.observeSetup(ctx, which)).nextAction?.id ?? null;
+  assert.equal(await look(), null);
+  now += 15_000; assert.equal(await look(), null); assert.equal(await look(privateServe, other), null);
+  await cli.edit(value => { value.status = { ...status, User: {} }; });
+  assert.equal(await look(), null);
+  now += 6_000;
+  assert.equal(await look(), 'tailscale-identity-mismatch', 'starting and the missing name together take 20 seconds, not 40');
+  assert.equal(await look(privateServe, other), null, 'the other setup has waited for 6 seconds');
+  now += 15_000; assert.equal(await look(privateServe, other), 'tailscale-identity-mismatch');
+  daemon.answer = null;
+  await cli.edit(value => { value.status = structuredClone(status); value.status.Self.CapMap = {}; value.status.CertDomains = null; });
+  const both = [[funnel, mine], [privateServe, other]], config = { 'tailscale-node': (await funnel.observeSetup(ctx, mine)).nextAction.step.options[0].value };
+  const chosen = setupContext(config, { now: () => now }), before = daemon.questions().length;
+  for (let count = 0; count < 5; count++) for (const [adapter, which] of both) assert.equal((await adapter.observeSetup(chosen, which)).nextAction.id, 'tailscale-enable');
+  assert.equal(daemon.questions().length - before, 2, 'Tailscale is asked once for each setup');
+});
+
+test('Tailscale asks for a missing permission once, with its own page, and opens nothing', async t => {
+  const cli = await cliFixture(t, status), { daemon } = cli;
+  daemon.answer = null;
+  for (const [adapter, feature] of [[funnel, 'funnel'], [privateServe, 'serve']]) {
+    const config = {};
+    let now = Date.parse('2026-11-18T00:00:00Z');
+    const ctx = setupContext(config, { now: () => now });
+    await cli.edit(value => { value.status = structuredClone(status); });
+    config['tailscale-node'] = (await observe(adapter, ctx)).nextAction.step.options[0].value;
+    await cli.edit(value => { value.status.Self.CapMap = {}; value.status.CertDomains = null; });
+    const offer = await observe(adapter, ctx);
+    assert.equal(offer.state, 'pending');
+    assert.equal(offer.nextAction.id, 'tailscale-enable');
+    assert.equal(offer.nextAction.href, `${ALLOW}${feature}?node=fixture-node`);
+    assert.doesNotMatch(JSON.stringify({ ...offer, nextAction: { ...offer.nextAction, href: null } }), /fixture-node/, 'the link stands only where it is taken out');
+    for (let look = 0; look < 5; look++) { now += 2000; assert.equal((await observe(adapter, ctx)).nextAction.digest, offer.nextAction.digest); }
+    assert.deepEqual(daemon.questions().filter(call => call.endsWith(feature)), [`POST /localapi/v0/query-feature?feature=${feature}`]);
+    now += 10 * 60_000;
+    assert.ok(Date.parse((await observe(adapter, ctx)).nextAction.step.browser.expiresAt) > now, 'a link that ran out is asked for again');
+    await cli.edit(value => { value.status = structuredClone(status); });
+    assert.equal((await observe(adapter, ctx)).state, 'complete');
+  }
+  assert.deepEqual(daemon.calls.filter(call => !call.includes('query-feature')), []);
+  assert.ok((await cli.read()).calls.every(args => ['status', 'serve'].includes(args[0]) && !args.includes('--bg')));
 });
 
 test('ngrok reports the optional SDK and assisted agent credential intake with no browser-only grant', async () => {
@@ -264,12 +325,12 @@ test('ngrok inventory choices come from a bounded read and management stays outs
 
 test('Tailscale keeps the browser handoff within the approved operation and rechecks stale approval', async t => {
   const cli = await cliFixture(t, { BackendState: 'NeedsLogin' });
-  const config = intended(), ctx = setupContext(config);
+  const config = {}, ctx = setupContext(config);
   const approval = await observe(privateServe, ctx);
-  config['tailscale-account'] = 'replacement@example.invalid';
+  await cli.edit(value => { value.status.AuthURL = 'https://login.tailscale.com/a/somebody-else'; });
   await assert.rejects(execute(privateServe, ctx, approval), { code: 'setup_required' });
   assert.equal((await cli.read()).calls.filter(args => args[0] === 'up').length, 0);
-  config['tailscale-account'] = account;
+  await cli.edit(value => { delete value.status.AuthURL; });
   await execute(privateServe, ctx, await observe(privateServe, ctx));
   assert.equal((await observe(privateServe, ctx)).nextAction.href, handoff);
   const foreignOperation = await privateServe.observeSetup(ctx, { ...operation, id: 'foreign-setup' });
@@ -296,7 +357,7 @@ test('Tailscale keeps the browser handoff within the approved operation and rech
 
 test('Tailscale interrupted readback does not advance past provider observation', async t => {
   const cli = await cliFixture(t, { BackendState: 'NeedsLogin' });
-  const ctx = setupContext(intended());
+  const ctx = setupContext({});
   const approved = await observe(privateServe, ctx);
   await cli.edit(value => { value.failReadAfterLogin = true; });
   assert.equal((await execute(privateServe, ctx, approved)).state, 'blocked');
@@ -334,7 +395,7 @@ test('ngrok rejects a same-process foreign listener before opening and reports p
 
 test('Tailscale reports signed installation, missing daemon and a trusted client as separate actions', async t => {
   const cli = await cliFixture(t, { BackendState: 'NeedsLogin' });
-  const ctx = setupContext(intended(), { architecture: 'x64' });
+  const ctx = setupContext({}, { architecture: 'x64' });
   const previousPath = process.env.PATH;
   process.env.PATH = '';
   try {

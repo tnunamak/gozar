@@ -19,12 +19,19 @@ if (process.env.GOZAR_TEST_FAIL_PUBLICATION === '1' && operation === 'status') {
   };
   syncBuiltinESMExports();
 }
-const operations = { apiClose: api.closeRoute, apiStatus: api.routeStatus, apiSuspend: api.suspendRoute, ensure: durable.ensureRoute, suspend: durable.suspendRoute, release: durable.releaseRoute, stop: durable.stopRoute, status: durable.statusRoutes,
+// The first event of a watch, then two more looks of the same watch.
+async function apiWatch(request) {
+  const controller = new AbortController(), events = [];
+  setTimeout(() => controller.abort(), 1000);
+  for await (const event of api.watchRoutes({ ...request, signal: controller.signal, intervalMs: 300 })) events.push(event);
+  return events;
+}
+const operations = { apiWatch, apiClose: api.closeRoute, apiStatus: api.routeStatus, apiSuspend: api.suspendRoute, ensure: durable.ensureRoute, suspend: durable.suspendRoute, release: durable.releaseRoute, stop: durable.stopRoute, status: durable.statusRoutes,
   adopt: durable.adoptRoute, confirmHandBack: durable.confirmHandBack, cancelHandBack: durable.cancelHandBack,
   removeService: service.removeService, statusServices: service.statusServices };
 try {
   if (typeof operations[operation] !== 'function') throw Object.assign(new Error(`${operation} is not implemented`), { code: 'not_implemented' });
   console.log(JSON.stringify({ result: await operations[operation](JSON.parse(input)) }));
 } catch (error) {
-  console.log(JSON.stringify({ error: { code: error.code ?? null, message: error.message, provider: error.provider ?? null, nextAction: error.nextAction ?? null } }));
+  console.log(JSON.stringify({ error: { code: error.code ?? null, message: error.message, provider: error.provider ?? null, nextAction: error.nextAction ?? null, ...(error.reason ? { reason: error.reason } : {}) } }));
 }

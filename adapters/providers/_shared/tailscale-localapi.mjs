@@ -12,6 +12,7 @@
 // Fail closed: every failure is a typed error that names the next action. There is no
 // fallback to the `tailscale` CLI, whose read-modify-write is not conditional on our read.
 import http from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import { lstat } from 'node:fs/promises';
 import { discoverAppLocalApi } from './tailscale-app-discovery.mjs';
 
@@ -37,6 +38,9 @@ const unavailable = () => (platformNow() === 'darwin'
 const denied = () => typed('provider_denied', 'Tailscale LocalAPI denied access: run `sudo tailscale set --operator=$USER`, then retry', 'sudo tailscale set --operator=$USER');
 // The Tailscale app refused the token. The token is never in this message; the file it came from names the running app.
 const deniedByApp = () => typed('provider_denied', 'The Tailscale app refused the LocalAPI credentials: quit and reopen the Tailscale app, then retry', 'quit and reopen the Tailscale app');
+// `applied: false` on an error: the request was never sent, tailscaled refused to take it, or a fresh read shows the rules unchanged.
+// Without it nobody knows.
+const notApplied = error => Object.assign(error, { applied: false });
 const unsupported = () => typed('provider_unsupported', 'Tailscale LocalAPI does not offer serve config with an ETag: upgrade tailscaled', 'upgrade tailscaled');
 
 // Platform and app discovery are replaceable so that tests run the macOS path on any host.
@@ -69,7 +73,7 @@ async function locate() {
 }
 
 async function request(path, options = {}) {
-  const where = await locate();
+  const where = await locate().catch(error => { throw notApplied(error); });
   try { return await send(where, path, options); }
   catch (error) {
     // A socket file left behind by a stopped tailscaled refuses connections. On macOS the user may have moved
@@ -102,14 +106,14 @@ function send(where, path, { method = 'GET', headers = {}, body = null } = {}) {
       reject(typed('provider_unavailable', 'Tailscale LocalAPI timed out: retry the request', 'retry'));
       req.destroy();
     });
-    req.on('error', error => reject(['EACCES', 'EPERM'].includes(error.code) ? denied()
-      : ['ECONNREFUSED', 'ENOENT'].includes(error.code) ? Object.assign(unavailable(), { refused: true }) : unavailable()));
+    req.on('error', error => reject(['EACCES', 'EPERM'].includes(error.code) ? notApplied(denied())
+      : ['ECONNREFUSED', 'ENOENT'].includes(error.code) ? Object.assign(notApplied(unavailable()), { refused: true }) : unavailable()));
     req.end(payload ?? undefined);
   }));
 }
 function checkStatus(reply) {
-  if (reply.status === 401 || reply.status === 403) throw reply.app ? deniedByApp() : denied();
-  if (reply.status === 404 || reply.status === 405) throw unsupported();
+  if (reply.status === 401 || reply.status === 403) throw notApplied(reply.app ? deniedByApp() : denied());
+  if (reply.status === 404 || reply.status === 405) throw notApplied(unsupported());
 }
 const isMap = value => value === undefined || (value !== null && typeof value === 'object' && !Array.isArray(value));
 
@@ -135,7 +139,13 @@ export async function setServeConfig(config, etag,ctx) {
   const reply = await requestFor(ctx,'/localapi/v0/serve-config', { method: 'POST', headers: { 'If-Match': etag }, body: config });
   checkStatus(reply);
   if (reply.status === 412) return false;
-  if (reply.status !== 200) throw typed('provider_failed', 'Tailscale rejected the serve config change; nothing else was changed', 'retry; check the tailscaled logs if it persists');
+  if (reply.status !== 200) {
+    const rejected = typed('provider_failed', 'Tailscale rejected the serve config change; nothing else was changed', 'retry; check the tailscaled logs if it persists');
+    // An error answer alone proves nothing. The ETag is the hash of the rules: the same one means that they are as before our write.
+    // One exception, "writing ServeConfig to StateStore" (ipn/ipnlocal/serve.go): tailscaled can still load the new rules later.
+    const unchanged = !/StateStore/.test(reply.body) && await getServeConfig(ctx).then(now => now.etag === etag, () => false);
+    throw unchanged ? notApplied(rejected) : rejected;
+  }
   return true;
 }
 
@@ -154,12 +164,37 @@ export async function getNode(ctx) {
   return { dnsName, funnelPorts };
 }
 
+// Ask how this tailnet can allow 'serve' (HTTPS certificates) or 'funnel' (these and Funnel for this node).
+//   ipn/localapi/localapi.go  serveQueryFeature: POST query-feature?feature=NAME, read permission. "This request itself does
+//                             not directly enable the feature"; it passes the question to the control server.
+//   tailcfg/tailcfg.go        QueryFeatureResponse { Complete, Text, URL, ShouldWait }: Complete when it is allowed already,
+//                             URL the page where the person allows it, empty when there is nothing for this person to do
+// `tailscale funnel` asks the same before its first use, and then opens the address. Gozar only asks.
+const approvalPage = value => {
+  const url = typeof value === 'string' && value.length <= 2048 ? URL.parse(value) : null;
+  return url?.origin === 'https://login.tailscale.com' && !url.username && !url.password && !url.hash ? url.href : null;
+};
+export async function queryFeature(ctx, feature) {
+  const reply = await requestFor(ctx, `/localapi/v0/query-feature?feature=${feature}`, { method: 'POST' });
+  checkStatus(reply);
+  if (reply.status !== 200) throw unavailable();
+  let answer;
+  try { answer = JSON.parse(reply.body); } catch { throw unsupported(); }
+  return { complete: answer?.Complete === true, url: approvalPage(answer?.URL) };
+}
+
 // --- Listener arithmetic on a serve config (pure) ---
-// One implementation of "what is on this port", "is it free", "the config with exactly this
-// listener" and "without it". The durable engine and the Tailscale adapters share it, so a
-// plan, a receipt and a removal always agree on what a listener is. A listener is the TCP
-// handler for the port, the Web handler for `dnsName:port` and, for Funnel, its AllowFunnel flag.
+// One implementation of "what is on this port", "is it free", "the config with this listener" and
+// "without it". The durable engine and the Tailscale adapters share it, so a plan, a receipt and a
+// removal always agree on what a listener is. A listener is the TCP handler for the port, the "/"
+// handler of `dnsName:port` and, for Funnel, its AllowFunnel flag.
+//
+// Only "/" is Gozar's. Another program can serve other paths on the same port, and AllowFunnel is one
+// switch for all of them: `tailscale serve --set-path` turns it off and `tailscale funnel --set-path`
+// turns it on, whatever else is there. So Gozar never writes the switch while another path is on the port.
 const absentRule = rule => Object.values(rule).every(value => value === null);
+const otherPaths = web => Object.keys(web?.Handlers ?? {}).some(path => path !== '/');
+const isPublic = value => value === true;
 const foreground = (config, dnsName, port) => Object.values(config.Foreground ?? {})
   .some(session => session?.TCP?.[port] || session?.Web?.[`${dnsName}:${port}`]);
 export const serveListener = {
@@ -170,21 +205,38 @@ export const serveListener = {
   occupied: (config, dnsName, port) => !absentRule(serveListener.ruleAt(config, dnsName, port)) || config.TCP?.[port] !== undefined ||
     foreground(config, dnsName, port),
   foreground,
+  // What is at "/" of this port, with the port's TCP entry and switch, or null. Other paths are not in it.
+  rootAt(config, dnsName, port) {
+    const { tcp, web, funnel } = serveListener.ruleAt(config, dnsName, port), root = web?.Handlers?.['/'];
+    return root ? { tcp, web: { Handlers: { '/': root } }, funnel: isPublic(funnel) ? true : null } : null;
+  },
+  // Can this listener stand here without changing what anybody else has? "/" must be free, the TCP entry the same or
+  // free, and the switch as the listener needs it. A free port gets its switch from Gozar, a port with other paths never.
+  placeable(config, dnsName, port, listener) {
+    const { tcp, web, funnel } = serveListener.ruleAt(config, dnsName, port);
+    if (web?.Handlers?.['/'] || foreground(config, dnsName, port)) return false;
+    if (config.TCP?.[port] !== undefined && !isDeepStrictEqual(tcp, listener.tcp)) return false;
+    return isPublic(funnel) === isPublic(listener.funnel) || (!isPublic(funnel) && !otherPaths(web));
+  },
   withListener(config, dnsName, port, listener) {
-    const next = structuredClone(config), hostPort = `${dnsName}:${port}`;
+    const next = structuredClone(config), hostPort = `${dnsName}:${port}`, web = next.Web?.[hostPort];
+    if (isPublic(next.AllowFunnel?.[hostPort]) !== isPublic(listener.funnel)) {
+      if (otherPaths(web) || !isPublic(listener.funnel)) throw new Error('The public switch of this port belongs to another path; nothing was changed');
+      (next.AllowFunnel ??= {})[hostPort] = listener.funnel;
+    }
     (next.TCP ??= {})[port] = listener.tcp;
-    (next.Web ??= {})[hostPort] = listener.web;
-    if (listener.funnel !== null) (next.AllowFunnel ??= {})[hostPort] = listener.funnel;
+    (next.Web ??= {})[hostPort] = { ...web, Handlers: { ...web?.Handlers, ...listener.web.Handlers } };
     return next;
   },
-  // The config without exactly one listener; empty maps are dropped.
+  // The config without exactly this port's "/". With another path on the port everything else stays, the switch included.
+  // Else the port's entry and switch go too, and the TCP entry, unless a rule under another name of this computer uses it.
   without(config, dnsName, port) {
-    const next = structuredClone(config);
-    for (const [key, field] of [['TCP', String(port)], ['Web', `${dnsName}:${port}`], ['AllowFunnel', `${dnsName}:${port}`]]) {
-      if (!next[key]) continue;
-      delete next[key][field];
-      if (!Object.keys(next[key]).length) delete next[key];
-    }
+    const next = structuredClone(config), hostPort = `${dnsName}:${port}`;
+    const drop = (key, field) => { if (!next[key]) return; delete next[key][field]; if (!Object.keys(next[key]).length) delete next[key]; };
+    if (otherPaths(next.Web?.[hostPort])) { delete next.Web[hostPort].Handlers['/']; return next; }
+    drop('Web', hostPort);
+    drop('AllowFunnel', hostPort);
+    if (!Object.keys(next.Web ?? {}).some(name => name.endsWith(`:${port}`))) drop('TCP', String(port));
     return next;
   },
 };

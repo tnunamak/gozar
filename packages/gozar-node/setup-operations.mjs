@@ -4,7 +4,7 @@ import { catalogFactsFor } from './catalog-facts.mjs';
 import { canonicalConsentValue, consentSnapshot, safeSetupAction, setupConsentReview } from './consent-facts.mjs';
 import { embeddingError } from './embedding-services.mjs';
 import { inputIdOf } from './embedding-state.mjs';
-import { executeArtifact } from './embedding-prerequisites.mjs';
+import { executeArtifact, mayInstall } from './embedding-prerequisites.mjs';
 import { inspectAdapter, readContextFor } from './route-catalog.mjs';
 import { checkValue } from './route-setup.mjs';
 
@@ -77,7 +77,7 @@ async function openContext(request, deps, storage) {
   if (!adapter) fail('candidate_stale');
   if (typeof adapter.observeSetup !== 'function') fail('setup_required');
   const read = await readContextFor(deps, storage.home, deps.platform);
-  const context = bindConfiguration({ ...read, providerConfiguration: storage.tx.resolveConfiguration,
+  const context = bindConfiguration({ ...read, mayInstall: mayInstall(deps), providerConfiguration: storage.tx.resolveConfiguration,
     configurationPresence: storage.tx.configuration, configurationInUse: storage.tx.inUse }, adapter.id);
   return { adapter, context };
 }

@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1143,8 +1143,8 @@ test('real SDK: approved publication, exact cleanup, and restart reuse without a
   await third.close();
 });
 
-test('real SDK: a crashed manager is fenced while live, recovered after death, and closed by the next one', async t => {
-  const w = await durableWorld(t);
+/** A manager in its own process that has published through the world's registry; killing it leaves what a crash leaves. */
+async function childManager(t, w) {
   const childSource = `
 import { createRouteApi, fakeReadContext } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'packages/gozar-node/testing.mjs')).href)};
 import { createForward } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'packages/gozar-node/forward.mjs')).href)};
@@ -1162,7 +1162,12 @@ await new Promise(() => {});
   child.stderr.on('data', b => { err += String(b); });
   const ready = await waitFor(() => out.includes('READY') ? out.trim() : null, 30000, 50);
   assert.ok(ready, `the child published: ${err}`);
-  const url = ready.split(' ')[1];
+  return { child, url: ready.split(' ')[1] };
+}
+
+test('real SDK: a crashed manager is fenced while live, recovered after death, and closed by the next one', async t => {
+  const w = await durableWorld(t);
+  const { child, url } = await childManager(t, w);
   assert.equal(url, `https://a.${w.id}.invalid`);
   // While the child lives, its lease fences every other manager out.
   await rejects(w.forward({ app: 'faravan', port: w.port }), 'busy');
@@ -1304,7 +1309,7 @@ test('real SDK: a created-but-unverified route with refused removal keeps its ex
   assert.equal((await stateOf(w.home).read()).cleanup.certainty, 'settled');
 });
 
-test('real SDK: a vanished provider rule is detected as lost and re-established through a fresh scoped operation', async t => {
+test('real SDK: a vanished provider rule is detected as lost and re-established through a fresh scoped operation, after a new approval', async t => {
   const firstSnapshot = deferred();
   const w = await durableWorld(t, { id: 'fw-real-loss', reconnect: FAST, wrap: api => ({
     ...api,
@@ -1316,7 +1321,8 @@ test('real SDK: a vanished provider rule is detected as lost and re-established 
       }
     },
   }) });
-  const resource = await w.forward({ app: 'faravan', port: w.port, onAction: () => ({ approve: true }) });
+  let asked = 0;
+  const resource = await w.forward({ app: 'faravan', port: w.port, onAction: () => { asked++; return { approve: true }; } });
   const events = { down: [], back: [], change: [], halted: [] };
   try {
   for (const type of Object.keys(events)) resource.on(type, event => events[type].push(event));
@@ -1335,7 +1341,7 @@ test('real SDK: a vanished provider rule is detected as lost and re-established 
   assert.ok(await waitFor(() => events.down.length === 1, 10000), 'the loss was observed and the url withdrawn');
   assert.ok(await waitFor(() => events.back.length === 1, 15000), 'the managed intent re-established the route: '+JSON.stringify({events,record:await stateOf(w.home).read()}));
   assert.equal(resource.url, `https://a.${w.id}.invalid`);
-  assert.equal(resource.needsAction, null, 'unchanged exact assent needs no second consent');
+  assert.equal(asked, 2, 'an internet address that was ended outside opens only with a new approval');
   assert.equal(events.back[0].downSince, events.down[0].downSince);
   assert.ok((await readFile(storePath, 'utf8')).includes('"a"'), 'the provider rule exists again');
   const record = await stateOf(w.home).read();
@@ -1345,6 +1351,85 @@ test('real SDK: a vanished provider rule is detected as lost and re-established 
   assert.equal(record.cleanup.certainty, 'settled');
   } finally { await resource.close(); }
   assert.deepEqual((await w.store()).entries, {}, 'close removed the re-established rule');
+});
+
+// Who closed a public address (docs/service-routes.md)? The saved approval of forward must end with it, whichever way forward removes
+// the route: the engine forgets its own note with the record.
+const byHand = async w => {
+  const path = join(w.home, 'registry', 'providers', w.id, 'store.json'), store = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path + '.hand', JSON.stringify({ ...store, version: store.version + 1, entries: {} }));
+  await rename(path + '.hand', path);
+};
+const crashed = async (t, w) => { const { child } = await childManager(t, w); await killAndWait(child); };
+/** The next start shows the question and opens nothing before the answer; the answer opens the address again. */
+async function asksAgain(w) {
+  const next = await w.forward({ app: 'faravan', port: w.port });
+  assert.equal(next.needsAction?.step, 'approve-route', 'the person is asked before the address opens again');
+  assert.deepEqual((await w.store()).entries, {}, 'nothing is open before the answer');
+  const open = await next.resume({ approve: true });
+  assert.equal(open.url, `https://a.${w.id}.invalid`);
+  await open.close();
+  assert.deepEqual((await w.store()).entries, {});
+}
+
+test('who closed it, forward: a public address that somebody closes while the app runs is asked for again, not reopened', async t => {
+  const w = await durableWorld(t, { id: 'fw-who-watch', reconnect: FAST, wrap: api => ({ ...api, watchRoutes: request => api.watchRoutes({ ...request, intervalMs: 250 }) }) });
+  let asked = 0; const answer = deferred();
+  const resource = await w.forward({ app: 'faravan', port: w.port, onAction: () => ++asked === 1 ? { approve: true } : answer.promise });
+  await byHand(w);
+  assert.ok(await waitFor(() => asked === 2, 15000), 'the person is asked');
+  assert.deepEqual((await w.store()).entries, {}, 'nothing is open before the answer');
+  assert.ok((await stateOf(w.home).read()).approval.endedAt);
+  answer.resolve({ approve: true });
+  assert.ok(await waitFor(async () => (await w.store()).entries.a && resource.url, 15000), 'the answer opens it again');
+  await resource.close();
+});
+
+test('who closed it, forward: closed by hand after a crash, the next start asks; also with a settle in between, and after a restart that got no answer', async t => {
+  for (const between of ['nothing', 'settle', 'settle off', 'a start without an answer']) {
+    const w = await durableWorld(t, { id: 'fw-who-start' });
+    await crashed(t, w);
+    await byHand(w);
+    if (between.startsWith('settle')) await w.forward.settle({ app: 'faravan', ...(between === 'settle off' ? { intent: 'off' } : {}) });
+    if (between === 'a start without an answer') await (await w.forward({ app: 'faravan', port: w.port })).close();
+    await asksAgain(w);
+  }
+});
+
+test('who closed it, forward: closed by hand just before the app closes it, the next start asks', async t => {
+  const w = await durableWorld(t, { id: 'fw-who-race' });
+  const resource = await w.forward({ app: 'faravan', port: w.port, onAction: () => ({ approve: true }) });
+  await byHand(w);
+  await resource.close();
+  await asksAgain(w);
+});
+
+test('who closed it, forward: a removal that was cut off before forward heard the reason is asked for again', async t => {
+  let cut = true;
+  const w = await durableWorld(t, { id: 'fw-who-cut', wrap: real => ({ ...real, closeRoute: async request => {
+    if (!cut) return real.closeRoute(request);
+    cut = false;
+    await real.closeRoute(request).catch(() => {});
+    throw Object.assign(new Error('cut off'), { code: 'provider_unavailable' });
+  } }) });
+  const resource = await w.forward({ app: 'faravan', port: w.port, onAction: () => ({ approve: true }) });
+  await byHand(w);
+  await rejects(resource.close(), 'cleanup_debt');
+  await asksAgain(w);
+});
+
+test('who closed it, forward: its own file was lost and the address was closed by hand; the start asks until the answer is for a closed address, and opens', async t => {
+  const w = await durableWorld(t, { id: 'fw-who-lost' });
+  await crashed(t, w);
+  await byHand(w);
+  const folder = join(w.home, 'forward');
+  for (const name of await readdir(folder)) if (name.endsWith('.json')) await rm(join(folder, name));
+  assert.equal(await stateOf(w.home).read(), null);
+  let asked = 0;
+  const resource = await w.forward({ app: 'faravan', port: w.port, onAction: () => { asked++; return { approve: true }; } });
+  assert.equal(resource.url, `https://a.${w.id}.invalid`);
+  assert.equal(asked, 2);
+  await resource.close();
 });
 
 // Regression cuts reproduced by the independent whole-candidate review.

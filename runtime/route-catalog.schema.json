@@ -440,7 +440,7 @@
         },
         "verification": { "enum": ["provider", "host", "trusted-client"] },
         "purpose": {
-          "enum": ["authorize", "configure", "provision", "reconcile", "stop-connector", "remove-resource", "revoke-credential", "disconnect"]
+          "enum": ["check", "authorize", "configure", "provision", "reconcile", "stop-connector", "remove-resource", "revoke-credential", "disconnect"]
         },
         "prerequisites": { "type": "array", "items": { "type": "string" } },
         "options": {
@@ -478,7 +478,7 @@
         },
         "verification": { "enum": ["provider", "host", "trusted-client"] },
         "purpose": {
-          "enum": ["authorize", "configure", "provision", "reconcile", "stop-connector", "remove-resource", "revoke-credential", "disconnect"]
+          "enum": ["check", "authorize", "configure", "provision", "reconcile", "stop-connector", "remove-resource", "revoke-credential", "disconnect"]
         },
         "prerequisites": { "type": "array", "items": { "type": "string" } },
         "options": {
@@ -990,6 +990,9 @@
         },
         "availability": {
           "$ref": "#/$defs/Availability"
+        },
+        "offered": {
+          "type": "boolean"
         },
         "prerequisites": {
           "type": "array",

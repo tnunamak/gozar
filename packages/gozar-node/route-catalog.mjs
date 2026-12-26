@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { canonicalHome } from './service-state.mjs';
 import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
 import { supportedPlatform } from './platform.mjs';
-import { availabilityFor, prerequisitesFor, configurationFor, features } from './embedding-state.mjs';
+import { availabilityFor, offeredFor, prerequisitesFor, configurationFor, features } from './embedding-state.mjs';
 import { readConfiguration } from './adapter-configuration.mjs';
 import { bindConfiguration } from './adapter-configuration.mjs';
 import { loopbackTarget } from './durable-route.mjs';
@@ -327,7 +327,7 @@ async function collect(query, deps) {
     const candidate = { providerId: adapter.id, ownership, name: candidateNameFor(adapter.id), preferenceRef: preferenceRefFor(adapter.id), rank: 0, eligible, unmet,
       display: { label: definition.label, description: describe(definition, properties), needs: needsFor(definition, query.usage.kind),
         person: personWords(definition) }, properties,
-      availability, prerequisites: [...prerequisitesFor(inspection, observedAt).map(item => needsSetupOperation(item.remedy) ? { ...item, remedy: decorate(item.remedy) } : item),...hostPrerequisites,
+      availability, offered: offeredFor(definition).value, prerequisites: [...prerequisitesFor(inspection, observedAt).map(item => needsSetupOperation(item.remedy) ? { ...item, remedy: decorate(item.remedy) } : item),...hostPrerequisites,
         ...(failure ? [{id: 'catalog-observation', label: 'Route availability observation', state: failure.state,
           observation: failure.observation, observedAt, version: {known: false, reason: 'not_observed'}, remedy: failure.remedy}] : [])],
       configuration, facts: [...catalogFactsFor(inspection), ...failureFacts(failure)],
