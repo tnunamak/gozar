@@ -31,6 +31,7 @@ export type Requirements = {
 };
 
 export type Query = {
+  /** A new reconsent request without an operationId does not inherit the earlier operation receipt. */
   operationId?:string;
   hostCapabilities?:import('./embedding-contract.js').HostCapabilities;
   /**
@@ -287,6 +288,8 @@ export interface ProofFailure {
   limit: { name: 'request' | 'probe' | 'proof'; ms: number } | null;
 }
 export type RouteView = {
+  /** Present when recorded evidence says the address was ended outside Gozar. A fresh approval clears it. */
+  reason?:'ended-outside';
   consentFactsDigest?:string|null;
   consentChange?:{oldDigest:string;newDigest:string;nextAction:Action|null;reason:string};
   operationId:string|null;

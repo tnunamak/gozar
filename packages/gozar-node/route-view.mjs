@@ -85,9 +85,10 @@ export function projectDurable(reply, { handle, properties, ingress = null, limi
   const proof=proven(reply.verification?.status==='verified'&&state==='usable'?'verified':'unverified',Number.isFinite(checkedAt)?iso(checkedAt):null,challengeChecks(reply.origin??reply.allocatedOrigin));
   Object.assign(proof,{observedAt:reply.verification?.observedAt??proof.checkedAt,subject:reply.verification?.subject??null});
   // RouteView.origin is the route's address, also before verification; `published` is what the app may advertise.
-  return view({binding:reply.binding,operationId:reply.operationId,consentChange:reply.consentChange,consentFactsDigest:reply.consentFactsDigest, target: reply.target, expiresAt: reply.expiresAt, validUntil: reply.verification?.validUntil, facts, now, handle, origin: reply.allocatedOrigin ?? reply.origin ?? null, published, state, ownership: 'gozar-owned', properties, ingress,
+  return { ...view({binding:reply.binding,operationId:reply.operationId,consentChange:reply.consentChange,consentFactsDigest:reply.consentFactsDigest, target: reply.target, expiresAt: reply.expiresAt, validUntil: reply.verification?.validUntil, facts, now, handle, origin: reply.allocatedOrigin ?? reply.origin ?? null, published, state, ownership: 'gozar-owned', properties, ingress,
     verification: proof,
-    limits: limitsOf(limits, 60_000, reply.idleTimeoutMs), cleanup: reply.cleanupDebt ? { state: 'unconfirmed', message: debtMessage(reply.cleanupDebt) } : { state: 'none' } });
+    limits: limitsOf(limits, 60_000, reply.idleTimeoutMs), cleanup: reply.cleanupDebt ? { state: 'unconfirmed', message: debtMessage(reply.cleanupDebt) } : { state: 'none' } }),
+    ...(state === 'suspended' && reply.reason === 'ended-outside' ? { reason: reply.reason } : {}) };
 }
 
 const PHASES = { idle: 'creating', detecting: 'creating', planned: 'creating', preflight: 'creating', persisting: 'creating', starting: 'creating',
@@ -168,7 +169,8 @@ export function recoveryHistory(last, message) {
 export function releasedView(last, handle) {
   const base = last ?? view({ handle, origin: null, published: null, state: 'released', ownership: handle.kind === 'external' ? 'external-owned' : 'gozar-owned',
     properties: unknownProperties(), verification: proven('unverified', null, []), limits: { recommendedPollIntervalMs: 60_000, idleTimeoutMs: null } });
-  return enrichRoute({ ...base, state: 'released', published: null, ingress: null, cleanup: { state: 'confirmed' },
+  const {reason: _reason, ...withoutReason} = base;
+  return enrichRoute({ ...withoutReason, state: 'released', published: null, ingress: null, cleanup: { state: 'confirmed' },
     // A route refused at its first proof is already released when its error is read: the reason stays with it.
     verification: { ...proven('unverified', base.verification.checkedAt, []), ...(base.verification.failure ? { failure: base.verification.failure } : {}) } });
 }

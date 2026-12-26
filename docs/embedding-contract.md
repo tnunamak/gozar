@@ -593,3 +593,14 @@ ID and retry that scope; do not switch drafts or edit state files. A same-lineag
 retry after adoption returns `discarded: false` without changing bytes. A rival
 lineage claim is refused as `taken`. The example uses host-provided UI callbacks;
 it does not call a provider or try to finish a setup operation.
+
+A durable route paused after its provider address was ended outside Gozar carries
+`reason: 'ended-outside'` in routeStatus, listRoutes and watchRoutes. An ordinary
+app pause has no reason. This is recorded stop evidence, not a fresh provider
+proof. A new approval that opens the address clears the reason.
+
+When a new durable reconsent request omits `operationId`, its operation receipt
+is null, not the previous operation ID. Operation IDs bind the exact approved
+intent and recovery journal; reusing the previous ID for a new approval would
+ambiguously associate an older operation with a new opening. Pass a fresh
+operation ID when your app tracks the new operation.

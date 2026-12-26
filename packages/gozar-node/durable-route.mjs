@@ -1013,14 +1013,14 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     let record = await load(dir, routeId);
     if (!record) throw refuse('not_found', 'No durable route has this ID');
     if (expectedGeneration !== undefined && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
-    if (record.state === 'suspended') return { schemaVersion: 1, route: view(record) };
+    if (record.state === 'suspended') return { schemaVersion: 1, route: view(record, {}, reason === 'ended-outside' ? { reason } : {}) };
     if (record.state === 'handing-back') throw refuse('handing_back', 'Confirm or cancel the hand-back before suspending');
     if (record.state === 'releasing') throw refuse('route_releasing', 'Route is releasing; finish releasing it first');
     const { facet } = durableEntry(adapters, record.adapterId);
     const observed = await facet.observe(ctx);
     // Ended by somebody else: it is closed as in a pause, and only a new approval opens it again.
     if (mayStand(record) && (reason === 'ended-outside' || (!renamed(record, observed) && endedOutside(record, facet, observed))))
-      return { schemaVersion: 1, route: view(await endRoute(dir, record, adapters, ctx)) };
+      return { schemaVersion: 1, route: view(await endRoute(dir, record, adapters, ctx), {}, { reason: 'ended-outside' }) };
     if (record.state === 'uncertain') record = await settled(dir, record, facet, observed);
     const current = await reconcile(record, facet, observed, { verify: false });
     if (['uncertain', 'address_changed'].includes(current.state)) throw refuse(current.state, `Route is ${current.state}; nothing was changed`);
@@ -1256,6 +1256,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
     // An observation reads recorded state only and sends no challenge request to the target. Its one write is the defensive consent withdrawal (consentCurrent).
     const check = observing ? null : await targetCheck(record);
     const extra = observing ? {} : { targetCheck: check };
+    if (record.state === 'suspended' && stoppedRoutes.some(stop => stop.routeId === record.routeId && stop.reason === 'ended-outside')) extra.reason = 'ended-outside';
     if (check === 'another program is listening' && record.state !== 'suspended') Object.assign(extra, {
       warning: `Another program is listening on ${record.target}; the provider forwards traffic for this route to it.`,
       nextAction: `gozar stop --route ${record.routeId}` });

@@ -26,7 +26,7 @@ async function apiWatch(request) {
   for await (const event of api.watchRoutes({ ...request, signal: controller.signal, intervalMs: 300 })) events.push(event);
   return events;
 }
-const operations = { apiWatch, apiClose: api.closeRoute, apiStatus: api.routeStatus, apiSuspend: api.suspendRoute, ensure: durable.ensureRoute, suspend: durable.suspendRoute, release: durable.releaseRoute, stop: durable.stopRoute, status: durable.statusRoutes,
+const operations = { apiWatch, apiClose: api.closeRoute, apiStatus: api.routeStatus, apiList: api.listRoutes, apiSuspend: api.suspendRoute, ensure: durable.ensureRoute, suspend: durable.suspendRoute, release: durable.releaseRoute, stop: durable.stopRoute, status: durable.statusRoutes,
   adopt: durable.adoptRoute, confirmHandBack: durable.confirmHandBack, cancelHandBack: durable.cancelHandBack,
   removeService: service.removeService, statusServices: service.statusServices };
 try {

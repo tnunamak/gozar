@@ -152,3 +152,40 @@ test('the slow rhythm is for a healthy route: a doubted one is read each second,
   assert.deepEqual(pauses, [20_000, 1_000, 1_000, 1_000, 2_000, 4_000, 8_000, 16_000, 20_000, 20_000, 20_000, 1_000]);
   assert.deepEqual(events.map(event => event.type), ['snapshot', 'changed', 'changed', 'changed', 'terminal'], 'a doubt is not a change');
 });
+
+test('outside-stop reason alone is a watch change and is not carried into unknown or released views', async () => {
+  const base = view({ state: 'suspended', published: null, ingress: null });
+  const outside = {...base, reason: 'ended-outside'};
+  const unavailable = Object.assign(new Error('down'), { code: 'provider_unavailable' });
+  const s = script(base, outside, unavailable, notFound());
+  const events = await collect(watchRoutes(request(ctl().signal), deps(s)));
+  assert.deepEqual(events.map(e => [e.type, e.route.reason]), [
+    ['snapshot', undefined], ['changed', 'ended-outside'], ['changed', undefined], ['terminal', undefined]
+  ]);
+});
+
+test('recorded outside stop is projected without a provider read, and ordinary pause is not an outside stop', async t => {
+  const {mkdtemp, mkdir, writeFile, rm} = await import('node:fs/promises');
+  const {join} = await import('node:path');
+  const {tmpdir} = await import('node:os');
+  const {createHash} = await import('node:crypto');
+  const {listRecordedRoutes} = await import('../../packages/gozar-node/route-operations.mjs');
+  const {projectDurable, unknownProperties} = await import('../../packages/gozar-node/route-view.mjs');
+  const home = await mkdtemp(join(tmpdir(), 'gozar-reason-'));
+  t.after(() => rm(home, {recursive:true, force:true}));
+  const dir = join(home, 'routes'); await mkdir(dir, {mode:0o700});
+  const record = {schemaVersion:1, routeId:handle.id, owner:'example', ownership:'gozar-owned',
+    generation:handle.generation, state:'suspended', target:'127.0.0.1:1234', origin:'https://example.test'};
+  const stem = join(dir, createHash('sha256').update(handle.id).digest('hex'));
+  const put = (path, value) => writeFile(path, JSON.stringify(value), {mode:0o600});
+  await put(stem+'.json', record);
+  assert.equal((await listRecordedRoutes({home})).routes[0].reason, undefined);
+  await put(stem+'.stopped', {schemaVersion:1, routeId:handle.id, reason:'ended-outside'});
+  const outside=(await listRecordedRoutes({home})).routes[0];
+  assert.equal(outside.reason,'ended-outside');
+  assert.equal(outside.published,null);
+  assert.equal(projectDurable({...record,reason:'ended-outside'},{handle,properties:unknownProperties()}).reason,'ended-outside');
+  assert.equal(projectDurable({...record,state:'usable',reason:'ended-outside'},{handle,properties:unknownProperties()}).reason,undefined);
+  await rm(stem+'.stopped');
+  assert.equal((await listRecordedRoutes({home})).routes[0].reason,undefined);
+});
