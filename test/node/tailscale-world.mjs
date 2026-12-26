@@ -23,7 +23,8 @@ export async function world(t, options) {
     }).on('error', reject).end();
   });
   const harness = await createTestingGozar({ forwardHome: home, hostCapabilities: {}, identity: { instanceId: randomUUID(), bootId: randomUUID() }, effects: [
-    { kind: 'recipe', operation: 'probe', handle: async ({ recipe }) => (recipe.program === 'tailscale' ? daemon.run(recipe.args) : { stdout: '', stderr: '', exitCode: 1 }) },
+    { kind: 'recipe', operation: 'probe', handle: async ({ recipe }) => (recipe.program === 'tailscale' ? daemon.run(recipe.args)
+      : options?.ssh && /^ssh/.test(recipe.program) ? { stdout: 'OpenSSH_9.6p1', stderr: '', exitCode: 0 } : { stdout: '', stderr: '', exitCode: 1 }) },
     { kind: 'spawn', operation: 'run', handle: async ({ args }) => daemon.run(args) },
     { kind: 'local-api', operation: 'request', handle: async request => daemon.request(request) },
     { kind: 'network', operation: 'fetch', handle: through },

@@ -97,3 +97,16 @@ test('every way that an app can offer says who carries the traffic and whether t
     assert.match(person.readers, reads === false && id !== 'lan' ? /cannot read|can.t read|Only |No |stays/i : /can read|may be able to read/i, id);
   }
 });
+
+for (const state of ['missing', 'NeedsLogin', 'Running'])
+  test(`a computer with ssh and Tailscale "${state}": the strict lasting request lists the lasting way with its steps`, async t => {
+    const { gozar, port, keep } = await world(t, { state, ssh: true }), policy = { accounts: 'allow-setup', lifetime: 'lasting' };
+    const ways = async request => (await gozar.plan({ app: 'example', port, ...request })).map(({ id, lifetime, steps, asks }) => ({ id, lifetime, steps, asks }));
+    const any = await ways({ policy: { accounts: 'allow-setup' } }), lasting = await ways({ policy });
+    assert.ok(any.some(way => way.lifetime === 'session'), 'this computer can open a temporary address at once');
+    assert.equal(lasting[0].id, 'tailscale-funnel:durable');
+    assert.ok(lasting.every(way => way.lifetime === 'lasting'));
+    assert.ok(lasting[0].steps >= 2, 'the steps of the setup are counted, not only the yes');
+    const route = keep(gozar.forward.start({ app: 'example', port, policy, way: lasting[0].id })), step = await shown(route, /./);
+    assert.match(step.words.title, { missing: /^Install Tailscale$/, NeedsLogin: /^Sign in to Tailscale$/, Running: /^Confirm this computer/ }[state]);
+  });
