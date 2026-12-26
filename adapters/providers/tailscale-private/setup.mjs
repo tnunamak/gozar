@@ -132,12 +132,13 @@ export function tailscalePlatformHelp(platform, { systemd, username } = {}) {
   const operatorCommand = platform === 'linux' && typeof username === 'string' && username &&
     username !== 'root' && !/[\x00-\x1f\x7f]/.test(username)
     ? ['sudo', 'tailscale', 'set', '--operator=' + username] : undefined;
-  const daemonText = platform === 'darwin' ? 'Open the Tailscale app and connect it.'
-    : 'Ask the administrator to start the installed Tailscale service.';
-  const operatorText = platform === 'darwin' ? 'Open the Tailscale app in the same user session and check access.'
-    : 'Ask the administrator to allow the account running Gozar to use Tailscale.';
-  const help = (text, command) => ({ text: command ? text + ' Run: ' + shellLine(command) : text, ...(command ? { command } : {}) });
-  return {daemon:help(daemonText, daemonCommand), operator:help(operatorText, operatorCommand)};
+  const help = (text, purpose, command) => command ? { text: `${purpose}, run this in a terminal: ${shellLine(command)}`, command } : { text };
+  const mac = platform === 'darwin';
+  return {
+    daemon: help(mac ? 'Open the Tailscale app and connect it.' : 'Ask the administrator of this computer to start Tailscale.', 'To start Tailscale', daemonCommand),
+    operator: help(mac ? 'Open the Tailscale app as the same user of this computer.' : 'Ask the administrator of this computer to let this app use Tailscale.',
+      'To let this app use Tailscale', operatorCommand),
+  };
 }
 
 function localHelp(platform) {

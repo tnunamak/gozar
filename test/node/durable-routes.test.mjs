@@ -1449,25 +1449,35 @@ for (const { name, adapterId, edit, left } of endings) for (const first of ['ens
 test('outside stop reason is visible from fresh routeStatus and listRoutes, not an ordinary pause', async t => {
   const w = await world(t);
   await w.ensure(at8443, { adapterId: 'tailscale-funnel' });
-  const handle = { kind: 'durable', id: 'coordinator', generation: 1 };
+  // Each time the address opens again, the route gets a new generation; an older handle is refused.
+  const statusNow = async () => {
+    const reply = await w.run('apiStatus', { handle: { kind: 'durable', id: 'coordinator', generation: (await w.record()).generation } });
+    assert.ok(reply.result, JSON.stringify(reply));
+    return reply.result;
+  };
+  const listedNow = async () => {
+    const reply = await w.run('apiList', {});
+    assert.equal(reply.result?.routes.length, 1, JSON.stringify(reply));
+    return reply.result.routes[0];
+  };
   await suspend(w);
-  assert.equal((await w.run('apiStatus', { handle })).result?.reason, undefined);
-  assert.equal((await w.run('apiList', {})).result?.routes[0]?.reason, undefined);
+  assert.equal((await statusNow()).reason, undefined);
+  assert.equal((await listedNow()).reason, undefined);
   await again(w);
   w.edit(state => { state.config = {}; });
   await suspend(w);
   const before = await w.record(), writes = w.writes().length;
-  const status = (await w.run('apiStatus', { handle })).result;
+  const status = await statusNow();
   assert.equal(status.reason, 'ended-outside');
   assert.equal(status.published, null);
   assertShape('RouteView', status);
-  assert.equal((await w.run('apiList', {})).result?.routes[0]?.reason, 'ended-outside');
+  assert.equal((await listedNow()).reason, 'ended-outside');
   assert.deepEqual(await w.record(), before);
   assert.equal(w.writes().length, writes);
   const approved = await press(w, 'tailscale-funnel');
   assert.equal(approved.result?.route.state, 'usable');
-  assert.equal((await w.run('apiStatus', { handle: {...handle, generation: 2} })).result?.reason, undefined);
-  assert.equal((await w.run('apiList', {})).result?.routes[0]?.reason, undefined);
+  assert.equal((await statusNow()).reason, undefined);
+  assert.equal((await listedNow()).reason, undefined);
 });
 
 test('ended outside: a kill after the note, before or after the removal, never opens the address and never leaves the own "/"', async t => {
