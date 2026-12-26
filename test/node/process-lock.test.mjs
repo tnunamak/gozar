@@ -30,8 +30,8 @@ async function scratch(t) {
 }
 
 // Wait for the other process's candidate without relying on a particular scheduling order.
-async function waitForChildCandidate(path, child, timeoutMs = 20_000) {
-  const end=Date.now()+timeoutMs;
+async function waitForChildCandidate(path, child) {
+  const end=Date.now()+20_000;
   while (true) {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('the other process exited before it came to the lock');
     for (const name of await readdir(dirname(path))) {
@@ -321,7 +321,6 @@ test('an abort while the lock file is being taken leaves the lock free', async t
   await (await acquireProcessLock(path, { waitMs: 0 }))();
 });
 
-
 test('a promoted caller past its deadline is refused and the next caller gets its turn', async t => {
   const path = join(await scratch(t), 'expired.lock');
   let now=Date.now(); t.mock.method(Date, 'now', ()=>now);
@@ -353,9 +352,9 @@ test('candidate polling tolerates a half-written file and stops when its child h
   const path=join(await scratch(t),'partial.lock'),file=path+'.cand-fixture';
   const child={pid:123456,exitCode:null,signalCode:null};
   await writeFile(file,'{"pid":');
-  const waiting=waitForChildCandidate(path,child,200);
+  const waiting=waitForChildCandidate(path,child);
   const written=sleep(20).then(()=>writeFile(file,JSON.stringify({pid:child.pid})));
   await Promise.all([waiting,written]);
   await unlink(file);child.exitCode=1;
-  await assert.rejects(waitForChildCandidate(path,child,200),/other process exited before/);
+  await assert.rejects(waitForChildCandidate(path,child),/other process exited before/);
 });

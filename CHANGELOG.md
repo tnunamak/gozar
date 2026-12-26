@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- A lock request in the local queue respects the wait limit, even if its turn comes just after the limit ends.
-
+- **Waiting for a lock ends on time.** A caller whose turn comes just after its time limit no longer gets the lock.
 - **The list of ways to reach your app fills faster.** It no longer waits for itself when several ways are read at once.
 - **An app can read why a paused public address waits.** When somebody closed it outside Gozar, for example with Tailscale's own command, `routeStatus`, `listRoutes` and `watchRoutes` now carry `reason: 'ended-outside'`. A pause by the app carries none.
 - The contract now says that a new approval without an `operationId` comes back with `operationId: null`. Pass a new one if your app compares it.
