@@ -5,7 +5,8 @@ export type SetupStep = {
   actor: 'machine' | 'owner' | 'administrator' | 'trusted-client';
   permission: { id: string; label: string };
   verification: 'provider' | 'host' | 'trusted-client';
-  purpose: 'authorize' | 'configure' | 'provision' | 'reconcile'
+  /** 'check' only reads this computer and the provider: `forward` runs it without asking. */
+  purpose: 'check' | 'authorize' | 'configure' | 'provision' | 'reconcile'
     | 'stop-connector' | 'remove-resource' | 'revoke-credential' | 'disconnect';
   prerequisites?: string[];
   /** Opaque choice values for a provide-value action. */

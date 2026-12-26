@@ -6,17 +6,23 @@ or ask the local administrator to start the service or grant operator access
 when prompted. On a system that supports the guided installer, the offer pins
 the upstream artifact and its SHA-256. [Tailscale packages](https://pkgs.tailscale.com/stable/)
 
-Enter the intended sign-in email and MagicDNS suffix. An approved sign-in
-action runs `tailscale up --timeout=12s --json` directly and checks
+Gozar asks for no account name. An approved sign-in action runs `tailscale up --timeout=12s --json` directly and checks
 `tailscale status --json --peers=false` independently. The browser handoff
 belongs to the operation that started it. After a Gozar process restart,
 continue any open sign-in in the original browser window or the Tailscale
-app, then refresh. Gozar checks the running node ID, its user record and
-tailnet together. If the CLI cannot report the local user, update it and
+app. Gozar then shows the account and the name of the running node, and the
+person confirms them. It checks the node ID, its user record and tailnet
+together. If the CLI cannot report the local user, update it and
 refresh. [Tailscale status implementation](https://github.com/tailscale/tailscale/blob/v1.104.7/ipn/ipnlocal/local.go)
 
-Follow any node approval, MagicDNS, HTTPS or Funnel policy action in the
-offer. A tailnet administrator owns these settings. Gozar checks the exact
+When MagicDNS, HTTPS certificates or Funnel are not allowed yet, Gozar asks
+the local service `query-feature`, as `tailscale funnel` does, and offers the
+one page that Tailscale names. The question enables nothing and opens no
+address. An owner or administrator of the tailnet approves on that page. When
+Tailscale names no page, follow the MagicDNS, HTTPS or Funnel policy action in
+the offer. [Tailscale feature question](https://github.com/tailscale/tailscale/blob/v1.104.7/ipn/localapi/localapi.go)
+Gozar goes on by itself when the daemon reports the permission.
+A new node can also need an approval by an administrator. Gozar checks the exact
 certificate hostname, capability and an eligible port using current daemon
 and config readback. Use a second device on the tailnet for Serve, or a
 client on the public internet for Funnel. The verifier must reach the exact

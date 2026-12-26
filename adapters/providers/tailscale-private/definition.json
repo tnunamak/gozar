@@ -39,7 +39,7 @@
       "tailscale-install": {
         "person": {
           "title": "Install Tailscale",
-          "obtainHelp": "Download the Tailscale app for this computer.",
+          "obtainHelp": "Download the Tailscale app for this computer, install it and open it. The address needs a Tailscale account, which is free for personal use.",
           "fieldLabel": null
         },
         "obtainUrl": "https://tailscale.com/download"
@@ -47,50 +47,35 @@
       "tailscale-operator": {
         "person": {
           "title": "Let this app control Tailscale",
-          "obtainHelp": null,
+          "obtainHelp": "Open a terminal and run the command shown here, with the name you use on this computer in place of <local-user>.",
           "fieldLabel": null
         }
       },
       "tailscale-daemon": {
         "person": {
           "title": "Start Tailscale",
-          "obtainHelp": null,
+          "obtainHelp": "Open the Tailscale app and connect it. On Linux, run the command shown here in a terminal.",
           "fieldLabel": null
         }
       },
       "tailscale-status": {
         "person": {
           "title": "Check Tailscale again",
-          "obtainHelp": null,
+          "obtainHelp": "Open the Tailscale app and check that it is running.",
           "fieldLabel": null
         }
-      },
-      "tailscale-account": {
-        "person": {
-          "title": "Enter your Tailscale email",
-          "obtainHelp": "Use the email you sign in to Tailscale with.",
-          "fieldLabel": "Your Tailscale email"
-        }
-      },
-      "tailscale-tailnet": {
-        "person": {
-          "title": "Enter your Tailscale network name",
-          "obtainHelp": "Copy the network name that ends in .ts.net from the DNS page in Tailscale.",
-          "fieldLabel": "Your network name (ends in .ts.net)"
-        },
-        "obtainUrl": "https://login.tailscale.com/admin/dns"
       },
       "tailscale-login": {
         "person": {
           "title": "Sign in to Tailscale",
-          "obtainHelp": null,
+          "obtainHelp": "Tailscale is free for personal use. Sign in with an account you already have, or make one on the page that opens next.",
           "fieldLabel": null
         }
       },
       "tailscale-existing-sign-in": {
         "person": {
           "title": "Finish signing in to Tailscale",
-          "obtainHelp": null,
+          "obtainHelp": "A sign-in is already open. Finish it in that browser window, or in the Tailscale app.",
           "fieldLabel": null
         }
       },
@@ -112,14 +97,21 @@
       "tailscale-node": {
         "person": {
           "title": "Confirm this computer in Tailscale",
-          "obtainHelp": null,
+          "obtainHelp": "Tailscale signed in this account on this computer. Go on if it is yours.",
           "fieldLabel": "This computer in Tailscale"
+        }
+      },
+      "tailscale-enable": {
+        "person": {
+          "title": "Allow a secure address in Tailscale",
+          "obtainHelp": "Tailscale opens a page and asks you once. Approve it there. No address opens before you say yes here.",
+          "fieldLabel": null
         }
       },
       "tailscale-identity-mismatch": {
         "person": {
           "title": "Check you are signed in to the right Tailscale account",
-          "obtainHelp": null,
+          "obtainHelp": "Open the Tailscale app and check which account is signed in on this computer.",
           "fieldLabel": null
         }
       },
@@ -142,7 +134,7 @@
       "tailscale-allowed-port": {
         "person": {
           "title": "Free a port in Tailscale",
-          "obtainHelp": null,
+          "obtainHelp": "Other apps already use every port that Tailscale can give an address. Stop one of them in Tailscale.",
           "fieldLabel": null
         }
       },

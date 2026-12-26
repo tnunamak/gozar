@@ -54,7 +54,7 @@
 //   { outcome: 'requirements_unsatisfied', code: 'requirements_unsatisfied', message, unmet, nextAction: null }
 //     One row per considered entry, in input order: { provider, kind, missing, policyChanges }.
 //     `missing` is a closed vocabulary of observed facts: 'usage' (no typed forward kind, or the
-//     kind is unsupported), 'detect-only' (never executed), 'public-internet-https', 'traffic-
+//     kind is unsupported), 'detect-only' (never executed), 'not offered' (this release holds the way back), 'public-internet-https', 'traffic-
 //     readability' (payload visibility unknown), 'account' (account required, no existing-account
 //     evidence, existing-only policy), 'ready route' (not usable now), 'lasting route' / 'session
 //     route' (cannot serve the requested lifetime). `policyChanges` names the minimal explicit
@@ -155,6 +155,8 @@ function missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetim
   const available = candidate.availability?.[kind]?.state;
   if (available === 'detect-only') return ['detect-only'];
   if (available !== 'available') return ['usage'];
+  // A way this release does not offer is used only when somebody chose it by its id.
+  if (candidate.offered === false && !chosen) return ['not offered'];
   const missing = [];
   if (!reachOk(candidate, needs) && !pendingOwnerOrigin(candidate, chosen, needs))
     missing.push(defaultNeeds(needs) ? 'public-internet-https' : 'reach-transport');
@@ -170,7 +172,7 @@ function missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetim
 /** Does this entry currently offer a real setup step this policy may return? */
 function actionable({ kind, candidate, standing, chosen }, { accounts, lifetime, needs = DEFAULT_NEEDS }) {
   if (!FORWARD_KINDS.includes(kind) || missingFacts({ kind, candidate, standing, chosen }, { accounts, lifetime, needs }).some(
-    fact => ['usage', 'detect-only', 'public-internet-https', 'reach-transport', 'stable address', 'traffic-readability', 'lasting route', 'session route'].includes(fact))) return false;
+    fact => ['usage', 'detect-only', 'not offered', 'public-internet-https', 'reach-transport', 'stable address', 'traffic-readability', 'lasting route', 'session route'].includes(fact))) return false;
   if (accounts === 'existing-only' && standing !== 'account-free') return false;
   return candidate.setup?.state === 'action-required' && Array.isArray(candidate.setup.actions) && candidate.setup.actions.length > 0;
 }
@@ -188,6 +190,9 @@ function policyChangesFor(entry, policy) {
 }
 
 const byRank = (a, b) => (rankKey(a) - rankKey(b)) || a.index - b.index;
+const setupSteps = ({ entry }) => entry.candidate.setup?.actions?.length ?? 0;
+/** The order of ways that still need a setup, the same for a list and for a start: fewest steps, then catalog rank. */
+const bySetup = (a, b) => (setupSteps(a) - setupSteps(b)) || byRank(a, b);
 const rankKey = ({ entry }) => Number.isSafeInteger(entry.candidate?.rank) && entry.candidate.rank > 0 ? entry.candidate.rank : Infinity;
 
 /** The validated policy, interpreted once: the closed vocabulary of accounts and lifetime. */
@@ -205,8 +210,8 @@ const tiersFor = lifetime => lifetime === 'session' ? [['session', 'attached']] 
 /**
  * Every way these candidates offer under the policy and needs, recommended first: usable now (lasting before
  * session under 'prefer-lasting', then catalog rank), then ways that offer real setup steps (fewest first).
- * An address the owner runs is listed as a way (it is admitted only when chosen); every other entry is
- * absent, with the observed facts that keep it out.
+ * The first way is the one `forward.start` takes when no way is chosen. An address the owner runs is listed last, because it
+ * is admitted only when chosen; every other entry is absent, with the observed facts that keep it out.
  */
 export function forwardWays({ candidates, policy = {}, needs } = {}) {
   const activePolicy = { ...policyOf(policy), needs: forwardNeeds(needs) };
@@ -223,9 +228,10 @@ export function forwardWays({ candidates, policy = {}, needs } = {}) {
     else absent.push({ provider: typeof entry.candidate.providerId === 'string' ? entry.candidate.providerId : null, kind: entry.kind, missing,
       policyChanges: policyChangesFor(entry, activePolicy) });
   });
-  const steps = way => way.ready ? 0 : way.candidate.setup.actions.length;
-  ways.sort((a, b) => (b.ready - a.ready) || (tierOf(a.kind) - tierOf(b.kind)) || (steps(a) - steps(b)) ||
-    (rankKey({ entry: a }) - rankKey({ entry: b })) || a.index - b.index);
+  const owned = way => way.candidate.ownership === 'external-owned', step = way => way.ready ? 0 : 1;
+  const at = way => ({ entry: way, index: way.index });
+  ways.sort((a, b) => (owned(a) - owned(b)) || (step(a) - step(b)) || (tierOf(a.kind) - tierOf(b.kind)) ||
+    (a.ready ? byRank(at(a), at(b)) : bySetup(at(a), at(b))));
   return { ways, absent };
 }
 
@@ -254,7 +260,7 @@ export function selectForwardCandidate({ candidates, policy = {}, needs, way } =
       candidate: best.entry.candidate };
   }
   for (const kinds of tiers) {
-    const [best] = entries.filter(({ entry }) => kinds.includes(entry.kind) && actionable(entry, activePolicy)).sort(byRank);
+    const [best] = entries.filter(({ entry }) => kinds.includes(entry.kind) && actionable(entry, activePolicy)).sort(bySetup);
     if (best) return { outcome: 'action', kind: best.entry.kind, lifetime: best.entry.kind === 'durable' ? 'lasting' : 'session',
       candidate: best.entry.candidate, action: best.entry.candidate.setup.actions[0] };
   }

@@ -1245,9 +1245,14 @@ test('plan lists each provider once, its recommended way, and own-address is dur
   const own = kind => ({ providerId: 'own-address', kind, ownership: 'external-owned', needsAccount: null, vantage: 'this-device', stability: 'stable', person: PERSON });
   s.w.rows = rowsOf(s, [own('session'), own('durable'), { providerId: 'quick-trial', rank: 1, stability: 'ephemeral', person: PERSON }]);
   const ids = async request => (await s.engine().plan({ app: 'faravan', port: s.port, ...request })).map(way => way.id);
-  assert.deepEqual(await ids({}), ['own-address:durable', 'quick-trial:session']);
-  assert.deepEqual(await ids({ policy: { lifetime: 'session' } }), ['own-address:session', 'quick-trial:session']);
+  // The first row is the way a start takes. It takes the person's own address only when that is chosen, so that is the last row.
+  assert.deepEqual(await ids({}), ['quick-trial:session', 'own-address:durable']);
+  assert.deepEqual(await ids({ policy: { lifetime: 'session' } }), ['quick-trial:session', 'own-address:session']);
   assert.deepEqual(await ids({ policy: { lifetime: 'lasting' } }), ['own-address:durable']);
+  const started = s.start();
+  await started.answer(answerOf((await until(started, x => x.status === 'needs-you')).step));
+  assert.equal((await until(started, x => x.status === 'on')).way.id, 'quick-trial:session');
+  await started.stop();
   // A durable way that needs setup does not outrank a session way that is ready: the kept way is the recommended one.
   s.w.rows = rowsOf(s, [{ providerId: 'both', kind: 'durable', rank: 1, stability: 'stable', action: setupAction({ id: 'sign-in', step: { purpose: 'authorize' } }) },
     { providerId: 'both', kind: 'session', rank: 1, stability: 'stable' }]);

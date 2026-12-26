@@ -77,11 +77,7 @@ for (const [providerId, vantage] of [
   ];
   const { api, ref, harness, advance, view } = await setup(t, providerId, effects, home);
   assert.equal((await read()).writes, 0);
-  const user = await advance(view);
-  assert.equal(user.nextAction.id, 'tailscale-account');
-  const intended = await advance(user, { value: account });
-  assert.equal(intended.nextAction.id, 'tailscale-tailnet');
-  const login = await advance(intended, { value: tailnet });
+  const login = await advance(view);
   assert.equal(login.nextAction.id, 'tailscale-login');
   const browser = await advance(login);
   assert.equal(browser.state, 'pending');

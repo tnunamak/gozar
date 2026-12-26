@@ -7,7 +7,7 @@
     "providers/_shared/stream-proof.mjs": "fc8fc7f3ce8b36303d4eabc5462d8ecb7178510d234d613edf56cea26e05a2e4",
     "providers/_shared/tailscale-adopt.mjs": "a265c0bcd587c9b8bf8b28c59eda12517b8efc7e6a00b7f708f71419511355da",
     "providers/_shared/tailscale-app-discovery.mjs": "82612faef8d6e89ef21e7cba87cb54a01f0f0a529cb90ae262fa608231b9354a",
-    "providers/_shared/tailscale-localapi.mjs": "b2caa8deb86fd52669284b054d8c0a1e035fd7edaa0a9f804734691ca852831f",
+    "providers/_shared/tailscale-localapi.mjs": "c40d4e135c0b136d0fb0d371c0324d045f0a7e49760f8fa5bcd4baea766efa45",
     "providers/_shared/tailscale-program.mjs": "63802b8b89216568fb357d1379572a965a9724d0f4bab9083d22f179fae2cbc8",
     "providers/_shared/tailscale-serve.mjs": "55bd0a1f3a49ff375548474d5d56168e053ff9abb3bf1702a365b51fd3df758d",
     "providers/_shared/token-process.mjs": "497eeb8fc11d74a742b10404e54d8afdd9875928ef795f0a788b3ef2aec03efd",
@@ -23,7 +23,7 @@
     "providers/own-address/index.mjs": "00fc1ebf93533247598a60d077e1b170d75aac95ae997da4f00b8689210ed9c6",
     "providers/tailscale-funnel/index.mjs": "7442ffb6262f19d8180418827f7a31b0d3a1185594d423c0629333b9a9abfeb2",
     "providers/tailscale-private/index.mjs": "30cd0e86bac655f9fc9b1dbb0f51e857a687645d5c5832de3a09834177997bbf",
-    "providers/tailscale-private/setup.mjs": "5e9a2bd69e2ea22912f4de049967059b146abc75aeff531985d380ec4f6e25ba",
+    "providers/tailscale-private/setup.mjs": "e701d0efea1860c9b771cb9c76936573dafbe09cd1b3f9811c0e386cdb1fc6ac",
     "providers/tunnl-gg/index.mjs": "b14d5c98a13db45941ce24c00d1ca55e8d8157868d26fedf860c20cc64959670",
     "providers/tunnl-gg-temporary/index.mjs": "2102cc45bb99908e1c8cc61cce3c2c6f21fd33b37ec71373d86baa83f362ba79"
   }

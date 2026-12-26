@@ -154,6 +154,25 @@ export async function getNode(ctx) {
   return { dnsName, funnelPorts };
 }
 
+// Ask how this tailnet can allow 'serve' (HTTPS certificates) or 'funnel' (these and Funnel for this node).
+//   ipn/localapi/localapi.go  serveQueryFeature: POST query-feature?feature=NAME, read permission. "This request itself does
+//                             not directly enable the feature"; it passes the question to the control server.
+//   tailcfg/tailcfg.go        QueryFeatureResponse { Complete, Text, URL, ShouldWait }: Complete when it is allowed already,
+//                             URL the page where the person allows it, empty when there is nothing for this person to do
+// `tailscale funnel` asks the same before its first use, and then opens the address. Gozar only asks.
+const approvalPage = value => {
+  const url = typeof value === 'string' && value.length <= 2048 ? URL.parse(value) : null;
+  return url?.origin === 'https://login.tailscale.com' && !url.username && !url.password && !url.hash ? url.href : null;
+};
+export async function queryFeature(ctx, feature) {
+  const reply = await requestFor(ctx, `/localapi/v0/query-feature?feature=${feature}`, { method: 'POST' });
+  checkStatus(reply);
+  if (reply.status !== 200) throw unavailable();
+  let answer;
+  try { answer = JSON.parse(reply.body); } catch { throw unsupported(); }
+  return { complete: answer?.Complete === true, url: approvalPage(answer?.URL) };
+}
+
 // --- Listener arithmetic on a serve config (pure) ---
 // One implementation of "what is on this port", "is it free", "the config with exactly this
 // listener" and "without it". The durable engine and the Tailscale adapters share it, so a

@@ -291,6 +291,18 @@ and nothing is saved. Gozar saves a step before it shows it, and saves what a se
 do before it runs, so a restarted app continues the same setup step instead of starting over,
 and never repeats a setup step it cannot prove did not run.
 
+Some setup steps are done elsewhere: a page in the browser (`open`, with its `link`), or something on this computer, such as
+starting a program (`approve`). Gozar looks every two seconds whether such a step is done, and shows the next one by itself. The
+person can also answer `{ approve: true }`; when it is not done yet, the same step stays. In `forward` with `onAction`, the handler
+gets `{ signal }` as its second argument, which aborts when the step is over. With `resume()` each step waits for its answer. The
+approval of the address always waits for the person. A sign-in link in `link` is private and works for a short time: open it, do
+not save it.
+
+A setup step of a built-in way says in `words.title` and `words.body` what to do, for somebody who does not know the provider, and
+keeps the technical text in `words.support`. `words.help` says when
+the step goes on by itself. So an app never needs a provider's name: it says what it needs, for example a lasting address on the
+internet, and draws the steps as they come. `test/node/app-without-providers.mjs` in the repository is such an app.
+
 A setup step shows, before it is approved, every value it will act on: after the provider's facts come rows with
 `source: 'action'` and ids `action.<field>` for its command (one row, quoted as a shell takes it), the programs it
 needs, the host and port it connects to, the address it listens on, the permissions and requests it uses, the thing
@@ -300,7 +312,7 @@ offer. These are exactly the values its approval covers, so the person approves 
 For a route approval whose way has its own words, `words.title` and `words.body` are that way's confirmation, with the
 app's name in the body (see `appName` under Ways), and `words.help` is `null`. Show them as they are. `words.support` is
 plain technical text, one fact per line: keep it behind a "Copy details for support" button, not on the page. It is set
-on a route approval. A way whose definition gives no words of its own keeps its technical title, body and help, and
+on a route approval and on the setup steps of the built-in ways. A way whose definition gives no words of its own keeps its technical title, body and help, and
 `support` holds the same technical text.
 
 A route approval also carries `disclosures`, typed for an app to show: `reach`, `transport`, `tlsEndsAt` (where TLS

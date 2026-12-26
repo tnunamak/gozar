@@ -92,6 +92,11 @@ const CONSENT_REFUSALS = ['consent_mismatch', 'consent_unknown', 'consent_expire
 // its own: released (terminal) and lost (a durable provider rule that vanished). Every other non-usable state
 // is an outage the route can still come back from; cleanup that is not 'none' is handled as loss as well.
 const GONE_STATES = new Set(['released', 'lost']);
+// Setup steps that the person does somewhere else, in a browser or on this computer. Answering one runs nothing: Gozar looks
+// whether it is done.
+const DONE_ELSEWHERE = new Set(['open-url', 'instructions']);
+const LOOK_AGAIN_MS = 2000;
+const GONE = Symbol('the step went on without an answer');
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
@@ -467,9 +472,11 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     if (!managed && (needs !== undefined || way !== undefined)) throw gozarError('invalid_input', 'needs and way are forward.start options');
     // One policy implementation validates and interprets the request: the selector's closed vocabulary.
     selectForwardCandidate({ candidates: [], policy });
+    // A managed route shows the person every step before it does anything, so a way that still needs one is offered.
+    const activePolicy = managed ? { accounts: 'allow-setup', ...policy } : policy;
     const admittedNeeds = forwardNeeds(needs);
     if (way !== undefined) parseWay(way);
-    return { app, appName, port, policy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, needs: admittedNeeds, way: way ?? null,
+    return { app, appName, port, policy: activePolicy, onAction, owner: owner ?? `forward:${app}`, ownerGiven: owner !== undefined, needs: admittedNeeds, way: way ?? null,
       adopt: adopt ? { kind: adopt.kind, id: adopt.id, generation: adopt.generation } : null, protection,
       // A durable route keeps one id: an adopted durable route keeps its own; the default is forward-<app>.
       routeId: adopt?.kind === 'durable' ? adopt.id : routeId ?? null };
@@ -521,9 +528,9 @@ export function createForward(api, { home, now = Date.now, reconnect, monotonicN
     if (extra.length) throw gozarError('invalid_input', `plan does not take ${extra.sort().join(', ')}`);
     const admitted = admit(request, true);
     const scope = { owner: admitted.owner, target: `127.0.0.1:${admitted.port}`, home, app: admitted.app, routeId: null, needs: admitted.needs };
-    const candidates = [];
-    for (const kind of kindsFor(admitted.policy.lifetime ?? 'prefer-lasting'))
-      for (const candidate of (await api.catalogRoutes(queryFor(kind, scope)))?.candidates ?? []) candidates.push({ kind, candidate });
+    // Together: a program that answers slowly is waited for once, not once for each kind.
+    const candidates = (await Promise.all(kindsFor(admitted.policy.lifetime ?? 'prefer-lasting').map(async kind =>
+      ((await api.catalogRoutes(queryFor(kind, scope)))?.candidates ?? []).map(candidate => ({ kind, candidate }))))).flat();
     return { admitted, ...forwardWays({ candidates, policy: admitted.policy, needs: admitted.needs }) };
   }
   /**
@@ -593,6 +600,16 @@ const wayWords = candidate => ({ name: candidate.display?.person?.title ?? candi
 
 /** The app's name where a sentence says `{app}`. A function replaces, so `$&` and the like in a name show as typed. */
 const withAppName = (text, appName) => text.replaceAll('{app}', () => appName);
+
+const STORE_LOCKED = 'The secret store is locked or unavailable. Unlock it, then enter the value again; nothing was saved.';
+const GOES_ON = 'When it is done, the next step comes by itself.';
+
+/** A setup step in the words its way gives somebody who does not know the provider; the technical text is for support. */
+function setupWords({ person, label, help, instructions, disclosure, answer }, { blocked, goesOn }) {
+  return { title: person.title, body: person.obtainHelp ?? null, help: blocked ? STORE_LOCKED : goesOn ? GOES_ON : null,
+    support: [label, instructions, help, disclosure?.text].filter(Boolean).join('\n'),
+    ...(person.fieldLabel ?? answer?.label ? { field: person.fieldLabel ?? answer.label } : {}) };
+}
 
 const factValue = value => typeof value === 'string' ? value : JSON.stringify(value);
 const joined = (names, none) => Array.isArray(names) && names.length ? names.join(', ') : none;
@@ -1137,28 +1154,41 @@ export class ManagedRun {
   /**
    * The one question for the host: through onAction, or parked until resume(answer) / answer(step) (and an
    * 'action' event). The step is persisted before it is shown, so a restart offers it again under the same id.
+   * `moved(signal)` resolves when the step is over without an answer; ask then resolves with GONE, and an answer that
+   * comes later is for a step that is gone. resume() names no step, so its answer could reach the next one: there a step
+   * ends only with an answer.
    */
-  async ask(descriptor, meta = {}) {
-    await this.offer(descriptor, meta);
+  async ask(descriptor, meta = {}, moved = null) {
+    const goesOn = !!moved && (this.managed || !!this.onAction);
+    await this.offer(descriptor, { ...meta, goesOn });
     this.pending = descriptor;
     this.touch();
+    const over = new AbortController();
+    const first = answer => (goesOn
+      ? Promise.race([answer, moved(over.signal).then(() => GONE)]) : answer);
+    try { return await this.awaitAnswer(descriptor, first, over.signal); }
+    finally { over.abort(); }
+  }
+
+  async awaitAnswer(descriptor, first, signal) {
     if (this.onAction) {
       let answer;
-      try { answer = await this.onAction(structuredClone(descriptor)); }
+      try { answer = await first((async () => this.onAction(structuredClone(descriptor), { signal }))()); }
       catch {
         // The handler's own message can carry anything the UI knew; the public error never echoes it.
         this.clearStep();
+        this.checkFenced();
         return this.stopRun('The action handler failed');
       }
       this.clearStep();
       this.checkFenced();
-      return this.checkAnswer(descriptor, answer);
+      return answer === GONE ? answer : this.checkAnswer(descriptor, answer);
     }
     const parked = { descriptor, latch: deferred() };
     this.parked = parked;
     this.emit('action', descriptor);
     this.turn.resolve(this.resource);
-    try { return await parked.latch.promise; }
+    try { return await first(parked.latch.promise); }
     finally { if (this.parked === parked) this.parked = null; this.clearStep(); }
   }
 
@@ -1190,9 +1220,9 @@ export class ManagedRun {
     const consent = descriptor.kind === 'consent';
     const body = {
       kind, reason,
-      words: { title: meta.words?.title ?? descriptor.label ?? null,
+      words: meta.purpose === 'setup' && descriptor.person ? setupWords(descriptor, meta) : { title: meta.words?.title ?? descriptor.label ?? null,
         body: meta.words?.body ?? (consent ? descriptor.disclosure?.text ?? null : descriptor.instructions ?? descriptor.disclosure?.text ?? null),
-        help: meta.blocked ? 'The secret store is locked or unavailable. Unlock it, then enter the value again; nothing was saved.'
+        help: meta.blocked ? STORE_LOCKED
           : meta.words ? meta.words.help : descriptor.help ?? null,
         ...(meta.words ? { support: meta.words.support } : {}),
         ...(answer.label ? { field: answer.label } : {}) },
@@ -1306,11 +1336,15 @@ export class ManagedRun {
 
   backoff(index) { return Math.min(this.retry.capMs, this.retry.baseMs * 2 ** index); }
 
-  /** A sleep that close() wakes at once. */
-  async nap(ms) {
-    let timer;
-    await Promise.race([new Promise(resolve => { timer = setTimeout(resolve, ms); }), this.closeGate.promise]);
+  /** A sleep that close() wakes at once, and `signal` too. */
+  async nap(ms, signal) {
+    let wake;
+    const rest = new Promise(resolve => { wake = resolve; });
+    const timer = setTimeout(wake, ms);
+    signal?.addEventListener('abort', wake, { once: true });
+    await Promise.race([rest, this.closeGate.promise]);
     clearTimeout(timer);
+    signal?.removeEventListener('abort', wake);
     this.checkFenced();
   }
 
@@ -1551,7 +1585,9 @@ export class ManagedRun {
       let blocked = null;
       for (;;) {
         const answer = await this.ask(this.setupDescriptor(action), { purpose: 'setup', provider: candidate.providerId,
-          actionId: action.id, digest: action.consent?.consentFactsDigest ?? action.digest ?? null, reason: null, blocked });
+          actionId: action.id, digest: action.consent?.consentFactsDigest ?? action.digest ?? null, reason: null, blocked },
+        DONE_ELSEWHERE.has(action.kind) ? signal => this.actionGone(kind, candidate.providerId, action, signal) : null);
+        if (answer === GONE) return;
         if (answer.approve !== true) return this.stopRun('The user declined this forward step');
         this.checkFenced();
         // A click is never observed provider readiness: re-observe the action before running anything.
@@ -1591,6 +1627,18 @@ export class ManagedRun {
     await this.walkOperation({ base, operationId, view, configurationRevision: candidate.configuration?.revision, candidate });
   }
 
+  /** Look at an offered action that has no setup operation until its provider no longer offers it, or `signal` ends the wait. */
+  async actionGone(kind, providerId, action, signal) {
+    while (!signal.aborted) {
+      await this.nap(LOOK_AGAIN_MS, signal);
+      if (signal.aborted) return;
+      let fresh;
+      try { fresh = await this.pinnedCandidate(kind, providerId); } catch { continue; }
+      this.checkFenced();
+      if (!this.locateAction(fresh, action)) return;
+    }
+  }
+
   /**
    * A setup result is taken only while this run's record still names that operation and the run is not
    * stopping: a completion that arrives after a stop, or for an operation the run left, never revives it.
@@ -1609,6 +1657,8 @@ export class ManagedRun {
 
   /**
    * Walk a live setup operation to its end: each offer is persisted as a step, approved, journalled, then run.
+   * A step that is done elsewhere is looked at while it is shown, and the walk goes on by itself when it is done; also
+   * when the provider is blocked until then.
    * A complete view ends the walk even when it still names an action: a person is never left on a step that
    * a completed setup would not run.
    */
@@ -1616,16 +1666,24 @@ export class ManagedRun {
     let offers = 0, blocked = null;
     const provider = base.providerId;
     const isReauthorization = observed => ['expired', 'denied'].includes(observed?.state) &&
-      observed.nextAction?.kind === 'provide-secret' && observed.nextAction.step?.purpose === 'authorize';
+      ['provide-secret', 'gozar-runs'].includes(observed.nextAction?.kind) && observed.nextAction.step?.purpose === 'authorize';
     const scopeCandidate = candidate ?? { providerId: provider, configuration: { scopeId: view?.scope?.scopeId, revision: configurationRevision } };
     while (view) {
-      const offer = view.nextAction;
+      // A sign-in link is given only to a reader that asks for it, and is never saved.
+      if (view.nextAction?.kind === 'open-url' && !view.nextAction.href) view = await this.look() ?? view;
+      const elsewhere = DONE_ELSEWHERE.has(view.nextAction?.kind) && ['authorization-required', 'pending', 'blocked'].includes(view.state);
+      const offer = view.nextAction, shown = view;
+      let next = null;
       // An expired or denied setup can explicitly offer a fresh authorization, never a retry of the old approval.
-      if (['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state) && !isReauthorization(view)) break;
+      if (['complete', 'cancelled', 'expired', 'denied', 'blocked'].includes(view.state) && !elsewhere && !isReauthorization(view)) break;
       if (!offer) { view = await this.pollOperation(); await this.setupResult(operationId); continue; }
       if (++offers > STEP_BUDGET) throw gozarError('provider_unavailable', 'The setup operation did not settle within its offer budget');
-      const answer = await this.ask(this.setupDescriptor(offer), { purpose: 'setup', provider, operationId, actionId: offer.id,
-        digest: offer.consent?.consentFactsDigest ?? offer.digest ?? null, reason: null, blocked });
+      // A check only reads, so nobody is asked.
+      const checks = offer.kind === 'gozar-runs' && offer.step?.purpose === 'check';
+      const answer = checks ? { approve: true } : await this.ask(this.setupDescriptor(offer), { purpose: 'setup', provider, operationId, actionId: offer.id,
+        digest: offer.consent?.consentFactsDigest ?? offer.digest ?? null, reason: null, blocked },
+        elsewhere ? async signal => { next = await this.movedOn(shown, signal); } : null);
+      if (answer === GONE) { view = next; await this.setupResult(operationId); continue; }
       if (answer.approve !== true) return this.stopRun('The user declined this forward step');
       this.checkFenced();
       const request = { ...base, expectedConfigurationRevision: view.scope?.configurationRevision ?? configurationRevision,
@@ -1647,7 +1705,7 @@ export class ManagedRun {
         // is showing a value step, so that answer is refused before the walk receives the new offer.
         await this.setupResult(operationId);
         const fresh = await this.effect(() => this.api.readSetupOperation({ ...base, operationId })).catch(() => null);
-        if (!isReauthorization(fresh) || fresh.operationId !== operationId ||
+        if (!(elsewhere ? fresh : isReauthorization(fresh)) || fresh.operationId !== operationId ||
             fresh.scope?.scopeId !== view.scope?.scopeId || fresh.scope?.providerId !== provider ||
             fresh.scope?.registryId !== view.scope?.registryId || fresh.revision === view.revision) throw error;
         // Nothing from the refused answer is replayed; the new offer obtains its own answer and approval.
@@ -1656,6 +1714,12 @@ export class ManagedRun {
       await this.setupResult(operationId);
       await this.journalEffect(null);
       this.checkFenced();
+      // The person says it is done, and the provider does not show it yet. A shown step simply stays. A
+      // handler is asked again after a while, not at once.
+      if (elsewhere && view?.revision === shown.revision && view.nextAction?.id === offer.id && view.state !== 'complete') {
+        if (this.onAction) view = await this.movedOn(shown, AbortSignal.timeout(SETUP_POLL_CAP_MS)) ?? view;
+        else offers--;
+      }
     }
     if (view?.state !== 'complete')
       throw gozarError('setup_required', `The setup operation ended as ${view?.state ?? 'unknown'}`);
@@ -1759,6 +1823,25 @@ export class ManagedRun {
       throw error;
     }
     return stored.handle;
+  }
+
+  /** The setup as it is now, with a transient sign-in link, or null when it cannot be read at this moment. */
+  async look() {
+    try { return await this.api.readSetupOperation({ ...this.operation, includeBrowserHandoff: true }) ?? null; }
+    catch { return null; }
+  }
+
+  /** Look at a shown setup until it offers something else or is over, or `signal` ends the wait (then null). */
+  async movedOn(shown, signal) {
+    for (;;) {
+      await this.nap(LOOK_AGAIN_MS, signal);
+      if (signal.aborted) return null;
+      const view = await this.look();
+      this.checkFenced();
+      if (signal.aborted) return null;
+      if (view && (view.revision !== shown.revision || view.nextAction?.id !== shown.nextAction.id ||
+          view.nextAction.href !== shown.nextAction.href || view.state === 'complete')) return view;
+    }
   }
 
   async pollOperation() {
