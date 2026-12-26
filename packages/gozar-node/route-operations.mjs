@@ -485,7 +485,9 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   if(record?.schemaVersion!==1||typeof record.routeId!=='string'||!record.routeId||record.ownership!=='gozar-owned'||typeof record.owner!=='string'||!record.owner||!Number.isSafeInteger(record.generation)||record.generation<1||entry.name!==hash(record.routeId)+'.json')throw gozarError('provider_unavailable','The durable route record is unreadable');
   if(owner!==undefined&&record.owner!==owner)continue;
   const handle={kind:'durable',id:record.routeId,generation:record.generation};
-  const view=history({...projectDurable(record,{handle,properties:unknownProperties()}),operationId:record.operationId??null});
+  const tombstone=record.state==='suspended'?await optionalRead(join(home,'routes',hash(record.routeId)+'.stopped')):null;
+  const reason=tombstone?.routeId===record.routeId&&tombstone.reason==='ended-outside'?'ended-outside':undefined;
+  const view=history({...projectDurable({...record,reason},{handle,properties:unknownProperties()}),operationId:record.operationId??null});
   const key=routeKey(handle);standing.set(key,view);
   if(routes.has(key)&&endedBefore(routes.get(key),view))routes.delete(key);
   put(view,10);

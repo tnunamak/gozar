@@ -1371,6 +1371,7 @@
         "binding"
       ],
       "properties": {
+        "reason": { "const": "ended-outside" },
         "schemaVersion": {
           "const": 2
         },

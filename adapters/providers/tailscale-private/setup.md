@@ -30,7 +30,7 @@ HTTPS origin and match the app challenge before publication.
 [Tailscale Funnel requirements](https://tailscale.com/docs/features/tailscale-funnel)
 
 **Account verification.** Use a disposable Linux VM in a test tailnet. Start
-the service with `sudo systemctl start tailscaled` and complete the Gozar
+the service with the distribution’s service manager (on systemd, `sudo systemctl start tailscaled`) and complete the Gozar
 browser action. If the daemon reports `NeedsMachineAuth`, open **Machines**,
 verify the VM and intended user, and approve that exact machine. Run
 `tailscale status --json --peers=false` to compare `Self.ID`, `Self.UserID`,

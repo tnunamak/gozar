@@ -31,6 +31,7 @@ export type Requirements = {
 };
 
 export type Query = {
+  /** A new reconsent request without an operationId does not inherit the earlier operation receipt. */
   operationId?:string;
   hostCapabilities?:import('./embedding-contract.js').HostCapabilities;
   /**
@@ -287,6 +288,8 @@ export interface ProofFailure {
   limit: { name: 'request' | 'probe' | 'proof'; ms: number } | null;
 }
 export type RouteView = {
+  /** Present when recorded evidence says the address was ended outside Gozar. A fresh approval clears it. */
+  reason?:'ended-outside';
   consentFactsDigest?:string|null;
   consentChange?:{oldDigest:string;newDigest:string;nextAction:Action|null;reason:string};
   operationId:string|null;
@@ -312,6 +315,10 @@ export type RouteView = {
      * withdrawn about 22 s after the first such failure at the latest (`validUntil` ends just after that), or at once when something
      * other than this app answers. A 429, 502, 503 or 504 counts as no usable answer, and so do settings that cannot be read on this
      * computer just now (`SETTINGS_UNREADABLE`).
+     * A lasting address carries it too. Each look remains a fresh strict check; only status may retain this process's
+     * exact unexpired earlier proof after an unanswered check. It is never saved, renewed or used to publish,
+     * and does not survive a stop, changed consent, wrong answer or expired proof.
+     * Beside state `unknown` it says why the provider could not be read, such as `PROVIDER_UNAVAILABLE` or `PROVIDER_DENIED`.
      */
     failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };

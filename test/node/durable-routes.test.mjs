@@ -90,6 +90,7 @@ async function world(t, provider = {}) {
   // 9443 is the private Serve adapter's adopt-only legacy slot (test 32).
   for (const port of [443, 8443, 9443, 10000]) {
     const ingress = https.createServer({ cert: await readFile(certificate.cert), key: await readFile(certificate.key) }, (req, res) => {
+      if (state.relayDown) { res.writeHead(503); res.end(); return; }
       const proxy = forwardTarget(state.config, state.dnsName, port);
       if (!proxy) { res.writeHead(404); res.end(); return; }
       const upstream = http.request(new URL(req.url, proxy), { method: req.method, headers: req.headers }, response => {
@@ -544,6 +545,40 @@ test('a status publication write failure stays unverified and distinguishes reta
   assert.equal(w.writes().length, writes);
 });
 
+test('one unanswered look keeps a lasting address up in the same process; a wrong answer, a new process and a pause do not', async t => {
+  const w = await world(t);
+  await w.ensure();
+  let mode = 'ok';
+  const verifier = createServiceVerifier();
+  w.app.removeAllListeners('request');
+  w.app.on('request', (req, res) => {
+    if (req.url.startsWith('/test-mode/')) { mode = req.url.slice('/test-mode/'.length); w.state.relayDown = mode === 'down'; res.end(); return; }
+    if (mode === 'wrong' || !verifier(req, res)) res.end('another app');
+  });
+  const before = await w.record(), writes = w.writes();
+  const looks = async (...modes) => {
+    const reply = await w.run('statusLooks', { modes, target: w.target });
+    assert.ok(reply.result, JSON.stringify(reply));
+    return reply.result;
+  };
+  const [good, kept, again, keptAgain, wrong, after] = await looks('ok', 'down', 'ok', 'down', 'wrong', 'down');
+  assert.equal(good.state, 'usable');
+  assert.equal(kept.state, 'usable');
+  assert.equal(kept.verification.failure.reason, 'HTTP_503');
+  assert.equal(kept.verification.checkedAt, good.verification.checkedAt);
+  assert.equal(kept.verification.validUntil, good.verification.validUntil);
+  assert.equal(again.state, 'usable');
+  assert.equal(again.verification.failure, undefined);
+  assert.equal(keptAgain.state, 'usable');
+  assert.equal(wrong.state, 'unverified');
+  assert.equal(after.state, 'unverified');
+  assert.equal((await looks('down'))[0].state, 'unverified');
+  assert.deepEqual(await w.record(), before);
+  assert.equal(w.writes(), writes);
+  await w.run('suspend', { routeId: 'coordinator', expectedGeneration: before.generation });
+  assert.equal((await looks('ok'))[0].state, 'suspended');
+});
+
 test('14. release with a changed rule keeps cleanup debt and the record, and leaves the foreign rule untouched', async t => {
   const w = await world(t);
   await w.ensure();
@@ -952,6 +987,26 @@ test('25. a missing socket, a denied request, a 404, a reply without Etag, or an
   assert.deepEqual(await w.cliCalls(), []);
   // Removal fails closed the same way: the record stays and nothing is written.
   await w.ensure();
+  // The app reads why the provider could not be read.
+  const { generation } = await w.record(), handle = { kind: 'durable', id: 'coordinator', generation };
+  for (const [env, failure, reason] of [[{ GOZAR_TAILSCALED_SOCKET: join(w.home, 'missing.sock') }, null, 'PROVIDER_UNAVAILABLE'], [{}, 'denied', 'PROVIDER_DENIED']]) {
+    w.state.failure = failure;
+    const { result } = await w.run('apiStatus', { handle }, env);
+    assert.equal(result.state, 'unknown');
+    assert.equal(result.published, null);
+    assert.equal(result.verification.failure.reason, reason);
+  }
+  // Tailscale answers, but is starting, stopped or signed out: a removal then removes nothing.
+  w.state.failure = null;
+  for (const backendState of ['Starting', 'Stopped', 'NeedsLogin']) {
+    w.state.backendState = backendState;
+    const { result } = await w.run('apiStatus', { handle });
+    assert.deepEqual([result.state, result.verification.failure.reason], ['unknown', 'PROVIDER_NOT_RUNNING']);
+  }
+  w.state.backendState = 'Running';
+  w.state.backendState = 'Stopped';
+  assert.equal((await w.run('apiClose', { handle, mode: 'remove' })).error.code, 'setup_required');
+  w.state.backendState = 'Running';
   w.state.failure = 'no-etag';
   assert.equal((await w.run('release', { routeId: 'coordinator' })).error.code, 'provider_unsupported');
   assert.equal((await w.records()).length, 1);
@@ -1445,6 +1500,40 @@ for (const { name, adapterId, edit, left } of endings) for (const first of ['ens
     assert.equal((await again(w)).result?.route.state, 'usable', 'and from now on it opens as before');
   });
 }
+
+test('outside stop reason is visible from fresh routeStatus and listRoutes, not an ordinary pause', async t => {
+  const w = await world(t);
+  await w.ensure(at8443, { adapterId: 'tailscale-funnel' });
+  // Each time the address opens again, the route gets a new generation; an older handle is refused.
+  const statusNow = async () => {
+    const reply = await w.run('apiStatus', { handle: { kind: 'durable', id: 'coordinator', generation: (await w.record()).generation } });
+    assert.ok(reply.result, JSON.stringify(reply));
+    return reply.result;
+  };
+  const listedNow = async () => {
+    const reply = await w.run('apiList', {});
+    assert.equal(reply.result?.routes.length, 1, JSON.stringify(reply));
+    return reply.result.routes[0];
+  };
+  await suspend(w);
+  assert.equal((await statusNow()).reason, undefined);
+  assert.equal((await listedNow()).reason, undefined);
+  await again(w);
+  w.edit(state => { state.config = {}; });
+  await suspend(w);
+  const before = await w.record(), writes = w.writes().length;
+  const status = await statusNow();
+  assert.equal(status.reason, 'ended-outside');
+  assert.equal(status.published, null);
+  assertShape('RouteView', status);
+  assert.equal((await listedNow()).reason, 'ended-outside');
+  assert.deepEqual(await w.record(), before);
+  assert.equal(w.writes().length, writes);
+  const approved = await press(w, 'tailscale-funnel');
+  assert.equal(approved.result?.route.state, 'usable');
+  assert.equal((await statusNow()).reason, undefined);
+  assert.equal((await listedNow()).reason, undefined);
+});
 
 test('ended outside: a kill after the note, before or after the removal, never opens the address and never leaves the own "/"', async t => {
   for (const crash of ['before-apply', 'after-apply']) for (const next of ['ensure', 'suspend']) for (const { adapterId, funnel } of kinds) {

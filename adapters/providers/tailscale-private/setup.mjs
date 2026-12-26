@@ -1,7 +1,9 @@
 // Serve and Funnel use the same daemon and account. Setup observes that shared
 // identity and its permissions. The route lifecycle owns the mappings.
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { shellLine } from '../../../packages/gozar-node/setup-approval.mjs';
 import { EffectDriver } from '../../../packages/gozar-node/driver.mjs';
 import { setupCopyFor, actionDigest, effectError } from '../../../packages/gozar-node/adapter-runtime.mjs';
 import { supportedPlatform } from '../../../packages/gozar-node/platform.mjs';
@@ -124,6 +126,29 @@ async function approvalFor(ctx, operation, node, feature) {
   return asked;
 }
 
+// These are instructions for a person, never commands Gozar executes.
+export function tailscalePlatformHelp(platform, { systemd, username } = {}) {
+  const daemonCommand = platform === 'linux' && systemd ? ['sudo', 'systemctl', 'start', 'tailscaled'] : undefined;
+  const operatorCommand = platform === 'linux' && typeof username === 'string' && username &&
+    username !== 'root' && !/[\x00-\x1f\x7f]/.test(username)
+    ? ['sudo', 'tailscale', 'set', '--operator=' + username] : undefined;
+  const help = (text, purpose, command) => command ? { text: `${purpose}, run this in a terminal: ${shellLine(command)}`, command } : { text };
+  const mac = platform === 'darwin';
+  return {
+    daemon: help(mac ? 'Open the Tailscale app and connect it.' : 'Ask the administrator of this computer to start Tailscale.', 'To start Tailscale', daemonCommand),
+    operator: help(mac ? 'Open the Tailscale app as the same user of this computer.' : 'Ask the administrator of this computer to let this app use Tailscale.',
+      'To let this app use Tailscale', operatorCommand),
+  };
+}
+
+function localHelp(platform) {
+  let username = null;
+  if (platform === 'linux') {
+    try { const user = userInfo(); if (user.uid !== 0) username = user.username; } catch { /* no command */ }
+  }
+  return tailscalePlatformHelp(platform, { systemd: platform === 'linux' && existsSync('/run/systemd/system'), username });
+}
+
 export function tailscaleSetup(definition, wrapped, base) {
   const funnel = definition.id === 'tailscale-funnel';
   const action = (id, label, fields, actor, permission, verification, purpose = 'configure', subject = null) => {
@@ -152,19 +177,22 @@ export function tailscaleSetup(definition, wrapped, base) {
         networkOrigins: ['https://pkgs.tailscale.com'], requiresPrivilege: true, restartRequired: ctx.platform === 'darwin' },
     }, 'administrator', 'Install the signed Tailscale distribution for this platform', 'host');
   };
-  const operator = instructions('tailscale-operator', 'Allow the local user to operate Tailscale',
-    'Ask the local administrator to allow the account running Gozar to access tailscaled. On Linux, the administrator can run sudo tailscale set --operator=<local-user>. On macOS, open the Tailscale app in the same user session and check access.', 'administrator', 'host',
-    { command: ['sudo', 'tailscale', 'set', '--operator=<local-user>'] });
-  const daemon = instructions('tailscale-daemon', 'Start tailscaled',
-    'Open the Tailscale app on macOS. On Linux, ask the local administrator to start the installed service with sudo systemctl start tailscaled, or use your distribution’s service manager.', 'administrator', 'host',
-    { command: ['sudo', 'systemctl', 'start', 'tailscaled'] });
+  const helpStep = (ctx, name, label) => {
+    const help = localHelp(ctx.platform)[name];
+    const step = instructions('tailscale-' + name, label, help.text, 'administrator', 'host',
+      help.command ? { command: help.command } : {});
+    // The same safe, platform-specific words are what the app renders first.
+    return { ...step, ...(step.person ? { person: { ...step.person, obtainHelp: help.text } } : {}) };
+  };
+  const operator = ctx => helpStep(ctx, 'operator', 'Allow the local user to operate Tailscale');
+  const daemon = ctx => helpStep(ctx, 'daemon', 'Start tailscaled');
   const unavailable = instructions('tailscale-status', 'Recheck the Tailscale daemon', 'Check whether tailscaled is responding, then refresh setup. Provider status is unavailable.');
 
   const admin = (id, label, href, help) => action(id, label, { kind: 'open-url', href, help },
     'administrator', label, 'provider');
   const startLogin = (fingerprint, operationId) => action('tailscale-login', 'Start Tailscale sign-in', {
     kind: 'gozar-runs',
-    help: 'Start interactive sign-in. Browser approval can enroll this node. Gozar then shows the account and the node, and asks if they are the intended ones. Gozar retains the node when setup is cancelled. If Linux denies access, ask the administrator to run sudo tailscale set --operator=<local-user> before retrying.',
+    help: 'Start interactive sign-in. Browser approval can enroll this node. Gozar then shows the account and the node, and asks if they are the intended ones. Gozar retains the node when setup is cancelled. If the local service denies access, ask the administrator to allow the account running Gozar before retrying.',
     effects: { writes: ['Local Tailscale sign-in state'], networkOrigins: ['https://login.tailscale.com'], requiresPrivilege: false, restartRequired: false },
   }, 'machine', 'Start an interactive sign-in', 'provider', 'authorize', [fingerprint, operationId]);
 
@@ -194,7 +222,7 @@ export function tailscaleSetup(definition, wrapped, base) {
     const result = await run(ctx, statusArgs);
     const status = result.doc;
     if (!status?.BackendState) {
-      const next = result.problem === 'install' ? install(ctx) : { operator, daemon }[result.problem] ?? unavailable;
+      const next = result.problem === 'install' ? install(ctx) : (result.problem === 'operator' ? operator(ctx) : result.problem === 'daemon' ? daemon(ctx) : unavailable);
       return blocked(next);
     }
 
@@ -232,7 +260,7 @@ export function tailscaleSetup(definition, wrapped, base) {
     if (!['Starting', 'Running'].includes(status.BackendState)) waits.delete(operation.id);
     if (status.BackendState === 'Starting' && settles(ctx, operation, 'starting'))
       return outcome('pending', null, 'Tailscale is starting.', 'tailscale-daemon', 'host');
-    if (status.BackendState !== 'Running') return blocked(daemon, 'Tailscale is stopped or starting. Check the service and refresh setup.');
+    if (status.BackendState !== 'Running') return blocked(daemon(ctx), 'Tailscale is stopped or starting. Check the service and refresh setup.');
 
     const identity = joinedIdentity(status);
     if (!identity) {
@@ -263,7 +291,7 @@ export function tailscaleSetup(definition, wrapped, base) {
         'In Access controls, grant the funnel node attribute to a selector for this node. Review HTTPS and the supported Funnel ports 443, 8443 and 10000. Refresh here to read current node policy.'), 'The daemon reports no usable Funnel capability for this node.');
 
     const config = await run(ctx, configArgs);
-    if (config.exitCode !== 0 || !config.doc) return blocked(config.problem === 'operator' ? operator : unavailable);
+    if (config.exitCode !== 0 || !config.doc) return blocked(config.problem === 'operator' ? operator(ctx) : unavailable);
     if (ports.every(port => portInUse(config.doc, port))) return blocked(
       instructions('tailscale-allowed-port', 'Make a permitted Tailscale HTTPS port available',
         `All eligible ports are occupied (${ports.join(', ')}). Ask the owner of an existing mapping to release a port or choose another provider. Refresh setup after the owner acts.`, 'administrator', 'provider'));
