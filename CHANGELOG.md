@@ -4,6 +4,7 @@
 
 - **An app can read why a paused public address waits.** When somebody closed it outside Gozar, for example with Tailscale's own command, `routeStatus`, `listRoutes` and `watchRoutes` now carry `reason: 'ended-outside'`. A pause by the app carries none.
 - The contract now says that a new approval without an `operationId` comes back with `operationId: null`. Pass a new one if your app compares it.
+- **An app can say why the check of a lasting address failed.** `verification.failure` now has the reason there too: no answer, a late answer, or an answer that is not from this app.
 - The Tailscale setup steps show a command only on a system where it works, and with the real user name in it.
 
 ## 0.7.6

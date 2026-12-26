@@ -9,6 +9,7 @@ import https from 'node:https';
 import { spawn } from 'node:child_process';
 import { acquireProcessLock } from './process-lock.mjs';
 import { isIP } from 'node:net';
+import { failedProof, proofError } from './proof-failure.mjs';
 
 export const challengePath = '/.well-known/gozar/service';
 export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -135,29 +136,30 @@ export const transcript = (nonce, instanceId, authority, localPort) =>
 
 export function readChallenge(url, host, targetPort, nonce, signal,fetchImpl) {
   const parse=raw=>{
-    const body=JSON.parse(raw);
-    if(body.schemaVersion!==2||body.nonce!==nonce||!uuid.test(body.instanceId)||!noncePattern.test(body.proof)||body.authority!==host||canonicalAuthority(body.authority)!==body.authority||body.localPort!==targetPort)throw new Error('Verification failed');
+    let body;
+    try { body=JSON.parse(raw); } catch { throw proofError('WRONG_IDENTITY','Verification failed'); }
+    if(body.schemaVersion!==2||body.nonce!==nonce||!uuid.test(body.instanceId)||!noncePattern.test(body.proof)||body.authority!==host||canonicalAuthority(body.authority)!==body.authority||body.localPort!==targetPort)throw proofError('WRONG_IDENTITY','Verification failed');
     return `${body.instanceId}:${body.proof}`;
   };
   if(fetchImpl)return (async()=>{
-    const reply=await fetchImpl(url,{headers:{Host:host,Accept:'application/json'},signal});if(reply.status!==200)throw new Error('Verification failed');
-    let length=0;const chunks=[];for await(const chunk of reply.body){length+=chunk.length;if(length>4096)throw new Error('Verification failed');chunks.push(chunk);}return parse(Buffer.concat(chunks).toString('utf8'));
+    const reply=await fetchImpl(url,{headers:{Host:host,Accept:'application/json'},signal});if(reply.status!==200)throw proofError('HTTP_'+reply.status,'Verification failed');
+    let length=0;const chunks=[];for await(const chunk of reply.body){length+=chunk.length;if(length>4096)throw proofError('WRONG_IDENTITY','Verification failed');chunks.push(chunk);}return parse(Buffer.concat(chunks).toString('utf8'));
   })();
   return new Promise((resolve, reject) => {
     const req = (url.protocol === 'https:' ? https : http).get(url,
       { headers: { Host: host, Accept: 'application/json' }, signal }, res => {
-        if (res.statusCode !== 200) { res.destroy(); reject(new Error('Verification failed')); return; }
+        if (res.statusCode !== 200) { res.destroy(); reject(proofError('HTTP_'+res.statusCode,'Verification failed')); return; }
         let bytes = 0; const chunks = [];
         res.on('data', chunk => {
           bytes += chunk.length;
-          if (bytes > 4096) { res.destroy(new Error('Verification failed')); return; }
+          if (bytes > 4096) { res.destroy(proofError('WRONG_IDENTITY','Verification failed')); return; }
           chunks.push(chunk);
         });
         res.on('error', reject);
         res.on('end', () => {
           try {
             resolve(parse(Buffer.concat(chunks).toString('utf8')));
-          } catch { reject(new Error('Verification failed')); }
+          } catch { reject(proofError('WRONG_IDENTITY','Verification failed')); }
         });
       });
     req.on('error', reject);
@@ -195,7 +197,8 @@ export async function verification(route,{fetch:fetchImpl}={}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   const method = route.verifyCmd === null ? 'challenge' : 'host-command';
-  let status = 'verified', error = null;
+  let status = 'verified', error = null, failure;
+  const started=Date.now();
   try {
     const nonce = randomBytes(32).toString('hex');
     const authority = route.verifyCmd === null ? canonicalAuthority(new URL(route.origin).host) : null;
@@ -205,12 +208,16 @@ export async function verification(route,{fetch:fetchImpl}={}) {
         authority, targetPort, nonce, controller.signal,fetchImpl),
       readChallenge(new URL(route.origin + challengePath + '?nonce=' + nonce),
         authority, targetPort, nonce, controller.signal,fetchImpl)
-    ]).then(([local, publicId]) => { if (local !== publicId) throw new Error('Verification failed'); });
+    ]).then(([local, publicId]) => { if (local !== publicId) throw proofError('WRONG_IDENTITY','Verification failed'); });
     await Promise.race([work, new Promise((_, reject) =>
-      controller.signal.addEventListener('abort', () => reject(new Error('Verification timed out')), { once: true }))]);
-  } catch { status = 'failed'; error = 'Service verification failed'; }
+      controller.signal.addEventListener('abort', () => reject(proofError('TIMEOUT','Verification timed out')), { once: true }))]);
+  } catch (cause) {
+    status = 'failed';
+    failure = failedProof(cause,{elapsedMs:Date.now()-started,progress:method==='challenge'?{request:'identity'}:{}});
+    error = method==='host-command'?'Service verification failed':`Service verification failed: ${failure.reason}`;
+  }
   finally { clearTimeout(timer); controller.abort(); }
   // checkedAt is the UTC ISO-8601 completion time of this fresh observation, not saved readiness.
   return { status, method, checkedAt: new Date().toISOString(), error,
-    scope: method === 'challenge' ? 'controller-origin' : 'host-command' };
+    scope: method === 'challenge' ? 'controller-origin' : 'host-command', ...(failure?{failure}:{}) };
 }

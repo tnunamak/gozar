@@ -3,6 +3,7 @@
 // answered; the public factory strips raw provider diagnostics from thrown errors.
 import { join } from 'node:path';
 import {readRecord} from './service-state.mjs';
+import { statedFailure } from './proof-failure.mjs';
 import { enrichRoute, cleanupForSession } from './embedding-state.mjs';
 import {cleanupRecovery} from './embedding-projections.mjs';
 import { PORT_NOTE, addressFacts, accountFreeOf } from './address-facts.mjs';
@@ -84,6 +85,7 @@ export function projectDurable(reply, { handle, properties, ingress = null, limi
   const checkedAt = typeof reply.verification?.checkedAt === 'string' ? Date.parse(reply.verification.checkedAt) : null;
   const proof=proven(reply.verification?.status==='verified'&&state==='usable'?'verified':'unverified',Number.isFinite(checkedAt)?iso(checkedAt):null,challengeChecks(reply.origin??reply.allocatedOrigin));
   Object.assign(proof,{observedAt:reply.verification?.observedAt??proof.checkedAt,subject:reply.verification?.subject??null});
+  if(reply.verification?.failure)proof.failure=statedFailure(reply.verification.failure);
   // RouteView.origin is the route's address, also before verification; `published` is what the app may advertise.
   return { ...view({binding:reply.binding,operationId:reply.operationId,consentChange:reply.consentChange,consentFactsDigest:reply.consentFactsDigest, target: reply.target, expiresAt: reply.expiresAt, validUntil: reply.verification?.validUntil, facts, now, handle, origin: reply.allocatedOrigin ?? reply.origin ?? null, published, state, ownership: 'gozar-owned', properties, ingress,
     verification: proof,
