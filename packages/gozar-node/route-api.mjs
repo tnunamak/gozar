@@ -370,11 +370,7 @@ export function createRouteApi(deps = {}) {
           }
         }
         return recordOperationView({home:request.home,view,reference});
-      },request).catch(async error=>{
-        if(error?.code==='route_not_found'&&['attached','session'].includes(request?.handle?.kind))await freeRouteHost(request).catch(()=>{});
-        if(error?.route?.handle)await observed(request,error.route).catch(()=>{});
-        throw error;
-      });
+      },request).catch(async error=>{if(error?.route?.handle)await observed(request,error.route).catch(()=>{});throw error;});
       if(ended(view))await freeRouteHost(request);
       await observed(request,view);
       return withRouteGuidance(request,view,reference);
