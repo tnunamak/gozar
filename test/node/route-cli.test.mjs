@@ -335,8 +335,8 @@ test('expose ends when stdin ends after the route was closed elsewhere', async t
   await closeElsewhere();
   stdin.end();
   assert.equal(await heldCode(running), 0);
-  assert.match(errors.join(''), /The route was closed elsewhere\./);
-  assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the held route is not closed a second time');
+  assert.doesNotMatch(errors.join(''), /failed|unconfirmed/);
+  assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the provider is not asked to remove it twice');
 });
 
 test('one signal ends expose after the route was closed elsewhere', async () => {
@@ -352,8 +352,7 @@ test('one signal ends expose after the route was closed elsewhere', async () => 
   const holding = new Promise(resolve => { held = resolve; });
   const api = {
     expose: async () => view,
-    // The route is already released elsewhere; the watch look is still running when the signal arrives.
-    routeStatus: async () => ({ ...view, state: 'released' }),
+    // The watch look is still running when the signal arrives.
     closeRoute: async request => { closes.push(request); return { ...view, cleanup: { state: 'confirmed' } }; },
     watchRoutes: async function* ({ signal }) {
       yield { type: 'snapshot', route: { ...view, state: 'usable' } };
@@ -367,8 +366,28 @@ test('one signal ends expose after the route was closed elsewhere', async () => 
   await holding;
   process.emit('SIGINT');
   assert.equal(await heldCode(running), 0, 'one signal is enough');
-  assert.match(errors.join(''), /The route was closed elsewhere\./);
-  assert.deepEqual(closes, [], 'the held route is not closed a second time');
+  assert.equal(closes.length, 1);
+});
+
+test('a route that cannot be found is not reported as closed elsewhere', async () => {
+  const view = { handle: { kind: 'attached', id: 'fixture', generation: 1 } };
+  const home = world.root, errors = [];
+  const query = fixtures.valid.find(item => item.shape === 'Query').value;
+  const queryFile = await privateFile(join(home, 'missing-query.json'), { ...query, home });
+  const approvalFile = await privateFile(join(home, 'missing-approval.json'), {
+    kind: 'route', candidateToken: 'fixture', disclosureRevision: 'fixture', consentFactsDigest: 'fixture',
+  });
+  const api = {
+    expose: async () => view,
+    watchRoutes: async function* () { yield { type: 'terminal', route: { ...view, state: 'released', cleanup: { state: 'confirmed' } } }; },
+    closeRoute: async () => { throw Object.assign(new Error('No such route'), { code: 'route_not_found' }); },
+  };
+  const code = await heldCode(routeMain(['expose', '--query-file', queryFile, '--approval-file', approvalFile, '--json'], {
+    api, stdin: new PassThrough(), stdout: { write() {} }, stderr: { write: line => errors.push(line) },
+  }));
+  assert.equal(code, 3);
+  assert.match(errors.join(''), /Closing the route failed: route_not_found/);
+  assert.doesNotMatch(errors.join(''), /closed elsewhere/);
 });
 
 test('a failed route check does not end expose; only a released route does', async () => {

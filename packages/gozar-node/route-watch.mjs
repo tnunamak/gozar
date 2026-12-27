@@ -28,7 +28,7 @@ function abortable(promise, signal) {
       error => { signal.removeEventListener('abort', onAbort); reject(error); });
   });
 }
-function sleep(ms, signal) {
+export function sleep(ms, signal) {
   return new Promise(resolve => {
     if (signal.aborted) return resolve();
     const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };

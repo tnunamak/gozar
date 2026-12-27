@@ -10,6 +10,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { gozarError, normalizeError } from './error-normalizer.mjs';
 import { defaultHome } from './default-home.mjs';
 import { promptInputRequirement } from './input-requirements.mjs';
+import { sleep } from './route-watch.mjs';
 
 export const ROUTE_COMMANDS = ['catalog', 'ensure', 'adopt', 'setup', 'setup-operation', 'configure', 'preference', 'watch', 'suspend','routes','route-status','close','review-consent','approve-consent'];
 const MAX_FILE_BYTES = 1 << 20;
@@ -124,10 +125,7 @@ function untilHeldEnds(stdin, api, ref) {
         } catch {
           if (controller.signal.aborted) return;
           // One failed look must not end the command: wait, then watch again.
-          await new Promise(waited => {
-            const timer = setTimeout(waited, 1000);
-            controller.signal.addEventListener('abort', () => { clearTimeout(timer); waited(); }, { once: true });
-          });
+          await sleep(1000, controller.signal);
         }
       }
     })();
@@ -203,24 +201,15 @@ const commandsRun = {
     // An attached route lives only while this process does: closing stdin (or a signal) ends it.
     err('The route is held by this process. Close stdin to end it.');
     const ref = { home: request.home, handle: view.handle };
-    if (await untilHeldEnds(stdin, api, ref) === 'released') {
-      err('The route was closed elsewhere.');
-      return 0;
-    }
+    const ending = await untilHeldEnds(stdin, api, ref);
     try {
-      // An outside close can race stdin ending or a signal: a route already released is not closed again.
-      if (typeof api.routeStatus === 'function') {
-        try {
-          if ((await api.routeStatus(ref)).state === 'released') { err('The route was closed elsewhere.'); return 0; }
-        } catch (error) {
-          if (normalizeError(error).code === 'route_not_found') { err('The route was closed elsewhere.'); return 0; }
-        }
-      }
-      const closed = await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' });
+      // Also after an outside close: closing an ended route removes nothing again, but it confirms the cleanup and frees what this process holds.
+      const closed = await api.closeRoute({ ...ref, mode: 'remove' });
       if (closed.cleanup.state !== 'confirmed') {
         err('Route cleanup is unconfirmed. Check the route before trying again.');
         return 1;
       }
+      if (ending === 'released') err('The route was closed elsewhere.');
     }
     catch (error) { const normalized = normalizeError(error); err(`Closing the route failed: ${normalized.code}`); return exitCodeFor(normalized.code); }
     return 0;
