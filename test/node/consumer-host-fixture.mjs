@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServiceVerifier } from '@tnunamak/gozar';
 import { createTestingGozar } from '@tnunamak/gozar/testing';
-import { scratch, query } from './route-schema-check.mjs';
+import { needCore, scratch, query } from './route-schema-check.mjs';
 
 export const CHALLENGE_PATH = '/.well-known/gozar/service';
 export const handleKey = handle => `${handle.kind}:${handle.id}:${handle.generation}`;
@@ -131,6 +131,7 @@ export function funnelEffects({ hooks = {} } = {}) {
  * declaring that host's `acknowledgeOrigin`. `pick` chooses the provider by id.
  */
 export async function hostedFunnelWorld(t, { providerId = 'tailscale-funnel', hooks, acknowledgeOrigin } = {}) {
+  needCore();
   // Registered before the scratch home, so the harness closes its routes while the home still exists.
   const closing = {}; t.after(() => closing.harness?.close());
   const home = await scratch(t), owner = 'consumer-owner';

@@ -6,9 +6,10 @@ import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {createServiceVerifier} from '@tnunamak/gozar';
 import {createTestingGozar} from '@tnunamak/gozar/testing';
-import {scratch,query} from './route-schema-check.mjs';
+import {needCore,scratch,query} from './route-schema-check.mjs';
 const expectedReach = {'tailscale-funnel':'internet','tailscale-private':'tailnet'};
 export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJournal=false,terminalInventory=false,transitionEvidence=false,removeWhileSuspended=false,terminalReplay=false,pendingReplay=false,reopened=false,onlyProvider}={}){
+ needCore();
  let harness,app;t.after(async()=>{try{await harness?.close();}finally{if(app)await new Promise(resolve=>app.close(resolve));}});
  const home=await scratch(t),owner='durable-effects';
  const verifier=createServiceVerifier();app=http.createServer((req,res)=>{if(!verifier(req,res))res.end('app');});await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
