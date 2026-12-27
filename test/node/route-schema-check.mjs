@@ -2,7 +2,7 @@
 // against runtime/route-catalog.schema.json, plus synthetic adapters. Not a test file.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, mkdir, chmod, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -50,6 +50,13 @@ export const frozenCodes = new Set(fixtures.frozenErrorCodes);
 export async function codeOf(promise) {
   try { await promise; } catch (error) { assert.ok(frozenCodes.has(error.code), `unfrozen code ${error.code}`); return error.code; }
   assert.fail('expected a rejection');
+}
+
+/** Without the compiled core no provider is detected, and a test fails later on a missing approval token. Say the cause. */
+export function needCore() {
+  if (!existsSync(join(root, 'packages/gozar-core/generated/gozar_core_bg.wasm'))) {
+    throw new Error('This test needs the compiled core, which a fresh checkout does not have. Run `bash scripts/build-wasm.sh` first.');
+  }
 }
 
 const base = process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.tmp', 'gozar-route-tests');

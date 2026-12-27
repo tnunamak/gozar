@@ -10,6 +10,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { gozarError, normalizeError } from './error-normalizer.mjs';
 import { defaultHome } from './default-home.mjs';
 import { promptInputRequirement } from './input-requirements.mjs';
+import { sleep } from './route-watch.mjs';
 
 export const ROUTE_COMMANDS = ['catalog', 'ensure', 'adopt', 'setup', 'setup-operation', 'configure', 'preference', 'watch', 'suspend','routes','route-status','close','review-consent','approve-consent'];
 const MAX_FILE_BYTES = 1 << 20;
@@ -89,18 +90,45 @@ async function readApproval(options, { needed }) {
 }
 async function readRef(options){const file=await readJson(required(options,'handle-file'),'The handle file');return {home:file.home??options.home??defaultHome(),handle:file.handle??file};}
 
-/** Resolves when the lease holder (stdin) ends or the process is asked to stop. */
-function untilReleased(stdin) {
+/**
+ * Resolves 'ended' when the lease holder (stdin) ends or the process is asked to stop, and 'released' when the
+ * route itself ends first, for example closed by another process. Only a terminal watch event counts as released:
+ * a failed check, or a route in doubt or down and retrying, keeps the command holding. Whichever way it ends,
+ * the watch is aborted and every listener is removed, so nothing keeps the process alive afterwards.
+ */
+function untilHeldEnds(stdin, api, ref) {
   return new Promise(resolve => {
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-    const done = () => {
-      stdin.off('end', done); stdin.off('close', done); stdin.off('error', done);
-      for (const signal of signals) process.off(signal, done);
-      resolve();
+    const controller = new AbortController();
+    let settled = false;
+    const done = value => {
+      if (settled) return;
+      settled = true;
+      stdin.off('end', ended); stdin.off('close', ended); stdin.off('error', ended);
+      for (const signal of signals) process.off(signal, ended);
+      stdin.pause?.();
+      controller.abort();
+      resolve(value);
     };
-    stdin.once('end', done); stdin.once('close', done); stdin.once('error', done);
-    for (const signal of signals) process.once(signal, done);
+    const ended = () => done('ended');
+    stdin.once('end', ended); stdin.once('close', ended); stdin.once('error', ended);
+    for (const signal of signals) process.once(signal, ended);
     stdin.resume();
+    if (typeof api.watchRoutes !== 'function') return;
+    (async () => {
+      while (!controller.signal.aborted) {
+        try {
+          for await (const event of api.watchRoutes({ ...ref, signal: controller.signal })) {
+            if (event?.type === 'terminal' || event?.route?.state === 'released') { done('released'); return; }
+          }
+          return;
+        } catch {
+          if (controller.signal.aborted) return;
+          // One failed look must not end the command: wait, then watch again.
+          await sleep(1000, controller.signal);
+        }
+      }
+    })();
   });
 }
 
@@ -172,13 +200,16 @@ const commandsRun = {
     if (view.handle.kind !== 'attached') return 0;
     // An attached route lives only while this process does: closing stdin (or a signal) ends it.
     err('The route is held by this process. Close stdin to end it.');
-    await untilReleased(stdin);
+    const ref = { home: request.home, handle: view.handle };
+    const ending = await untilHeldEnds(stdin, api, ref);
     try {
-      const closed = await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' });
+      // Also after an outside close: closing an ended route removes nothing again, but it confirms the cleanup and frees what this process holds.
+      const closed = await api.closeRoute({ ...ref, mode: 'remove' });
       if (closed.cleanup.state !== 'confirmed') {
         err('Route cleanup is unconfirmed. Check the route before trying again.');
         return 1;
       }
+      if (ending === 'released') err('The route was closed elsewhere.');
     }
     catch (error) { const normalized = normalizeError(error); err(`Closing the route failed: ${normalized.code}`); return exitCodeFor(normalized.code); }
     return 0;

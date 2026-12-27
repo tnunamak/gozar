@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`gozar expose` now ends when its address is closed from another terminal.** It says the route was closed elsewhere and exits 0, instead of holding on until it is killed. A check that fails for a moment does not end it.
+- **A program that opened an attached or session address can end after another process closed it.** Once the program has seen that the address is released, nothing Gozar held for it keeps the program running.
+
 ## 0.8.0
 
 - **An address is called back only after a good check.** `forward` no longer ends an outage on a view that carries a `failure`. One unanswered check still leaves an address up that was up. After a restart, an address whose check gets no answer is looked at again. If it answers while its last good check still counts, the same address comes back by itself. If not, Gozar removes the address and opens it again, and a session then gets a new address.

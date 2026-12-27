@@ -271,6 +271,161 @@ test('attached expose exits unsuccessfully when stdin closes and removal is unco
   assert.match(errors.join(''), /cleanup.*unconfirmed/i);
 });
 
+
+/** Starts an attached expose in-process against the fake provider; resolves once its envelope is printed. */
+async function heldExpose(t) {
+  const w = await fakeRegistry(world, t);
+  const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
+  const lines = [], errors = [];
+  const queryFile = await privateFile(join(w.root, 'query.json'), w.attached());
+  const approvalFile = await privateFile(join(w.root, 'approval.json'), approvalFrom(await api.catalogRoutes(w.attached())).approval);
+  const stdin = new PassThrough();
+  const running = routeMain(['expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', '--json'],
+    { api, stdin, stdout: { write: line => lines.push(line) }, stderr: { write: line => errors.push(line) } });
+  t.after(() => stdin.end());
+  for (let waited = 0; waited < 20_000 && !lines.length; waited += 50) await new Promise(r => setTimeout(r, 50));
+  assert.equal(lines.length, 1, 'one envelope while the route is held');
+  const view = JSON.parse(lines[0]);
+  assert.equal(view.handle.kind, 'attached');
+  // A second API instance over the same home stands in for `gozar close` in another process.
+  const elsewhere = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
+  const closeElsewhere = () => elsewhere.closeRoute({ home: w.home, handle: view.handle, mode: 'remove' });
+  return { w, stdin, running, lines, errors, view, closeElsewhere };
+}
+const heldCode = running => Promise.race([running, new Promise((_, reject) => {
+  const timer = setTimeout(() => reject(new Error('expose did not end')), 20_000); timer.unref?.();
+})]);
+
+test('expose ends by itself when the route is closed elsewhere', async t => {
+  const { w, running, lines, errors, closeElsewhere } = await heldExpose(t);
+  await closeElsewhere();
+  assert.equal(await heldCode(running), 0, 'a route that ended without a fault exits 0');
+  assert.match(errors.join(''), /The route was closed elsewhere\./);
+  assert.equal(lines.length, 1, 'ending elsewhere prints no second envelope');
+  assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the held route is not closed a second time');
+});
+
+// The process itself must end, not only the command in it: what it held for the route would keep it alive. Its input stays open.
+test('the process that holds a route ends after the route was closed elsewhere', async t => {
+  const w = await fakeRegistry(world, t);
+  const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
+  const queryFile = await privateFile(join(w.root, 'query.json'), w.attached());
+  const approvalFile = await privateFile(join(w.root, 'approval.json'), approvalFrom(await api.catalogRoutes(w.attached())).approval);
+  const module = name => JSON.stringify(new URL(`../../packages/gozar-node/${name}`, import.meta.url).href);
+  const child = spawn(process.execPath, ['--import', network, '--input-type=module', '-e', `
+    import { createRouteApi } from ${module('route-api.mjs')};
+    import { routeMain } from ${module('route-cli.mjs')};
+    const { manifest, root, controllerModule } = JSON.parse(process.env.GOZAR_TEST_REGISTRY);
+    process.exitCode = await routeMain(process.argv.slice(1), { api: createRouteApi({ manifest, root, expose: { controllerModule } }) });`,
+  'expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', '--json'], { env: w.env, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  let errors = ''; child.stderr.on('data', chunk => { errors += chunk; });
+  const ended = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
+  const envelope = await new Promise((resolve, reject) => {
+    let text = ''; child.stdout.on('data', chunk => { text += chunk; if (text.includes('\n')) resolve(text); });
+    child.once('close', () => reject(new Error('expose ended early: ' + errors)));
+  });
+  await api.closeRoute({ home: w.home, handle: JSON.parse(envelope).handle, mode: 'remove' });
+  assert.deepEqual(await heldCode(ended), { code: 0, signal: null });
+  assert.match(errors, /The route was closed elsewhere\./);
+});
+
+test('expose ends when stdin ends after the route was closed elsewhere', async t => {
+  const { w, stdin, running, errors, closeElsewhere } = await heldExpose(t);
+  await closeElsewhere();
+  stdin.end();
+  assert.equal(await heldCode(running), 0);
+  assert.doesNotMatch(errors.join(''), /failed|unconfirmed/);
+  assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the provider is not asked to remove it twice');
+});
+
+test('one signal ends expose after the route was closed elsewhere', async () => {
+  const view = { handle: { kind: 'attached', id: 'fixture', generation: 1 } };
+  const home = world.root;
+  const query = fixtures.valid.find(item => item.shape === 'Query').value;
+  const queryFile = await privateFile(join(home, 'signal-query.json'), { ...query, home });
+  const approvalFile = await privateFile(join(home, 'signal-approval.json'), {
+    kind: 'route', candidateToken: 'fixture', disclosureRevision: 'fixture', consentFactsDigest: 'fixture',
+  });
+  const errors = [], closes = [];
+  let held;
+  const holding = new Promise(resolve => { held = resolve; });
+  const api = {
+    expose: async () => view,
+    // The watch look is still running when the signal arrives.
+    closeRoute: async request => { closes.push(request); return { ...view, cleanup: { state: 'confirmed' } }; },
+    watchRoutes: async function* ({ signal }) {
+      yield { type: 'snapshot', route: { ...view, state: 'usable' } };
+      held();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    },
+  };
+  const running = routeMain(['expose', '--query-file', queryFile, '--approval-file', approvalFile, '--json'], {
+    api, stdin: new PassThrough(), stdout: { write() {} }, stderr: { write: line => errors.push(line) },
+  });
+  await holding;
+  process.emit('SIGINT');
+  assert.equal(await heldCode(running), 0, 'one signal is enough');
+  assert.equal(closes.length, 1);
+});
+
+test('a route that cannot be found is not reported as closed elsewhere', async () => {
+  const view = { handle: { kind: 'attached', id: 'fixture', generation: 1 } };
+  const home = world.root, errors = [];
+  const query = fixtures.valid.find(item => item.shape === 'Query').value;
+  const queryFile = await privateFile(join(home, 'missing-query.json'), { ...query, home });
+  const approvalFile = await privateFile(join(home, 'missing-approval.json'), {
+    kind: 'route', candidateToken: 'fixture', disclosureRevision: 'fixture', consentFactsDigest: 'fixture',
+  });
+  const api = {
+    expose: async () => view,
+    watchRoutes: async function* () { yield { type: 'terminal', route: { ...view, state: 'released', cleanup: { state: 'confirmed' } } }; },
+    closeRoute: async () => { throw Object.assign(new Error('No such route'), { code: 'route_not_found' }); },
+  };
+  const code = await heldCode(routeMain(['expose', '--query-file', queryFile, '--approval-file', approvalFile, '--json'], {
+    api, stdin: new PassThrough(), stdout: { write() {} }, stderr: { write: line => errors.push(line) },
+  }));
+  assert.equal(code, 3);
+  assert.match(errors.join(''), /Closing the route failed: route_not_found/);
+  assert.doesNotMatch(errors.join(''), /closed elsewhere/);
+});
+
+test('a failed route check does not end expose; only a released route does', async () => {
+  const view = { handle: { kind: 'attached', id: 'fixture', generation: 1 } };
+  const home = world.root;
+  const query = fixtures.valid.find(item => item.shape === 'Query').value;
+  const queryFile = await privateFile(join(home, 'failed-check-query.json'), { ...query, home });
+  const approvalFile = await privateFile(join(home, 'failed-check-approval.json'), {
+    kind: 'route', candidateToken: 'fixture', disclosureRevision: 'fixture', consentFactsDigest: 'fixture',
+  });
+  const lines = [], errors = [], closes = [];
+  let looks = 0, doubted;
+  const inDoubt = new Promise(resolve => { doubted = resolve; });
+  const api = {
+    expose: async () => view,
+    routeStatus: async () => ({ ...view, state: 'usable' }),
+    closeRoute: async request => { closes.push(request); return { ...view, cleanup: { state: 'confirmed' } }; },
+    watchRoutes: async function* ({ signal }) {
+      looks += 1;
+      if (looks === 1) throw Object.assign(new Error('the check got no answer'), { code: 'provider_unavailable' });
+      yield { type: 'snapshot', route: { ...view, state: 'unknown', verification: { status: 'unverified', failure: { reason: 'no-answer' } } } };
+      doubted();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    },
+  };
+  const stdin = new PassThrough();
+  const running = routeMain(['expose', '--query-file', queryFile, '--approval-file', approvalFile, '--json'], {
+    api, stdin, stdout: { write: line => lines.push(line) }, stderr: { write: line => errors.push(line) },
+  });
+  await inDoubt;
+  assert.equal(await Promise.race([running.then(() => 'ended'), Promise.resolve('held')]), 'held',
+    'a failed check and a route in doubt keep the command holding');
+  stdin.end();
+  assert.equal(await heldCode(running), 0);
+  assert.deepEqual(closes, [{ home, handle: view.handle, mode: 'remove' }], 'stdin ending still closes the route once');
+  assert.doesNotMatch(errors.join(''), /closed elsewhere/);
+});
+
 test('red: expose without an approval file cannot publish, whatever else is passed', async t => {
   const w = await fakeRegistry(world, t);
   const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
