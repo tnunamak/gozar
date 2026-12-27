@@ -13,6 +13,7 @@ import { scratch } from './route-schema-check.mjs';
 
 const controllerModule = fileURLToPath(new URL('./throw-after-start-controller.mjs', import.meta.url));
 const count = (w, at) => w.events.filter(event => event.at === at).length;
+const handles = (w, at) => w.events.filter(event => event.at === at).map(event => event.handle);
 
 async function cutWorld(t, providerId) {
   const refusal = { on: false };
@@ -32,12 +33,13 @@ for (const providerId of ['localhost-run', 'tailscale-funnel']) {
     await cutPort(w, w.target.split(':')[1]);
     const failure = await w.expose(await w.approvedRequest()).then(() => null, error => error);
     assert.ok(failure, 'the cut session must fail');
+    const [siblingHandle, cutHandle] = handles(w, 'allocate');
     assert.equal(count(w, 'allocate'), 2, 'the cut session did create its owned effect');
-    assert.equal(count(w, 'remove'), 1, 'that effect was removed exactly once');
+    assert.deepEqual(handles(w, 'remove'), [cutHandle], `that effect was removed exactly once, and the sibling (${siblingHandle}) was not removed`);
     assert.equal(w.ownedNow(), 1, 'only the sibling remains');
     assert.equal(failure.route?.cleanup?.state, 'confirmed', 'removal came from the carried receipt, so cleanup is confirmed');
     assert.equal((await w.host.close(w.api, sibling.handle)).cleanup.state, 'confirmed', 'the untouched sibling still closes on its own handle');
-    assert.equal(count(w, 'remove'), 2);
+    assert.deepEqual(handles(w, 'remove'), [cutHandle, siblingHandle]);
   });
 }
 
