@@ -66,6 +66,7 @@ import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_LAST_RESORT, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
+import { proofAdvice } from './proof-failure.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
 async function systemBoot() {
@@ -2026,7 +2027,7 @@ export class ManagedRun {
     try { view = await (kind === 'durable' ? this.api.ensureRoute(request) : this.api.expose({ ...request, wait: 'verified' })); }
     catch (error) {
       const normalized = normalizeError(error);
-      if (normalized.code === 'verification_failed') normalized.message += ' For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.';
+      if (normalized.code === 'verification_failed') normalized.message += ' ' + proofAdvice(normalized.route?.verification?.failure);
       if (CONSENT_REFUSALS.includes(normalized.code)) {
         // The current SDK authority refused the grant before any effect: observe and ask again.
         await this.save(content => content.run.operationId === operationId && !content.run.handle
@@ -2039,7 +2040,7 @@ export class ManagedRun {
       throw normalized;
     }
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
-      const refused = gozarError('provider_unavailable', 'The route was allocated but its publication was not verified. For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.');
+      const refused = gozarError('provider_unavailable', 'The route was allocated but its publication was not verified. ' + proofAdvice(view?.verification?.failure));
       if (view) refused.route = view;
       await this.retainFailedAllocation(refused, operationId);
       throw refused;
