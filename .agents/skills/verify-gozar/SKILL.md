@@ -12,7 +12,7 @@ bash scripts/build-wasm.sh
 node .agents/skills/verify-gozar/scripts/verify.mjs all --evidence-dir artifacts/verify-gozar
 ```
 
-The script packs this checkout and installs the package into a new folder, so it also finds a file that is missing from the package. To check a package that is already built, name it: `GOZAR_PACKAGE=path/to/package.tgz`.
+The script packs this checkout and installs the package into a new folder, so it also finds a file that is missing from the package. To check a package that is already built, name it: `GOZAR_PACKAGE=path/to/package.tgz`. The result is then about that package, not about this checkout.
 
 Each journey has its own home folder, Gozar state, app and ports, and an environment without your settings. No account, tunnel, tailnet or public address is used, and your own routes aren't read or changed.
 
@@ -40,6 +40,6 @@ The address is on this computer. Tailscale, localhost.run, tunnl.gg, ngrok, Clou
 
 ## Evidence & cleanup
 
-Each run writes the arguments, exit code and output of every command into a new folder below the evidence folder. One-time approval tokens are left out. The script closes its own apps and routes and deletes its own scratch folder. The evidence stays.
+Each run writes the arguments, exit code and output of every command into a new folder below the evidence folder. One-time approval tokens are left out. The script closes its own apps and routes and deletes its own scratch folder. When a process of the run is still there after 30 seconds, it says so, exits with 1 and leaves the folder. The evidence stays.
 
 When a user journey changes, change its feature file and its claims in the same commit, and break the journey once to see the claim fail.

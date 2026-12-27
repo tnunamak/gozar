@@ -20,8 +20,12 @@ function claim(name, passed, expected, seen) {
 
 // One fresh installation of the package, used by every journey of this run.
 function install(folder) {
+  // npm works with a home, settings and cache of this run, not with the person's own.
+  const home = path.join(folder, 'npm-home');
+  fs.mkdirSync(home);
+  const env = { HOME: home, npm_config_cache: path.join(home, 'cache'), PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: home, LANG: 'C.UTF-8' };
   const quiet = (command, args, cwd) => {
-    const out = spawnSync(command, args, { cwd, encoding: 'utf8' });
+    const out = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: 180_000 });
     if (out.status !== 0) throw new Blocked(`${command} ${args.join(' ')} failed: ${out.error?.message ?? out.stderr.slice(-600)}`);
     return out.stdout;
   };
@@ -88,14 +92,25 @@ class Run {
     }));
     return { port, answers: async () => await ask(`http://127.0.0.1:${port}/own`) === `${name} GET /own ` };
   }
-  running() {
-    return spawnSync('ps', ['-Ao', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n').filter(line => line.includes(this.home) && !line.includes('verify.mjs'));
+  // Processes that name this run's own folder. They are only looked at, never stopped.
+  async running() {
+    let left;
+    for (let wait = 0; wait < 60; wait++) {
+      left = spawnSync('ps', ['-Ao', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n').filter(line => line.includes(this.home) && !line.includes('verify.mjs'));
+      if (!left.length) break;
+      await sleep(500);
+    }
+    return left;
   }
-  async end() { for (const close of this.closers.reverse()) await close(); }
+  async end() { for (const close of this.closers.reverse()) await close(); return this.running(); }
 }
 
+// The text of a good reply. An error page is not an answer, whatever it says.
 const ask = async (url, options = {}) => {
-  try { return await (await fetch(url, { ...options, headers: { connection: 'close' }, signal: AbortSignal.timeout(5000) })).text(); }
+  try {
+    const reply = await fetch(url, { ...options, headers: { connection: 'close' }, signal: AbortSignal.timeout(5000) }), text = await reply.text();
+    return reply.status === 200 ? text : { failed: `HTTP ${reply.status}`, text };
+  }
   catch (error) { return { failed: error.cause?.code ?? error.name }; }
 };
 const closed = reply => reply?.failed === 'ECONNREFUSED';
@@ -121,28 +136,31 @@ async function route(run, app) {
   // An attached route lives as long as the command that opened it.
   const hold = async approvalFile => {
     const out = run.start(['expose', '--query-file', query, '--approval-file', approvalFile, ...flags]);
-    run.closers.push(async () => { out.child.stdin.end(); await Promise.race([out.ended, sleep(20_000)]); });
+    // After a `close` from another command this one doesn't end by itself, so it is stopped here.
+    run.closers.push(async () => { out.child.stdin.end(); await Promise.race([out.ended, sleep(10_000)]); out.child.kill('SIGKILL'); await out.ended; });
     for (let wait = 0; wait < 300 && out.code === undefined && !out.stdout.includes('\n'); wait++) await sleep(100);
     try { out.view = JSON.parse(out.stdout); } catch { out.view = null; }
     if (out.view?.handle) out.handle = run.file('handle.json', out.view.handle);
     return out;
   };
-  return { flags, listed, choose, open, hold };
+  // The provider notes each address that it opens. An address that was opened and closed again is seen here too.
+  const opened = () => { try { return fs.readFileSync(path.join(registry.root, 'providers/this-computer/events.jsonl'), 'utf8').split('\n').filter(line => line.includes('"start"')).length; } catch (error) { if (error.code === 'ENOENT') return 0; throw error; } };
+  return { flags, listed, choose, open, hold, opened };
 }
 
 const journeys = {
   async 'share-and-stop'(run) {
     const app = await run.app('my-app'), way = await route(run, app), name = 'share-and-stop';
     const { catalog, choice, approval } = await way.choose();
-    claim(`${name}/shows-the-choice`, catalog.code === 0 && choice?.eligible && choice.display.label === 'This computer only' && !!choice.disclosure.text && (await way.listed()).length === 0,
-      'one possible route with its disclosure, and none opened', `exit ${catalog.code}, ${catalog.stdout || catalog.stderr}`);
+    claim(`${name}/shows-the-choice`, catalog.code === 0 && choice?.eligible && choice.display.label === 'This computer only' && !!choice.disclosure.text && choice.consent.scope.query.target === `127.0.0.1:${app.port}` && way.opened() === 0 && (await way.listed()).length === 0,
+      "one possible route to the person's app with its disclosure, and none opened", `exit ${catalog.code}, ${catalog.stdout || catalog.stderr}`);
     const invented = await way.open(run.file('invented.json', { ...approval, candidateToken: randomBytes(32).toString('hex') }));
-    claim(`${name}/needs-your-approval`, invented.code === 3 && (await way.listed()).length === 0, 'exit 3 and no route', `exit ${invented.code}, ${invented.stdout}`);
+    claim(`${name}/needs-your-approval`, invented.code === 3 && way.opened() === 0 && (await way.listed()).length === 0, 'exit 3 and no address opened', `exit ${invented.code}, ${way.opened()} opened, ${invented.stdout}`);
     const readable = await way.open(run.file('readable.json', approval, 0o644));
-    claim(`${name}/keeps-the-approval-private`, readable.code !== 0 && (await way.listed()).length === 0, 'a refusal of an approval file that others can read', `exit ${readable.code}, ${readable.stdout}`);
+    claim(`${name}/keeps-the-approval-private`, readable.code === 1 && /mode 0600/.test(readable.stdout + readable.stderr) && way.opened() === 0 && (await way.listed()).length === 0, 'a refusal of an approval file that others can read', `exit ${readable.code}, ${way.opened()} opened, ${readable.stdout}`);
 
     const file = run.file('approval.json', approval), held = await way.hold(file), address = held.view?.published;
-    claim(`${name}/gives-an-address`, !!address && held.view.verification.status === 'verified' && new URL(address).port !== String(app.port), 'a checked address of its own', held.stdout || held.stderr);
+    claim(`${name}/gives-an-address`, !!address && held.view.verification.status === 'verified' && way.opened() === 1 && new URL(address).port !== String(app.port), 'a checked address of its own, opened once', held.stdout || held.stderr);
     const reply = await ask(`${address}/notes?a=1`, { method: 'POST', body: 'hello' });
     claim(`${name}/reaches-the-app`, reply === 'my-app POST /notes?a=1 hello', "the app's own reply", JSON.stringify(reply));
     const routes = await way.listed();
@@ -153,13 +171,13 @@ const journeys = {
     const again = await run.call('close', '--handle-file', held.handle, ...way.flags);
     claim(`${name}/stop-twice`, again.code === 0 && again.json.cleanup.state === 'confirmed', 'the same answer', `exit ${again.code}, ${again.stdout}`);
     const reused = await way.open(file);
-    claim(`${name}/approval-counts-once`, reused.code === 3 && closed(await ask(address)), 'exit 3 for a used approval', `exit ${reused.code}, ${reused.stdout}`);
+    claim(`${name}/approval-counts-once`, reused.code === 3 && way.opened() === 1 && closed(await ask(address)), 'exit 3 for a used approval, and no second address', `exit ${reused.code}, ${way.opened()} opened, ${reused.stdout}`);
   },
 
   async 'owner-gone'(run) {
     const app = await run.app('my-app'), way = await route(run, app), name = 'owner-gone';
     const { approval } = await way.choose(), held = await way.hold(run.file('approval.json', approval)), address = held.view?.published;
-    claim(`${name}/open`, typeof await ask(`${address}/`) === 'string', 'an open address', held.stdout || held.stderr);
+    claim(`${name}/open`, await ask(`${address}/`) === 'my-app GET / ', 'the app at an open address', held.stdout || held.stderr);
     const killed = Date.now();
     held.child.kill('SIGKILL');
     let reply;
@@ -169,8 +187,7 @@ const journeys = {
     claim(`${name}/no-longer-offered`, status.code === 0 && status.json.published === null, 'no published address', `exit ${status.code}, ${status.json?.published}`);
     const stop = await run.call('close', '--handle-file', held.handle, ...way.flags);
     claim(`${name}/cleanup-can-be-finished`, stop.code === 0 && stop.json.cleanup.state === 'confirmed', 'confirmed cleanup', `exit ${stop.code}, ${stop.stdout}`);
-    let left;
-    for (let wait = 0; wait < 40 && (left = run.running()).length; wait++) await sleep(250);
+    const left = await run.running();
     claim(`${name}/nothing-keeps-running`, left.length === 0, 'no process of this route', left.join('\n'));
     claim(`${name}/leaves-the-app-alone`, await app.answers(), 'the app still answers at its own port', 'no answer');
   },
@@ -184,24 +201,34 @@ const journeys = {
     if (made.status !== 0) throw new Blocked(`openssl could not make a test certificate: ${made.error?.message ?? made.stderr.slice(-300)}`);
     const ca = fs.readFileSync(cert);
     let behind = mine.port;
-    const port = await run.listen(https.createServer({ key: fs.readFileSync(key), cert: ca }, (request, response) => {
-      request.pipe(http.request({ host: '127.0.0.1', port: behind, path: request.url, method: request.method, headers: request.headers }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); }));
+    const proxy = target => run.listen(https.createServer({ key: fs.readFileSync(key), cert: ca }, (request, response) => {
+      const onward = http.request({ host: '127.0.0.1', port: target(), path: request.url, method: request.method, headers: request.headers, timeout: 5000 }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); });
+      onward.on('timeout', () => onward.destroy()).on('error', () => response.headersSent ? response.destroy() : response.writeHead(502).end());
+      request.pipe(onward);
     }));
+    const port = await proxy(() => behind), otherPort = await proxy(() => other.port);
     run.env.NODE_EXTRA_CA_CERTS = cert;
-    const origin = `https://localhost:${port}`, visit = () => new Promise(resolve => https.get(`${origin}/page`, { ca, agent: false }, async reply => { let text = ''; for await (const chunk of reply) text += chunk; resolve(text); }).on('error', error => resolve(error.code)));
-    const status = async () => { const out = await run.call('service', 'status', '--origin', origin, '--json'); return { out, verified: /"status":\s*"verified"/.test(out.stdout), failed: /"status":\s*"failed"/.test(out.stdout) }; };
+    const origin = `https://localhost:${port}`, second = `https://localhost:${otherPort}`;
+    const visit = () => new Promise(resolve => https.get(`${origin}/page`, { ca, agent: false, timeout: 5000 }, async reply => { let text = ''; for await (const chunk of reply) text += chunk; resolve(`${reply.statusCode} ${text}`); }).on('timeout', function () { this.destroy(); }).on('error', error => resolve(error.code)));
+    // The answer must be about this address and this app, not about another saved one.
+    const status = async () => {
+      const out = await run.call('service', 'status', '--origin', origin, '--json'), rows = out.json?.routes ?? [];
+      return { out, code: out.code, state: rows.length === 1 && rows[0].origin === origin && rows[0].target === `127.0.0.1:${mine.port}` ? rows[0].verification.status : 'not this address' };
+    };
+    const beside = await run.call('service', 'add', '--origin', second, '--target', `127.0.0.1:${other.port}`, '--json');
+    if (beside.code !== 0) throw new Failed(`the second address could not be saved: ${beside.stdout || beside.stderr}`);
     const added = await run.call('service', 'add', '--origin', origin, '--target', `127.0.0.1:${mine.port}`, '--json'), first = await status();
-    claim(`${name}/checks-your-address`, added.code === 0 && first.verified && !first.failed, 'a verified address', `exit ${added.code}, ${first.out.stdout || added.stderr}`);
+    claim(`${name}/checks-your-address`, added.code === 0 && first.code === 0 && first.state === 'verified', 'a verified address', `exit ${added.code}, ${first.out.stdout || added.stderr}`);
     behind = other.port;
     const wrong = await status();
-    claim(`${name}/notices-another-service`, wrong.failed && !wrong.verified, 'a failed check: the address now leads to another service', wrong.out.stdout);
+    claim(`${name}/notices-another-service`, wrong.code === 1 && wrong.state === 'failed', 'a failed check: the address now leads to another service', wrong.out.stdout);
     behind = mine.port;
     const back = await status();
-    claim(`${name}/notices-it-is-back`, back.verified && !back.failed, 'a verified address', back.out.stdout);
+    claim(`${name}/notices-it-is-back`, back.code === 0 && back.state === 'verified', 'a verified address', back.out.stdout);
     const removed = await run.call('service', 'remove', '--origin', origin, '--json'), list = await run.call('service', 'status', '--json');
-    claim(`${name}/forgets-it`, removed.code === 0 && list.code === 0 && !list.stdout.includes(origin), 'no record of the address', `exit ${removed.code}, ${list.stdout}`);
+    claim(`${name}/forgets-it`, removed.code === 0 && list.code === 0 && list.json.routes.length === 1 && list.json.routes[0].origin === second, 'no record of this address, and the other one still saved', `exit ${removed.code}, ${list.stdout}`);
     const page = await visit();
-    claim(`${name}/leaves-your-service-alone`, page === 'mine GET /page ', 'the page is still served', page);
+    claim(`${name}/leaves-your-service-alone`, page === '200 mine GET /page ', 'the page is still served', page);
   },
 };
 
@@ -213,7 +240,7 @@ if (!wanted || wanted.startsWith('-') || (wanted !== 'all' && !journeys[wanted])
 fs.mkdirSync(path.resolve(at < 0 ? 'artifacts/verify-gozar' : args[at + 1]), { recursive: true });
 const evidence = fs.mkdtempSync(path.join(path.resolve(at < 0 ? 'artifacts/verify-gozar' : args[at + 1]), 'run-'));
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-gozar-'));
-let result = 0;
+let result = 0, keep = false;
 try {
   const folder = path.join(scratch, 'installed');
   fs.mkdirSync(folder);
@@ -227,11 +254,14 @@ try {
     try { await journeys[name](run); } catch (error) {
       result = 1;
       if (!(error instanceof Failed)) console.log(`${error instanceof Blocked ? 'BLOCKED' : 'FAIL'} ${name}: ${error.message}`);
-    } finally { await run.end(); }
+    } finally {
+      const left = await run.end();
+      if (left.length) { result = 1; keep = true; console.log(`BLOCKED ${name}: these processes of the run are still there, so its folder stays: ${left.join('; ')}`); }
+    }
   }));
 } catch (error) {
   result = 1;
   console.log(`BLOCKED ${error.message}`);
-} finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+} finally { if (!keep) fs.rmSync(scratch, { recursive: true, force: true }); }
 console.log(`Evidence: ${path.relative(process.cwd(), evidence)}`);
 process.exit(result);

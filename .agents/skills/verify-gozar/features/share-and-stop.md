@@ -30,4 +30,6 @@ The route comes from an added provider (`--registry-file`), which the package's 
 ## Gotchas
 
 - `expose` holds an attached route while it runs. Its answer is the first line of its output; don't wait for its end.
+- "Opens nothing" is read from the provider's own notes, so an address that was opened and closed again is noticed too.
 - After a stop, look at the address itself. The answer of `close` alone doesn't prove that the address is gone.
+- After a `close` from another command, `expose` itself doesn't end yet. The script stops its own one, and no claim covers this.
