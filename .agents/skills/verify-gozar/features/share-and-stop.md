@@ -11,6 +11,7 @@ A person has an app on their computer and wants an address for it. Gozar shows t
 - `reaches-the-app`: method, path, query and body arrive at the app, and its own reply comes back.
 - `lists-it`: `routes` shows this address and no other.
 - `stops`: `close` confirms the cleanup, and the address refuses connections.
+- `gives-the-prompt-back`: `expose`, still open in the first terminal, ends with 0 after a `close` from another one.
 - `leaves-the-app-alone`: the app still answers at its own port.
 - `stop-twice`: a second `close` gives the same answer.
 - `approval-counts-once`: the used approval opens nothing again.
@@ -32,4 +33,3 @@ The route comes from an added provider (`--registry-file`), which the package's 
 - `expose` holds an attached route while it runs. Its answer is the first line of its output; don't wait for its end.
 - "Opens nothing" is read from the provider's own notes, so an address that was opened and closed again is noticed too.
 - After a stop, look at the address itself. The answer of `close` alone doesn't prove that the address is gone.
-- After a `close` from another command, `expose` itself doesn't end yet. The script stops its own one, and no claim covers this.

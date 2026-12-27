@@ -138,7 +138,7 @@ async function route(run, app) {
   // An attached route lives as long as the command that opened it.
   const hold = async approvalFile => {
     const out = run.start(['expose', '--query-file', query, '--approval-file', approvalFile, ...flags]);
-    // After a `close` from another command this one doesn't end by itself, so it is stopped here.
+    // It is stopped here if the journey ends before the route does.
     run.closers.push(async () => { out.child.stdin.end(); await Promise.race([out.ended, sleep(10_000)]); out.child.kill('SIGKILL'); await out.ended; });
     for (let wait = 0; wait < 300 && out.code === undefined && !out.stdout.includes('\n'); wait++) await sleep(100);
     try { out.view = JSON.parse(out.stdout); } catch { out.view = null; }
@@ -169,6 +169,8 @@ const journeys = {
     claim(`${name}/lists-it`, routes.length === 1 && routes[0].published === address, address, JSON.stringify(routes.map(item => item.published)));
     const stop = await run.call('close', '--handle-file', held.handle, ...way.flags), after = await ask(address);
     claim(`${name}/stops`, stop.code === 0 && stop.json.cleanup.state === 'confirmed' && closed(after), 'confirmed cleanup and a closed address', `exit ${stop.code}, ${stop.json?.cleanup?.state}, ${JSON.stringify(after)}`);
+    await Promise.race([held.ended, sleep(15_000)]);
+    claim(`${name}/gives-the-prompt-back`, held.code === 0, 'the command that opened the address ends with 0', held.code === undefined ? 'it still runs' : `exit ${held.code}, ${held.stderr}`);
     claim(`${name}/leaves-the-app-alone`, await app.answers(), 'the app still answers at its own port', 'no answer');
     const again = await run.call('close', '--handle-file', held.handle, ...way.flags);
     claim(`${name}/stop-twice`, again.code === 0 && again.json.cleanup.state === 'confirmed', 'the same answer', `exit ${again.code}, ${again.stdout}`);

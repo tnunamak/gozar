@@ -22,5 +22,5 @@ node .agents/skills/verify-gozar/scripts/verify.mjs several-at-once --evidence-d
 
 ## Gotchas
 
-- `gozar expose` doesn't come back to the prompt after it opened an address for a limited time, and a stop after it was killed can't be confirmed. That is a fault of today's version, and no claim covers it. The journey keeps the command open.
+- `gozar expose` doesn't come back to the prompt when the address has a time limit (`usage.kind` is `session`), also not after a stop from another terminal. A stop after that command was killed can't be confirmed. Both are faults of 0.9.0, and no claim covers them. The journey keeps the command open.
 - The example gets a terminal from `script`. Without one it refuses to run.
