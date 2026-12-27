@@ -22,6 +22,11 @@ export interface Adapter {
    * a session starts. It rejects with `setup_required` (and starts nothing) when a choice is missing, changed or no longer valid.
    */
   hostChoices?(ctx: ReadContext): Promise<{ bindAddresses: string[]; firewallApproved: boolean }>;
+  /**
+   * Optional. The process that carried a published session ended with this exit code (null after a signal). True only when the
+   * evidence says that a person ended the address: `forward` then asks before it opens one again. Read-only, a few seconds at most.
+   */
+  endedByHand?(ctx: ReadContext, exit: { exitCode: number | null }): Promise<boolean>;
   properties(facts: unknown): Properties;
   setupActions(facts: unknown): Action[];
   configurationActions?(): Action[];

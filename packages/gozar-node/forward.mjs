@@ -1024,7 +1024,11 @@ export class ManagedRun {
     return this.track((async () => {
       const remove = extra => this.api.closeRoute({ home: this.home, handle, mode: 'remove', ...extra });
       try {
-        if (handle.kind !== 'durable') return await remove();
+        if (handle.kind !== 'durable') {
+          const removed = await remove();
+          if (removed?.reason === 'ended-outside') await this.endApproval();
+          return removed;
+        }
         try { return await remove({ keepIfEnded: true }); }
         catch (error) {
           if (error?.reason !== 'ended-outside') throw error;

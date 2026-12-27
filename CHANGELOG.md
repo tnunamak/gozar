@@ -7,6 +7,8 @@
 - **A lock wait keeps its limit when the computer's clock is set back.** Before, an app that waited for its turn could wait longer than the limit that it asked for.
 - **A wrong answer at the public address is told although your app's own port refuses.** Before, the refused port hid it for up to 15 seconds, and `routeStatus` kept the address up although another program answered there.
 - **A good check of a lasting address counts for 15 seconds at most**, also when the computer's clock is set back or the computer sleeps in between.
+- **A temporary public Tailscale address that somebody closes stays closed.** This holds for `tailscale funnel reset`, `tailscale serve reset` and Ctrl-C at its program. Before, `forward` opened it to the internet again without a question. Now it asks first. After a crash or a restart of Tailscale, the address still comes back by itself.
+- New for apps: the view of a removed session, from `routeStatus` and `closeRoute`, carries `reason: 'ended-outside'` in that case. An app that opens sessions itself asks the person before it opens the next one. For `@tnunamak/gozar/testing`: a `spawn` / `read` answer without an `exitCode` now means that a signal ended the process, not that it ended with 0.
 
 ## 0.8.0
 

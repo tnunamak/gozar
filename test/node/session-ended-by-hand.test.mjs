@@ -1,0 +1,98 @@
+// A temporary Tailscale address ends with its program. When a person closed it with Tailscale's own command, an app must not open it to
+// the internet again without a question; after an outage it comes back by itself. The stand-in program ends the way Tailscale 1.106.6 does.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { createForward } from '../../packages/gozar-node/forward.mjs';
+import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
+import { providerWorld } from './session-provider-fixtures.mjs';
+
+const run = promisify(execFile);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(check, what, ms = 40_000) {
+  for (const end = Date.now() + ms; Date.now() < end; await wait(50)) { const value = await check(); if (value) return value; }
+  assert.fail(`timed out: ${what}`);
+}
+const answerOf = step => ({ stepId: step.id, stepRevision: step.revision, generation: step.generation, approve: true });
+const programOf = w => [...w.owned.values()].at(-1).child;
+const command = (w, ...args) => run(join(w.fake.bin, 'tailscale'), args);
+
+const ENDINGS = {
+  '`tailscale funnel reset`': { end: w => command(w, 'funnel', 'reset'), byHand: true },
+  'Ctrl-C at its program': { end: async w => programOf(w).kill('SIGINT'), byHand: true },
+  'Tailscale that stops': { byHand: false, end: async w => {
+    await w.fake.update(state => { state.status = { ...state.status, BackendState: 'Stopped' }; });
+    programOf(w).kill('SIGINT');
+  } },
+  'Tailscale that crashes': { end: async w => programOf(w).kill('SIGUSR2'), byHand: false },
+  'a signal to its program': { end: async w => programOf(w).kill('SIGTERM'), byHand: false },
+};
+
+for (const [name, { end, byHand }] of Object.entries(ENDINGS)) {
+  test(`tailscale-funnel: an address ended by ${name} ${byHand ? 'says' : "doesn't say"} that somebody ended it outside Gozar`, async t => {
+    const w = await providerWorld(t, 'tailscale-funnel');
+    const route = await w.expose(await w.approvedRequest());
+    assert.equal(route.reason, undefined);
+    await end(w);
+    const view = await until(async () => {
+      const seen = await w.api.routeStatus({ home: w.home, handle: route.handle }).catch(() => null);
+      // While Tailscale is away, the removal can't be confirmed yet.
+      return ['confirmed', 'unconfirmed'].includes(seen?.cleanup.state) && seen;
+    }, 'the ended address was removed, or its removal is owed');
+    assert.equal(view.published, null);
+    assert.equal(view.reason, byHand ? 'ended-outside' : undefined);
+    await w.fake.update(state => { state.status = { ...state.status, BackendState: 'Running' }; });
+    const closed = await w.host.close(w.api, route.handle);
+    assert.equal(closed.cleanup.state, 'confirmed');
+    assert.equal(closed.reason, byHand ? 'ended-outside' : undefined, 'whoever removes the route learns it too');
+  });
+}
+
+test('tailscale-private: a private address that somebody closed gives no reason, because it may come back by itself', async t => {
+  const w = await providerWorld(t, 'tailscale-private');
+  const route = await w.expose(await w.approvedRequest());
+  await command(w, 'serve', 'reset');
+  const view = await until(async () => {
+    const seen = await w.api.routeStatus({ home: w.home, handle: route.handle }).catch(() => null);
+    return seen?.state === 'released' && seen;
+  }, 'the ended address is removed');
+  assert.equal(view.reason, undefined);
+});
+
+/** The fixture host proves only addresses that it acknowledged; here the app is `forward`, which asks for each new one. */
+async function forwarded(t) {
+  const w = await providerWorld(t, 'tailscale-funnel', { acknowledge: request => {
+    w.host.approvesChallengeAuthority = () => true;
+    return { acknowledged: true, origin: request.origin, handle: { id: request.handle.id, generation: request.handle.generation }, attemptId: request.attemptId };
+  } });
+  const start = () => createForward(w.api, { home: w.home, reconnect: { attempts: 5, baseMs: 20, capMs: 100 } })
+    .start({ app: 'faravan', port: Number(w.target.split(':')[1]), owner: w.owner, way: 'tailscale-funnel:session', policy: { lifetime: 'session' } });
+  const route = start();
+  t.after(() => route.stop().catch(() => {}));
+  const asked = await until(() => ['needs-you', 'off'].includes(route.snapshot().status) && route.snapshot(), 'the first question');
+  assert.equal(asked.status, 'needs-you', JSON.stringify(asked.error));
+  await route.answer(answerOf(asked.step));
+  await until(() => route.snapshot().status === 'on', 'the address is on');
+  const opened = () => w.events.filter(event => event.at === 'allocate').length;
+  assert.equal(opened(), 1);
+  return { w, route, opened };
+}
+
+test('forward asks before it opens a public address again that somebody closed with Tailscale\'s own command', async t => {
+  const { w, route, opened } = await forwarded(t);
+  await command(w, 'funnel', 'reset');
+  const asked = await until(() => { const now = route.snapshot(); assert.ok(opened() === 1, 'nothing opens without an answer'); return now.status === 'needs-you' && now; }, 'the question');
+  assert.equal(asked.step.reason, 'approval-ended');
+  assert.ok((await openForwardState({ home: w.home, app: 'faravan' }).read()).approval.endedAt, 'the next start asks too');
+  await route.answer(answerOf(asked.step));
+  await until(() => route.snapshot().status === 'on', 'on again after the answer');
+  assert.equal(opened(), 2);
+});
+
+test('forward opens the address again by itself after a crash of Tailscale', async t => {
+  const { w, route, opened } = await forwarded(t);
+  programOf(w).kill('SIGUSR2');
+  await until(() => opened() === 2 && route.snapshot().status === 'on', 'on again without a question');
+});

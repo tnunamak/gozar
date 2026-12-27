@@ -21,7 +21,7 @@
     "providers/ngrok-tcp-passthrough/index.mjs": "b0f209b0c9a48bbfba65aa03af7766d0b216c6f8cc227c5194806400d047969d",
     "providers/ngrok-tls-passthrough/index.mjs": "d23bfb0d0eea63214b7ee10a1be65b51309d97c07d09d9548d0fc55b754712ff",
     "providers/own-address/index.mjs": "00fc1ebf93533247598a60d077e1b170d75aac95ae997da4f00b8689210ed9c6",
-    "providers/tailscale-funnel/index.mjs": "7442ffb6262f19d8180418827f7a31b0d3a1185594d423c0629333b9a9abfeb2",
+    "providers/tailscale-funnel/index.mjs": "cc84eccd41b10ef641082c607ba025227a43ae85e6827735e7bb825f80856a9d",
     "providers/tailscale-private/index.mjs": "30cd0e86bac655f9fc9b1dbb0f51e857a687645d5c5832de3a09834177997bbf",
     "providers/tailscale-private/setup.mjs": "40c251c96a282e9f07d6c5ec4304a42491adc0291193c56f374a45830d0060e6",
     "providers/tunnl-gg/index.mjs": "b14d5c98a13db45941ce24c00d1ca55e8d8157868d26fedf860c20cc64959670",

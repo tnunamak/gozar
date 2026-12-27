@@ -14,7 +14,7 @@ export function fixtureSpawn(dispatchEffect){
    if(stopped){child.kill('SIGTERM');throw new Error('Fixture process completed after cancellation');}
    child.emit('spawn');setImmediate(()=>{child.stdout.write(result.stdout);child.stderr.write(result.stderr);if(result.exitCode!==null)close(result.exitCode);});
    if(result.exitCode!==null)return;
-   let checking=false;poll=setInterval(async()=>{if(checking||closed)return;checking=true;try{const observed=await dispatchEffect({kind:'spawn',operation:'read',input:{handle}});if(observed?.present===false)close(observed.exitCode??0);else if(observed?.present!==true)throw new Error('Fixture process presence is unknown');}catch{child.emit('error',new Error('Fixture process observation failed'));clearInterval(poll);}finally{checking=false;}},250);poll.unref();
+   let checking=false;poll=setInterval(async()=>{if(checking||closed)return;checking=true;try{const observed=await dispatchEffect({kind:'spawn',operation:'read',input:{handle}});if(observed?.present===false)close(observed.exitCode??null);else if(observed?.present!==true)throw new Error('Fixture process presence is unknown');}catch{child.emit('error',new Error('Fixture process observation failed'));clearInterval(poll);}finally{checking=false;}},250);poll.unref();
   }).catch(()=>{child.emit('error',new Error('The declared fixture process effect failed'));close(null);});
   return child;
  };

@@ -288,7 +288,7 @@ export interface ProofFailure {
   limit: { name: 'request' | 'probe' | 'proof'; ms: number } | null;
 }
 export type RouteView = {
-  /** Present when recorded evidence says the address was ended outside Gozar. A fresh approval clears it. */
+  /** Present when recorded evidence says the address was ended outside Gozar. A fresh approval clears it. A removed session keeps it. */
   reason?:'ended-outside';
   consentFactsDigest?:string|null;
   consentChange?:{oldDigest:string;newDigest:string;nextAction:Action|null;reason:string};
