@@ -29,7 +29,7 @@ import { runSetupOperation, readSetupOperation, cancelSetupOperation } from './s
 import {offeredConfiguration,readConfigurationDraft,clearConfigurationInput} from './embedding-setup.mjs';
 import {withRouteOperation,routeGuidanceScope,listRecordedRoutes,recordOperationView,operationReferenceForRoute,retainedOperationView,recordPendingReferenceCleanup,retryRecordedReferenceCleanup,referenceCleanupDebt} from './route-operations.mjs';
 import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,listCleanupReferences} from './route-operations.mjs';
-import {attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
+import {freeRouteHost,attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
 import {validateSocketDirectory} from './runtime-sockets.mjs';
 import {catalogFactsFor} from './catalog-facts.mjs';
@@ -98,7 +98,7 @@ export function createRouteApi(deps = {}) {
       const review=setupConsentReview({registryId:resolved.registryId,adapter,providerId:adapter.id,configuration,draftId,action,facts:catalogFactsFor(inspection&&inspection.live!==false?inspection:{adapter})});
       return {...safeSetupAction(action),consent:consentSnapshot(review),...(!needsSetupOperation(action)&&{review:{canonicalInput:review.canonicalInput}})};
     } }); };
-  const publicError=cause=>{const normalized=normalizeError(cause),error=gozarError(normalized.code,normalized.message,normalized.nextAction?(needsSetupOperation(normalized.nextAction)?safeSetupAction(normalized.nextAction):structuredClone(normalized.nextAction)):null);if(normalized.route)error.route=structuredClone(normalized.route);if(normalized.reason==='ended-outside')error.reason=normalized.reason;if(cause?.code==='configuration_migration_required'){const migration=publicMigrationDetails(cause.migration);if(migration){error.reason=migration.reason;error.migration=migration;}}return error;};
+  const publicError=cause=>{const normalized=normalizeError(cause),error=gozarError(normalized.code,normalized.message,normalized.nextAction?(needsSetupOperation(normalized.nextAction)?safeSetupAction(normalized.nextAction):structuredClone(normalized.nextAction)):null);if(normalized.route)error.route=structuredClone(normalized.route);if(['ended-outside','other-account'].includes(normalized.reason))error.reason=normalized.reason;if(cause?.code==='configuration_migration_required'){const migration=publicMigrationDetails(cause.migration);if(migration){error.reason=migration.reason;error.migration=migration;}}return error;};
   const guard = async action => { try { return structuredClone(await action()); } catch (error) { throw publicError(error); } };
   const setupDeps=async request=>{
     const context=await shared(request);
@@ -240,9 +240,15 @@ export function createRouteApi(deps = {}) {
     }
     return viewStatus(request,{adapters:await adapters(),...deps.view,...(observe&&observing()?{observe}:{})});
   },request);
-  const routeStatus = async request => observed(request, await statusOf(request, false));
+  const ended = view => view.state === 'released' && view.cleanup.state === 'confirmed' && ['attached','session'].includes(view.handle.kind);
+  const look = async (request, observe) => {
+    const view = await statusOf(request, observe);
+    if (ended(view)) await freeRouteHost(request).catch(() => {}); // A look still answers; closeRoute frees it again and reports a failure.
+    return observed(request, view);
+  };
+  const routeStatus = request => look(request, false);
   // The watch's read (internal, not part of the public API): the same view, observed rather than proven when a host acknowledgment is declared.
-  const observeRoute = request => guard(async () => withRouteGuidance(request, await observed(request, await statusOf(request, true))));
+  const observeRoute = request => guard(async () => withRouteGuidance(request, await look(request, true)));
 
   const api = {
     catalogRoutes: query => guard(()=>verified(async () => (await inventoryHome(query), buildCatalog(query, { ...await shared(query), profileHome: deps.profileHome,
@@ -365,6 +371,7 @@ export function createRouteApi(deps = {}) {
         }
         return recordOperationView({home:request.home,view,reference});
       },request).catch(async error=>{if(error?.route?.handle)await observed(request,error.route).catch(()=>{});throw error;});
+      if(ended(view))await freeRouteHost(request);
       await observed(request,view);
       return withRouteGuidance(request,view,reference);
     }),

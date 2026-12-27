@@ -28,6 +28,9 @@ const stateAction = () => ({ id: 'fix-state-permissions', kind: 'instructions', 
   digest: 'sha256:gozar-fix-state-permissions', instructions: 'Make the invoking user own the Gozar state directory, with no group or world write.',
   disclosure: { revision: 'gozar-local-1', text: 'Gozar changes nothing; you fix the directory yourself.', links: [] } });
 
+/** The debt of a removal that waits for the provider's other account. `forward` shows the same words to the person. */
+export const OTHER_ACCOUNT_REMOVAL = 'The earlier address is not removed yet: its service is signed in to another account on this computer, and the address works again as soon as you switch back. Switch back once; Gozar then finishes the removal. If that does not help, remove the accounts that you no longer use from the service.';
+
 export function normalizeError(error) {
   if (frozen.has(error?.code)) {
     if (error.nextAction === undefined && !Reflect.set(error, 'nextAction', null)) {

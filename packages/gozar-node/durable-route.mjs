@@ -24,7 +24,7 @@ import { defaultHome } from './default-home.mjs';
 import { adoptDisclosureRevision, consentDisclosureRevision } from './adopt-disclosure.mjs';
 import {currentRouteReview} from './route-consent.mjs';
 import {consentReview,consentSnapshot} from './consent-facts.mjs';
-import {instructionAction} from './error-normalizer.mjs';
+import {instructionAction,OTHER_ACCOUNT_REMOVAL} from './error-normalizer.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
 
@@ -170,7 +170,7 @@ export async function approveDurableConsent({home,handle,approvalToken,consentFa
   await runtime.embeddingServices.registerConfigurationUse({...use,revision:current.configuration.revision});
   record={...record,consentReview:current.review,configurationRevision:current.configuration.revision,state:'unverified'};delete record.consentChange;await save(dir,record);
   if(previousRegistry!==runtime.registryId)await releaseRecordedConfigurationUse({...use,registryId:previousRegistry},runtime);
-  const observed=await entry.facet.observe(durableContext(home,record.owner));
+  const observed=await lookFor(record,entry.facet,durableContext(home,record.owner));
   const checked=await reconcile(record,entry.facet,observed);
   if(checked.state!=='usable'){record.state='unverified';record.consentChange={reason:'fresh-proof-failed',nextAction:reviewAction()};await save(dir,record);throw refuse('verification_failed','The existing route did not pass fresh proof');}
   const published=await publish(dir,record,checked.verification);return view(published.record,{verification:published.verification});
@@ -508,6 +508,49 @@ function endedOutside(record, facet, observed) {
 }
 // Under another name the address can't come back, whoever closed it. A start and a pause say that. The removal tells who closed it.
 const renamed = (record, observed) => (record.receipt ?? record.intent)?.dnsName !== observed.identity;
+
+// --- Whose rules did this look read? ---
+// A provider can keep the rules of each signed-in account apart and serve only those of the current one. Then a
+// look while another account is signed in says nothing about our rule: it is served again when its own account is back. So it is not
+// called closed, nothing is written, and the record stays. An account that the provider no longer has can't come back: then the rules
+// that the look found count. When nobody can say which account it is, our exact rule counts and a missing one proves nothing.
+// A record from before the account was noted has only the name of the computer. When that is another one now and our rule is not there, the
+// computer was renamed or another account is signed in. While the provider has another account, that one may have our rule.
+async function elsewhere(record, facet, ctx, observed) {
+  const pin = record.receipt ?? record.intent;
+  if (!pin || (pin.account ? pin.account === observed.account : !renamed(record, observed))) return false;
+  const stands = isDeepStrictEqual(ownAt(facet, observed.snapshot, pin.port, pin.dnsName), pin.rule);
+  if (!pin.account) return !stands && await facet.hasOtherAccount?.(ctx, { account: observed.account ?? null }) === true;
+  if (!observed.account) return !stands;
+  return await facet.hasAccount?.(ctx, pin.account) !== false;
+}
+const otherAccountRefusal = () => refuse('provider_unavailable', 'The provider of this address is signed in to another account. Nothing was changed. Switch back to the account that the address was made with. If no account brings the address back, remove the accounts that you no longer use from the provider.',
+  { reason: 'other-account' });
+async function lookFor(record, facet, ctx) {
+  const observed = await facet.observe(ctx);
+  if (await elsewhere(record, facet, ctx, observed)) throw otherAccountRefusal();
+  return observed;
+}
+const inAccount = (pin, observed) => pin && observed.account ? { ...pin, account: observed.account } : pin;
+// A record from before this was noted: the account in which its exact rule was just read is its account.
+function accountNoted(record, facet, observed) {
+  const pin = record.receipt;
+  if (!pin || pin.account || !observed.account || renamed(record, observed) || !isDeepStrictEqual(ownAt(facet, observed.snapshot, pin.port), pin.rule)) return record;
+  return { ...record, intent: inAccount(record.intent, observed), receipt: inAccount(pin, observed) };
+}
+// A look can note it too: an app may only ever ask for the status of a route that stands. Without the note this look is as good as before.
+async function noteAccount(home, record, facet, observed) {
+  if (accountNoted(record, facet, observed) === record) return record;
+  const note = async dir => {
+    const fresh = await load(dir, record.routeId);
+    if (!fresh || fresh.generation !== record.generation || !isDeepStrictEqual(fresh.receipt, record.receipt)) return record;
+    await save(dir, accountNoted(fresh, facet, observed));
+    return accountNoted(record, facet, observed);
+  };
+  try { const held = heldReservation.getStore(); return held ? await note(held) : await reserved(home, note); }
+  catch { return record; }
+}
+
 // An entry like ours stands although our record says that ours is gone. It is not ours, and the address is not closed.
 function standsForeign(record, facet, observed) {
   const pin = record.receipt ?? record.intent;
@@ -517,13 +560,18 @@ function standsForeign(record, facet, observed) {
 }
 // The stop is written first, then our own entry goes, and the record stays paused: origin, slot and approval are kept for the
 // person's next yes. A stop by the user is never replaced by this weaker reason.
+async function noteEnded(dir, routeId) {
+  if (!await stopped(dir, routeId))
+    await atomicWrite(tombstonePath(dir, routeId), { schemaVersion: 1, routeId, stoppedAt: new Date().toISOString(), reason: 'ended-outside' });
+}
 async function endRoute(dir, record, adapters, ctx) {
-  if (!await stopped(dir, record.routeId))
-    await atomicWrite(tombstonePath(dir, record.routeId), { schemaVersion: 1, routeId: record.routeId, stoppedAt: new Date().toISOString(), reason: 'ended-outside' });
+  await noteEnded(dir, record.routeId);
   if (mayStand(record)) await removeListener(dir, record, adapters, ctx, { suspend: true, ended: true });
   return load(dir, record.routeId);
 }
 const endedRefusal = routeId => refuse('stopped_by_user', 'Somebody ended or changed this address outside Gozar. Show durable consent again, then pass reconsent: true with a fresh approval for the same address, or run `gozar allow --route ' + routeId + '`',
+  { reason: 'ended-outside' });
+const dismissRefusal = () => refuse('stopped_by_user', 'Somebody changed this address outside Gozar, and its rule stays where it is. End the approval that your app saved, then dismiss again with keepIfEnded: false',
   { reason: 'ended-outside' });
 
 // `uncertain`, and a pause that could not be confirmed, end by a fresh look, never by themselves:
@@ -657,12 +705,13 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
       // to another slot during a retry makes that approval stale; it never publishes elsewhere.
       if (expectedOrigin !== undefined && expectedOrigin !== candidate) return { result: 'stale' };
       record = { ...record, planDigest: planDigestOf(record.adapterId, capability, record.target, candidate),
-        intent: { dnsName: observed.identity, port: slot, mode: capability.mode, origin: candidate, rule: intendedRule, slotWasEmpty: true } };
+        intent: inAccount({ dnsName: observed.identity, port: slot, mode: capability.mode, origin: candidate, rule: intendedRule, slotWasEmpty: true }, observed) };
     } else {
+      if (await elsewhere(record, facet, ctx, observed)) return { result: 'other-account' };
       if (observed.identity !== record.intent.dnsName) return { result: 'address_changed' };
       slot = record.intent.port;
       if (!placeable(facet, observed.snapshot, slot, intendedRule)) return { result: 'occupied' };
-      record = { ...record, intent: { ...record.intent, slotWasEmpty: true } };
+      record = { ...record, intent: inAccount({ ...record.intent, slotWasEmpty: true }, observed) };
     }
     const admitted = effectFor(record, entry, observed.snapshot, 'create');
     await holdConfiguration(record, ctx);
@@ -678,13 +727,15 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
   });
   if (!written) {
     await settle();
+    if (decision.result === 'other-account') throw otherAccountRefusal();
     if (decision.result === 'address_changed') throw refuse('address_changed', 'Provider would publish a different origin; nothing was changed');
     if (decision.result === 'stale') throw refuse('claim_mismatch', 'The provider changed since the user approved this route; nothing was changed. Ask the user again.');
     throw refuse('port_occupied', firstAllocation ? 'Every candidate HTTPS port is occupied or not permitted; existing rules were left untouched'
       : 'The pinned port is occupied by another rule; it was left untouched');
   }
   const { dnsName, port, rule } = record.intent;
-  const readback = await facet.observe(ctx);
+  // Switched between the write and this look: the record keeps saying that the rule may stand.
+  const readback = await lookFor(record, facet, ctx);
   if (readback.identity !== dnsName) {
     await save(dir, { ...record, state: 'address_changed' });
     throw refuse('address_changed', 'Provider identity changed during readback; nothing was published');
@@ -703,7 +754,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     throw refuse('uncertain', 'Provider readback differs from the intended rule and was left in place; nothing was published');
   }
   // Receipt before publication: the exact listener plus the readback that confirmed it.
-  record = { ...record, receipt: { operationId:record.operationId??null, dnsName, port, mode: record.intent.mode, origin: record.intent.origin, rule: current, observedAt: new Date().toISOString() } };
+  record = { ...record, receipt: { ...inAccount({}, record.intent), operationId:record.operationId??null, dnsName, port, mode: record.intent.mode, origin: record.intent.origin, rule: current, observedAt: new Date().toISOString() } };
   await save(dir, record);
   return publish(dir, record);
 }
@@ -800,8 +851,8 @@ export async function ensureRoute(request, deps) {
       // The weaker note says something about a route. Without its route it says nothing: a new one needs an approval anyway.
       if (!left && tombstone === 'ended-outside') { await clearStop(dir, routeId); tombstone = null; }
       // A kill can come between the note and the removal, so the closing is finished before anything is answered: "stopped" means closed.
-      // A removal that already reported what is in its way stays as it is.
-      if (left && mayStand(left) && !(left.state === 'releasing' && left.cleanupDebt)) {
+      // A removal that already reported what is in its way stays as it is. Another account goes out of the way by itself.
+      if (left && mayStand(left) && !(left.state === 'releasing' && left.cleanupDebt && left.cleanupDebt.reason !== 'other-account')) {
         try { await endRoute(dir, left, adapters, ctx); }
         catch (error) { if (tombstone !== 'user' || reconsent) throw error; }
       }
@@ -825,6 +876,8 @@ export async function ensureRoute(request, deps) {
       return grant;
     };
     if (tombstone || !record) {
+      // In another account the approval could not be used, and it can be used only once.
+      if (record?.intent) await lookFor(record, durableEntry(adapters, record.adapterId).facet, ctx);
       if (!approval) throw refuse('consent_required', tombstone ? 'Clearing a user stop needs a fresh approval from the catalog' : 'A new durable route needs an approval token from the catalog');
       grant = await spend();
     }
@@ -849,7 +902,7 @@ export async function ensureRoute(request, deps) {
       };
       if (tombstone && grant) await renew();
       else if (mayStand(record)) {
-        const seen = await entry.facet.observe(ctx);
+        const seen = await lookFor(record, entry.facet, ctx);
         if (!renamed(record, seen) && endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
         if (record.state === 'uncertain' && !record.receipt) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
         record = await settled(dir, record, entry.facet, seen);
@@ -858,7 +911,8 @@ export async function ensureRoute(request, deps) {
         await removeListener(dir, record, adapters, ctx, { suspend: true });
         record = await load(dir, routeId);
       }
-      const observed = await entry.facet.observe(ctx);
+      const observed = await lookFor(record, entry.facet, ctx);
+      record = accountNoted(record, entry.facet, observed);
       let current = await reconcile(record, entry.facet, observed);
       if (standsForeign(record, entry.facet, observed)) {
         // Somebody put a rule like ours back after ours was gone. Only a new approval for exactly this address takes over exactly this rule.
@@ -875,10 +929,10 @@ export async function ensureRoute(request, deps) {
         current = { state: 'creating' };
       }
       if (current.state === 'creating' && !record.receipt) {
-        const pin = record.intent;
+        const pin = inAccount(record.intent, observed);
         // The exact rule was just read at this identity and slot. Finish the interrupted create, or take the rule over.
-        record = { ...record, state: 'creating', cleanupDebt: null,
-          receipt: { operationId:record.operationId??null, dnsName: pin.dnsName, port: pin.port, mode: pin.mode, origin: pin.origin,
+        record = { ...record, state: 'creating', cleanupDebt: null, intent: pin,
+          receipt: { ...inAccount({}, pin), operationId:record.operationId??null, dnsName: pin.dnsName, port: pin.port, mode: pin.mode, origin: pin.origin,
             rule: ownAt(entry.facet, observed.snapshot, pin.port), observedAt: new Date().toISOString() } };
         await save(dir, record);
         const published = await publish(dir, record);
@@ -942,6 +996,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
     await drop(dir, record.routeId);
     return { removed: true, providerRemoved: false, cleanupDebt: null };
   }
+  const before = record;
   record = { ...record, state: suspend ? 'suspending' : 'releasing' };
   // Withdraw publication durably before touching the provider.
   await save(dir, record);
@@ -953,7 +1008,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
     return { removed: true, providerRemoved, cleanupDebt: null };
   };
   const keep = async (reason, providerRemoved = false) => {
-    const cleanupDebt = { reason, port: pin?.port ?? null };
+    const cleanupDebt = { reason, port: pin?.port ?? null, ...(reason === 'other-account' ? { message: OTHER_ACCOUNT_REMOVAL } : {}) };
     await save(dir, { ...record, cleanupDebt });
     if (suspend) throw refuse(reason === 'address_changed' ? reason : 'uncertain', `Could not confirm the pause (${reason}). The route is no longer shown as available.`);
     return { removed: false, providerRemoved, cleanupDebt };
@@ -969,6 +1024,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   let sent = false;
   const { decision, written } = await compareAndSet(facet, ctx, async observed => {
     sent = false;
+    if (await elsewhere(record, facet, ctx, observed)) return { result: 'other-account' };
     if (suspend && !ended && observed.identity !== pin.dnsName) return { result: 'address_changed' };
     if ((suspend || keepIfEnded) && !ended && stood && endedOutside(record, facet, observed)) return { result: 'ended' };
     // Read at the identity the rule was written under, not the provider's current one: after a rename the
@@ -987,7 +1043,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   }).catch(async error => {
     // The removal was sent and its answer got lost. One look right away can tell that it was applied.
     const after = sent && error.code !== 'provider_conflict' ? await facet.observe(ctx).catch(() => null) : null;
-    if (after?.identity === pin.dnsName && ownAt(facet, after.snapshot, pin.port) === null) return { written: true };
+    if (after?.identity === pin.dnsName && ownAt(facet, after.snapshot, pin.port) === null && !await elsewhere(record, facet, ctx, after)) return { written: true };
     throw error;
   });
   if (decision?.result === 'ended') {
@@ -997,9 +1053,12 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   }
   if (!written) {
     if (decision.result === 'absent') return complete(false);
+    // A pause that could not begin leaves everything as it was. A removal stays owed, and the route stays listed.
+    if (suspend && decision.result === 'other-account') { await save(dir, before); throw otherAccountRefusal(); }
     return keep(decision.result);
   }
   const after = await facet.observe(ctx).catch(() => facet.observe(ctx));
+  // The write was accepted for exactly the rules that held ours, so ours is gone, whichever account is signed in by now.
   if (ownAt(facet, after.snapshot, pin.port, pin.dnsName) !== null) return keep('post-removal-mismatch', true);
   return complete(true);
 }
@@ -1020,7 +1079,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
     if (record.state === 'handing-back') throw refuse('handing_back', 'Confirm or cancel the hand-back before suspending');
     if (record.state === 'releasing') throw refuse('route_releasing', 'Route is releasing; finish releasing it first');
     const { facet } = durableEntry(adapters, record.adapterId);
-    const observed = await facet.observe(ctx);
+    const observed = await lookFor(record, facet, ctx);
     // Ended by somebody else: it is closed as in a pause, and only a new approval opens it again.
     if (mayStand(record) && (reason === 'ended-outside' || (!renamed(record, observed) && endedOutside(record, facet, observed))))
       return { schemaVersion: 1, route: view(await endRoute(dir, record, adapters, ctx), {}, { reason: 'ended-outside' }) };
@@ -1043,17 +1102,18 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
 }
 
 // mode 'remove': compare-and-set removal. mode 'hand-back': phase 1 of a two-phase hand-back.
-// mode 'dismiss': drop a record that only carries cleanup debt, leaving the foreign rule in place.
+// mode 'dismiss': drop a record that only carries cleanup debt, leaving the foreign rule in place. The rule of a public address was
+// changed by somebody, and with the record goes the last trace of that. So this mode asks, on every call, until the caller says keepIfEnded: false.
 // No mode clears a user stop.
 // `keepIfEnded` is for an app that keeps an approval of its own: when somebody else ended the address, nothing is forgotten yet. The
 // route is closed and the release is refused with the reason 'ended-outside'. The app ends its approval, then releases without it.
-export async function releaseRoute({ routeId, mode = 'remove', home = defaultHome(), expectedGeneration, keepIfEnded = false }, deps) {
+export async function releaseRoute({ routeId, mode = 'remove', home = defaultHome(), expectedGeneration, keepIfEnded = mode === 'dismiss' }, deps) {
   routeId = routeIdValue(routeId);
   forgetProofs(routeId, expectedGeneration);
   if (!['remove', 'hand-back', 'dismiss'].includes(mode)) throw refuse('invalid_input', 'mode must be remove, hand-back or dismiss');
   return reserved(home, async dir => {
     statusPatience.forget(dirname(dir),routeId,expectedGeneration);
-    if (mode !== 'remove') await refuseStopped(dir, routeId);
+    if (mode === 'hand-back' || (mode === 'dismiss' && await stopReason(dir, routeId) !== 'ended-outside')) await refuseStopped(dir, routeId);
     const record = await load(dir, routeId);
     // A handle names one generation of a route; a replaced route is not ended by a stale handle.
     if (expectedGeneration !== undefined && record && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
@@ -1065,7 +1125,17 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
     if (record.state === 'handing-back') throw refuse('handing_back', 'This route is being handed back; confirm or cancel the hand-back first');
     if (mode === 'dismiss') {
       if (record.state !== 'releasing' || !record.cleanupDebt) throw refuse('nothing_to_dismiss', 'Only a released route with cleanup debt can be dismissed');
+      const facet = (await adaptersOf(deps)).find(adapter => adapter.id === record.adapterId)?.durable;
+      const rule = (record.receipt ?? record.intent)?.rule;
+      // In another account nobody can say what became of the rule, so nothing is noted and nothing is forgotten.
+      if (keepIfEnded && facet) {
+        const ctx = durableContext(home, record.owner), observed = await facet.observe(ctx).catch(() => null);
+        if (observed && await elsewhere(record, facet, ctx, observed)) throw otherAccountRefusal();
+      }
+      // Only a rule that is known to be private asks nobody: a provider that is not loaded can't say it.
+      if (keepIfEnded && (rule ? facet?.isPublic?.(rule) : undefined) !== false) { await noteEnded(dir, routeId); throw dismissRefusal(); }
       await drop(dir, routeId);
+      await clearStop(dir, routeId);
       return { schemaVersion: 1, routeId, removed: true, providerRemoved: false, cleanupDebt: record.cleanupDebt };
     }
     const adapters = await adaptersOf(deps), ctx = durableContext(home,record.owner);
@@ -1214,8 +1284,8 @@ export async function adoptRoute(request, deps) {
       provenance: 'adopted', handover: { from: handover.from, generation: handover.generation }, lifetime: capability.lifetime,
       idleTimeoutMs: capability.idleTimeoutMs, providerResource: capability.providerResource, planDigest: seen.planDigest,
       consent: { adapterId, target, origin, durable: true }, generation: 1, state: 'usable',
-      intent: { dnsName, port, mode: capability.mode, origin, rule }, cleanupDebt: null,
-      receipt: { operationId:reservation.operationId??null, dnsName, port, mode: capability.mode, origin, rule, observedAt: new Date().toISOString() },verification:checked };
+      intent: inAccount({ dnsName, port, mode: capability.mode, origin, rule }, after), cleanupDebt: null,
+      receipt: { ...inAccount({}, after), operationId:reservation.operationId??null, dnsName, port, mode: capability.mode, origin, rule, observedAt: new Date().toISOString() },verification:checked };
     effectFor(record, entry, after.snapshot, 'create');
     const runtime=scopedRuntime.getStore();if(runtime?.embeddingServices){const current=await currentRouteReview({...request,intent:'adopt'},entry.adapter,runtime);if(current.review.consentFactsDigest!==record.consentReview.consentFactsDigest)throw refuse('consent_mismatch','Consent changed before the existing rule was claimed');}
     await save(dir, record);
@@ -1271,6 +1341,14 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
     try { entry = durableEntry(adapters, record.adapterId); } catch (cause) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error: { code: cause.code ?? null, message: cause.message } }); continue; }
     const { observed, error } = await observeFor(entry,record);
     if (!observed) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error }); continue; }
+    if (await elsewhere(record, entry.facet, durableContext(home,record.owner), observed)) {
+      statusPatience.forget(dirname(dir),record.routeId);
+      // Unknown, not lost. What the record knows by itself, that it is paused or being released, holds in every account.
+      const hidden = mayStand(record) && !['releasing', 'address_changed'].includes(record.state);
+      routes.push({ ...view(record, hidden ? { state: 'unknown' } : {}, extra), ...(hidden ? { error: { code: 'provider_other_account', message: otherAccountRefusal().message } } : {}) });
+      continue;
+    }
+    if (!observing) record = await noteAccount(home, record, entry.facet, observed);
     const current = await reconcile(record, entry.facet, observed, { fence: action => whileEligible(home, record, action), observe: observing });
     const fresh=await load(dir,record.routeId);
     if(!fresh||fresh.generation!==record.generation||(fresh.state!==record.state&&['releasing','handing-back','suspending','suspended'].includes(fresh.state))){

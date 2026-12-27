@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { syncBuiltinESMExports } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { controlAttached, runAttachedController } from '../../packages/gozar-node/attached-route.mjs';
@@ -31,7 +31,7 @@ async function bounded(promise, label, ms = 5_000) {
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 
 async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true, holdRuntimeFacts = false,
-  ownerLossTeardownMs = 10_000, observationFact = false } = {}) {
+  ownerLossTeardownMs = 10_000, observationFact = false, controlledClock = false } = {}) {
   await mkdir(join(homedir(), '.tmp'), { recursive: true, mode: 0o700 });
   const root = await mkdtemp(join(homedir(), '.tmp', 'g-'));
   const home = join(root, 'h');
@@ -39,7 +39,8 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
   const statePath = join(directory, 'state.json');
   await mkdir(directory, { recursive: true, mode: 0o700 });
 
-  const clock = { now: Date.parse('2026-11-20T12:00:00.000Z') };
+  const clock = { now: Date.parse('2026-11-20T12:00:00.000Z'), mono: 0 };
+  let failedRefresh = false, failNextDoubtWrite = false;
   const iso = () => new Date(clock.now).toISOString();
   const seen = { configurationReads: 0, initialProofVerified: false, refreshProofVerified: false, ownerListenerArmed: false,
     ownerLossRequested: false, localCloseSucceeded: false, runtimeFactsCalls: 0, removeCalls: 0, releaseCalls: 0,
@@ -65,7 +66,9 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
     async releaseConfigurationUse(use) { seen.releaseCalls++; seen.releaseRequests.push(structuredClone(use)); return { released: true }; },
   };
   const identity = { instanceId: 'fixture-instance-1', bootId: 'fixture-boot-1' };
-  const broker = await startEmbeddingBroker({ services: configurationServices, home, identity, onLoss: () => brokerSocketClosed.resolve() });
+  const socketDirectory = controlledClock ? await mkdtemp(join(tmpdir(), 'gz-doubt-')) : undefined;
+  if (socketDirectory) t.after(() => rm(socketDirectory, { recursive: true, force: true }));
+  const broker = await startEmbeddingBroker({ services: configurationServices, home, identity, socketDirectory, onLoss: () => brokerSocketClosed.resolve() });
   const resolver = await broker.registerController({ identity });
 
   const adapter = stubAdapter('fake-owner-loss-publication', { caps: properties() });
@@ -96,7 +99,13 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
   adapter.prepareProof = async () => ({
     target: `127.0.0.1:${proofPort}`,
     async verify({ origin, attempt }) { seen.initialProofVerified = true; initialProof.resolve(); return proofResult(origin, attempt); },
-    async refresh({ origin, attempt }) { seen.refreshProofVerified = true; refreshProof.resolve(); return proofResult(origin, attempt); },
+    async refresh({ origin, attempt }) {
+      seen.refreshProofVerified = !failedRefresh;
+      refreshProof.resolve();
+      if (failedRefresh) return { ...proofResult(origin, attempt), status: 'unverified',
+        failure: { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 150, limit: null } };
+      return proofResult(origin, attempt);
+    },
     close() {
       if (!closePromise) closePromise = new Promise((resolve, reject) => proofServer.close(error => {
         if (error) return reject(error);
@@ -123,7 +132,7 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
     effects: [{ target: request.target }], readback: null, cleanup: null, precondition: null };
   const bootstrap = { schemaVersion: 1, id: HANDLE_ID, home, platform: 'linux', adapterId: adapter.id,
     request, plan, owner: OWNER, registryId, registry, identity, resolver, consentReview: reviewed.review,
-    leaseExpiryMs: EXPIRY_MS };
+    leaseExpiryMs: EXPIRY_MS, ...(socketDirectory ? { socketDirectory } : {}) };
   await writeFile(join(directory, 'bootstrap.json'), JSON.stringify(bootstrap));
 
   const originalRename = fs.rename;
@@ -132,6 +141,11 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
     if (to !== statePath) return originalRename(from, to);
     let candidate = null;
     try { candidate = JSON.parse(await readFile(from, 'utf8')); } catch {}
+    if (failNextDoubtWrite && candidate?.lastView?.verification?.failure) {
+      failNextDoubtWrite = false;
+      seen.doubtWriteFailed = true;
+      throw Object.assign(new Error('fixture disk full during in-doubt write'), { code: 'ENOSPC' });
+    }
     const result = await originalRename(from, to);
     if (candidate) {
       const milestone = { phase: candidate.phase, state: candidate.lastView?.state,
@@ -172,7 +186,7 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
   };
   let runSettled = false;
   const run = runAttachedController(directory, { adapters: [adapter], effectContext: () => ({}), readContext,
-    now: () => clock.now, lease: { kind: 'stdin', stream: stdin },
+    now: () => clock.now, ...(controlledClock ? { monotonicNow: () => clock.mono } : {}), lease: { kind: 'stdin', stream: stdin },
     ownerLossLocalCloseMs: 1_000, ownerLossTeardownMs })
     .then(view => ({ view }), error => { throw error; })
     .finally(() => { runSettled = true; });
@@ -213,6 +227,9 @@ async function fixture(t, { holdConsentRead = 4, armPublicationOnStartup = true,
     brokerSocketClosed,
     run, get runSettled() { return runSettled; }, status, triggerOwnerLoss, releaseConsent, armPublication,
     setObservation(value) { observation = value; },
+    doubtWriteFault() { failedRefresh = true; failNextDoubtWrite = true; },
+    recoverProof() { failedRefresh = false; },
+    advance(ms) { clock.now += ms; clock.mono += ms; },
     resolveRuntimeFacts(facts) { runtimeFactsGate.resolve({ facts }); },
     rejectRuntimeFacts(error) { runtimeFactsGate.resolve({ error }); } };
 }
@@ -529,4 +546,34 @@ test('initial runtime facts still commit while the owner remains present', async
   assert.equal(closed.view.cleanup.state, 'confirmed');
   assert.equal(terminal.cleanup, 'confirmed');
   assert.equal(s.seen.removeCalls, 1);
+});
+
+test('a real attachment with one in-doubt ENOSPC journal write has bounded publication, recovers, and stop still wins', async t => {
+  const s = await fixture(t, { holdConsentRead: -1, armPublicationOnStartup: false, controlledClock: true });
+  await bounded(s.initialUsableSaved.promise, 'initial usable journal');
+  assert.equal((await bounded(waitForStartupComplete(s), 'startup')).view.state, 'usable');
+
+  // Fail one ordinary refresh without changing the real controller's proof
+  // or consent machinery, then fail the atomic state commit with ENOSPC.
+  s.doubtWriteFault();
+  await bounded(s.status(true).catch(() => null), 'failed in-doubt status');
+  assert.equal(s.seen.doubtWriteFailed, true);
+  // Even while the persisted record briefly disagrees, wait beyond the
+  // 22-second patience plus its 3-second proof-validity fence.
+  s.advance(26_000);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const expired = (await bounded(s.status(), 'status after patience')).view;
+  assert.equal(expired.published, null, 'a failed write cannot extend publication');
+
+  s.recoverProof();
+  const recovered = (await bounded(s.status(true), 'good proof recovery')).view;
+  assert.equal(recovered.state, 'usable');
+  assert.ok(recovered.published);
+  s.triggerOwnerLoss();
+  await bounded(s.localClosed.promise, 'local forwarding stopped');
+  s.allowRemoval.resolve();
+  const ended = await bounded(s.run, 'real controller exit', 15_000);
+  assert.equal(ended.view.published, null);
+  assert.equal(s.runSettled, true);
+  assert.equal(s.proofServer.listening, false);
 });

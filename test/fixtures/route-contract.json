@@ -10265,6 +10265,11 @@
       "source": "tailscale-localapi.mjs",
       "rule": "owner decision"
     },
+    "provider_other_account": {
+      "target": "provider_unavailable",
+      "source": "durable-route.mjs",
+      "rule": "same code as the refusal, which has the reason other-account"
+    },
     "ETIMEDOUT": {
       "target": "provider_unavailable",
       "source": "Node transport error",

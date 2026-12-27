@@ -4,6 +4,7 @@ import { open, readdir, unlink } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { processIdentity } from './process-identity.mjs';
 import { channel } from 'node:diagnostics_channel';
 
@@ -33,6 +34,8 @@ import { channel } from 'node:diagnostics_channel';
 const filesOnDisk = Object.freeze({ link: promisify(linkCallback), open, readdir, unlink });
 const pollMinMs = 5, pollMaxMs = 50;
 const breakContentionCapMs = 2000;
+// Limits are measured with a clock that nobody can set: a wall clock that goes back would lengthen them.
+const steadyNow = () => performance.now();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const busy = message => Object.assign(new Error(message), { code: 'busy' });
 
@@ -94,7 +97,7 @@ function advanceQueue(key, queue) {
  * their turn instead of waiting for a whole queue here.
  */
 export async function acquireProcessLock(path, { waitMs = 0, identity = processIdentity, files = filesOnDisk, signal } = {}) {
-  const deadline = Date.now() + waitMs;
+  const deadline = steadyNow() + waitMs;
   const self = await identity(process.pid);
   // A process that cannot identify itself cannot be told apart from a dead one by others: fail closed.
   if (!self) throw new Error('Cannot verify this process identity for lock ownership');
@@ -119,7 +122,7 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
       waiter.onAbort = () => giveUp(signal.reason);
       // A limit past the longest timer, also one without an end, is waited out in parts.
       const watchLimit = () => {
-        const left = deadline - Date.now();
+        const left = deadline - steadyNow();
         if (left <= 0) return giveUp(busy('Lock is held by a running process'));
         waiter.timer = setTimeout(watchLimit, left < longestTimer ? left : longestTimer);
       };
@@ -136,7 +139,7 @@ export async function acquireProcessLock(path, { waitMs = 0, identity = processI
     if (signal?.aborted) throw signal.reason;
     // A queued caller may be promoted after its timer's deadline but before the timer runs.
     // Only an immediate, unqueued caller retains the single zero-wait try.
-    if (promoted && deadline <= Date.now()) throw busy('Lock is held by a running process');
+    if (promoted && deadline <= steadyNow()) throw busy('Lock is held by a running process');
     release = await acquireFileLock(path, { deadline, identity, files, self, signal, queued });
     // An abort while the file was being taken: the caller has stopped waiting, so let it go again.
     if (signal?.aborted) { await release(); throw signal.reason; }
@@ -163,7 +166,7 @@ async function acquireFileLock(path, { deadline, identity, files, self, signal, 
   const candidatePath = `${path}.cand-${token}`;
   let contentionDeadline = null;
   const turnPause = pollMaxMs + 5;
-  if (queued && !(deadline - Date.now() < 10 * turnPause)) {
+  if (queued && !(deadline - steadyNow() < 10 * turnPause)) {
     // A caller in another process that is waiting on the file has its candidate file in place the
     // whole wait. If one is there, pause once past its longest poll pause before looking at the
     // file, so a long queue here cannot slip past it turn after turn. With nobody waiting there,
@@ -194,12 +197,12 @@ async function acquireFileLock(path, { deadline, identity, files, self, signal, 
       }
       if (outcome === 'retry' && ++retries < 100) continue; // the record changed under us: look again at once
       // A live holder stops a non-blocking caller at once. A break in progress is brief: wait it out.
-      if (outcome === 'contended') contentionDeadline ??= Date.now() + breakContentionCapMs;
+      if (outcome === 'contended') contentionDeadline ??= steadyNow() + breakContentionCapMs;
       else contentionDeadline = null;
       const limit = outcome === 'contended' ? Math.max(deadline, contentionDeadline) : deadline;
       if (signal?.aborted) throw signal.reason;
-      if (Date.now() >= limit) throw busy(outcome === 'invalid' ? `Lock record ${ownerPath} is unreadable; remove it if no process holds the lock` : 'Lock is held by a running process');
-      await sleep(Math.min(delay, Math.max(1, limit - Date.now())));
+      if (steadyNow() >= limit) throw busy(outcome === 'invalid' ? `Lock record ${ownerPath} is unreadable; remove it if no process holds the lock` : 'Lock is held by a running process');
+      await sleep(Math.min(delay, Math.max(1, limit - steadyNow())));
       delay = Math.min(pollMaxMs, delay * 2);
     }
   } catch (error) {

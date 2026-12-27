@@ -55,7 +55,7 @@ function renderInventory(reply) {
   const lines = [];
   if (reply.sessions) {
     lines.push('Sessions:', ...(reply.sessions.length ? reply.sessions.map(item => `  port ${item.port}  ${item.state}${item.origin ? '  ' + item.origin : ''}${item.earlierVersion ? '  (recorded by an earlier Gozar version)' : ''}${item.cleanup === 'unconfirmed' ? '  cleanup unconfirmed' : ''}${item.targetCheck ? `  target: ${item.targetCheck}` : ''}${item.error ? `  (${item.error})` : ''}`) : ['  none']));
-    lines.push('Service routes:', ...(reply.serviceRoutes.length ? reply.serviceRoutes.map(item => `  ${item.origin} -> ${item.target}  ${item.verification.status}`) : ['  none']));
+    lines.push('Service routes:', ...(reply.serviceRoutes.length ? reply.serviceRoutes.map(item => `  ${item.origin} -> ${item.target}  ${item.verification.status}${item.verification.status === 'verified' && item.verification.failure ? ' (in doubt)' : ''}`) : ['  none']));
   }
   lines.push('Durable routes:', ...(reply.durableRoutes.length ? reply.durableRoutes.map(item =>
     `  ${item.routeId}  provider ${item.adapterId}  origin ${item.origin ?? '(none yet)'}  owner ${item.owner}  created ${item.createdAt}  state ${item.state}` +
@@ -103,7 +103,7 @@ export async function main(argv = process.argv.slice(2)) {
     const reply = await stopRoute({ routeId: options.route, home });
     console.log(options.json ? JSON.stringify(reply) : reply.removed ? `Stopped durable route ${reply.routeId}.${reply.providerRemoved ? ' Provider rule removed.' : ''}` +
       (reply.cleanupDebt ? ` Cleanup debt: ${reply.cleanupDebt.reason} on port ${reply.cleanupDebt.port}; the rule was left in place.` : '') :
-      `Durable route ${reply.routeId} was not removed.` + (reply.cleanupDebt ? ` Cleanup debt: ${reply.cleanupDebt.reason} on port ${reply.cleanupDebt.port}; the provider rule changed and was left in place.` : ' No record exists.'));
+      `Durable route ${reply.routeId} was not removed.` + (reply.cleanupDebt?.message ? ` ${reply.cleanupDebt.message}` : reply.cleanupDebt ? ` Cleanup debt: ${reply.cleanupDebt.reason} on port ${reply.cleanupDebt.port}; the provider rule changed and was left in place.` : ' No record exists.'));
     if (!reply.removed || reply.cleanupDebt) process.exitCode = 1;
     return;
   }

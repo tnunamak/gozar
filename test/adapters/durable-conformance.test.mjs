@@ -148,13 +148,17 @@ test('release preserves a foreign-marked intent rule at its pinned identity afte
   assert.equal(store.writes.length, writes);
 });
 
+const endedOutside = { code: 'stopped_by_user', reason: 'ended-outside' };
+
 test('release with the adapter gone keeps the record as cleanup debt, and dismiss drops it', async () => {
   await ensureRoute(await approved(), deps);
   const before = JSON.stringify(store.view());
   const released = await releaseRoute({ routeId: 'coordinator', home }, { adapters: [] });
   assert.deepEqual(released, { schemaVersion: 1, routeId: 'coordinator', removed: false, providerRemoved: false, cleanupDebt: { reason: 'adapter-unavailable', port: 'a' } });
   assert.equal(JSON.stringify(store.view()), before, 'nothing was removed without the adapter');
-  const dismissed = await releaseRoute({ routeId: 'coordinator', home, mode: 'dismiss' }, { adapters: [] });
+  // Without the adapter nobody can tell whether the address was public, so dismiss asks first.
+  await assert.rejects(releaseRoute({ routeId: 'coordinator', home, mode: 'dismiss' }, { adapters: [] }), endedOutside);
+  const dismissed = await releaseRoute({ routeId: 'coordinator', home, mode: 'dismiss', keepIfEnded: false }, { adapters: [] });
   assert.equal(dismissed.removed, true);
   assert.deepEqual((await statusRoutes({ home }, deps)).routes, []);
 });
@@ -212,7 +216,9 @@ for (const variant of ['exact', 'missing-evidence', 'foreign', 'different']) {
     if (variant !== 'exact') {
       assert.deepEqual(store.view(), before);
       assert.ok(removed.cleanupDebt);
-      await releaseRoute({ home, routeId: 'coordinator', mode: 'dismiss' }, deps);
+      // This adapter has no isPublic, so dismiss asks first.
+      await assert.rejects(releaseRoute({ home, routeId: 'coordinator', mode: 'dismiss' }, deps), endedOutside);
+      await releaseRoute({ home, routeId: 'coordinator', mode: 'dismiss', keepIfEnded: false }, deps);
       assert.deepEqual(store.view(), before);
     }
   });

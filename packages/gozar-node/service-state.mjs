@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { acquireProcessLock } from './process-lock.mjs';
 import { isIP } from 'node:net';
 import { failedProof, proofError } from './proof-failure.mjs';
+import { inconclusive } from './proof-patience.mjs';
 
 export const challengePath = '/.well-known/gozar/service';
 export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -197,8 +198,14 @@ export async function verification(route,{fetch:fetchImpl}={}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   const method = route.verifyCmd === null ? 'challenge' : 'host-command';
-  let status = 'verified', error = null, failure;
+  let status = 'verified', error = null, failure, unanswered;
   const started=Date.now();
+  // A wrong answer of either side ends the check at once. A side that gives no usable answer waits for the other one: when the app's
+  // own port refuses, the public address may still lead to another program, and that has to be told.
+  const orUnanswered = side => side.catch(cause => {
+    if (!inconclusive(failedProof(cause, { elapsedMs: 0 }))) throw cause;
+    unanswered ??= cause;
+  });
   try {
     const nonce = randomBytes(32).toString('hex');
     const authority = route.verifyCmd === null ? canonicalAuthority(new URL(route.origin).host) : null;
@@ -208,12 +215,12 @@ export async function verification(route,{fetch:fetchImpl}={}) {
         authority, targetPort, nonce, controller.signal,fetchImpl),
       readChallenge(new URL(route.origin + challengePath + '?nonce=' + nonce),
         authority, targetPort, nonce, controller.signal,fetchImpl)
-    ]).then(([local, publicId]) => { if (local !== publicId) throw proofError('WRONG_IDENTITY','Verification failed'); });
+    ].map(orUnanswered)).then(([local, publicId]) => { if (unanswered) throw unanswered; if (local !== publicId) throw proofError('WRONG_IDENTITY','Verification failed'); });
     await Promise.race([work, new Promise((_, reject) =>
       controller.signal.addEventListener('abort', () => reject(proofError('TIMEOUT','Verification timed out')), { once: true }))]);
   } catch (cause) {
     status = 'failed';
-    failure = failedProof(cause,{elapsedMs:Date.now()-started,progress:method==='challenge'?{request:'identity'}:{}});
+    failure = failedProof(cause.proofReason === 'TIMEOUT' && unanswered ? unanswered : cause,{elapsedMs:Date.now()-started,progress:method==='challenge'?{request:'identity'}:{}});
     error = method==='host-command'?'Service verification failed':`Service verification failed: ${failure.reason}`;
   }
   finally { clearTimeout(timer); controller.abort(); }

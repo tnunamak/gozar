@@ -283,8 +283,8 @@ test('a short wait in the queue is not used up by the pause for another process'
   t.after(async () => { child.kill('SIGKILL'); await exited; });
   await writeFile(`${path}.cand-other`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: await processIdentity(child.pid) }), { mode: 0o600 });
   // The clock stands still, so this does not depend on the speed of the computer.
-  const now = Date.now();
-  t.mock.method(Date, 'now', () => now);
+  const now = performance.now();
+  t.mock.method(performance, 'now', () => now);
   const paused = [], timer = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { paused.push(ms); return timer(run, ms === 400 ? 20_000 : ms, ...rest); });
   const release = await acquireProcessLock(path, { waitMs: 0 });
@@ -321,9 +321,31 @@ test('an abort while the lock file is being taken leaves the lock free', async t
   await (await acquireProcessLock(path, { waitMs: 0 }))();
 });
 
+test('a clock that is set back does not lengthen the wait of a caller', async t => {
+  const path = join(await scratch(t), 'set-back.lock');
+  const real = Date.now; let back = 0;
+  t.mock.method(Date, 'now', () => real() - back);
+  const release = await acquireProcessLock(path, { waitMs: 0 });
+  const joined = callersQueued(path);
+  // One waits in the queue of this process, the other on the lock file of another process.
+  const queued = acquireProcessLock(path, { waitMs: 200 });
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const other = join(await scratch(t), 'other.lock');
+  await writeFile(`${other}.owner`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: await processIdentity(child.pid) }), { mode: 0o600 });
+  const onFile = acquireProcessLock(other, { waitMs: 200 });
+  const ends = wait => Promise.race([wait.then(() => 'gave lock', error => error.code), sleep(3000).then(() => 'still waits')]);
+  const both = Promise.all([ends(queued), ends(onFile)]);
+  await joined;
+  back = 3_600_000;
+  const outcome = await both;
+  back = 0; child.kill('SIGKILL'); await release();
+  assert.deepEqual(outcome, ['busy', 'busy']);
+});
+
 test('a promoted caller past its deadline is refused and the next caller gets its turn', async t => {
   const path = join(await scratch(t), 'expired.lock');
-  let now=Date.now(); t.mock.method(Date, 'now', ()=>now);
+  let now=performance.now(); t.mock.method(performance, 'now', ()=>now);
   const release=await acquireProcessLock(path,{waitMs:0});
   let joined=callersQueued(path);
   const expired=acquireProcessLock(path,{waitMs:1000});
@@ -339,7 +361,7 @@ test('a promoted caller past its deadline is refused and the next caller gets it
 
 test('a caller that expires during identity lookup leaves no abort listener',async t=>{
   const path=join(await scratch(t),'expired-signal.lock'), self=await processIdentity(process.pid);
-  let now=Date.now(); t.mock.method(Date,'now',()=>now);
+  let now=performance.now(); t.mock.method(performance,'now',()=>now);
   const release=await acquireProcessLock(path,{waitMs:0});
   const controller=new AbortController();
   await assert.rejects(acquireProcessLock(path,{waitMs:1000,signal:controller.signal,identity:async()=>{now+=2000;return self;}}),{code:'busy'});

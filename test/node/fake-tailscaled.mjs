@@ -5,6 +5,7 @@
 //                              then 503 without a netmap; else the control server's answer with its status, as it is
 //   tailcfg/tailcfg.go         QueryFeatureResponse { Complete, Text, URL, ShouldWait }, every field left out when it is empty
 //   ipn/localapi/serve.go      serve-config: GET with an Etag, POST with If-Match, 412 when that is not the current one
+//   ipn/prefs.go               LoginProfile { ID, NetworkProfile { MagicDNSName } }: the accounts that this computer knows, for `account`
 //   cmd/tailscale/cli/up.go    `up --json` prints { AuthURL, BackendState } and fails when nobody signs in before its time limit
 //   cmd/tailscale/cli/serve_legacy.go  enableFeatureInteractive: a feature is on when Self.CapMap has 'https', and 'funnel' too
 // What the pages behind the links look like, and what a brand-new account is asked there, is not in that source.
@@ -15,8 +16,17 @@ const HOST = 'laptop.example-tailnet.ts.net';
 export const SIGN_IN = 'https://login.tailscale.com/a/', ALLOW = 'https://login.tailscale.com/f/';
 const PORTS = 'https://tailscale.com/cap/funnel-ports?ports=443,8443,10000';
 
-export function fakeTailscaled({ state = 'NeedsLogin', caps = [], https = false, magicDns = true, mayRead = true } = {}) {
+const suffix = host => host.slice(host.indexOf('.') + 1);
+export function fakeTailscaled({ state = 'NeedsLogin', caps = [], https = false, magicDns = true, mayRead = true, account = null } = {}) {
   const daemon = {
+    /** The computer's name in the account that is signed in, and that account's ID. `account: null` is a Tailscale without accounts. */
+    host: HOST, account, accounts: account ? { [account]: { host: HOST } } : {},
+    /** `tailscale switch`: the rules of the other account take the place of these, and come back with it. */
+    switchTo(id, host) {
+      Object.assign(daemon.accounts[daemon.account], { host: daemon.host, config: daemon.config });
+      const next = daemon.accounts[id] ??= { host, config: {} };
+      Object.assign(daemon, { account: id, host: next.host, config: next.config }); daemon.version++;
+    },
     state, caps: new Set(caps), https, magicDns, mayRead, authUrl: '', health: [], config: {}, version: 1,
     /** Every request to the local service and every command, in order. */
     calls: [],
@@ -38,10 +48,10 @@ export function fakeTailscaled({ state = 'NeedsLogin', caps = [], https = false,
     status() {
       if (daemon.state !== 'Running') return { BackendState: daemon.state, AuthURL: daemon.authUrl, Health: daemon.health, CapMap: null };
       return { BackendState: 'Running', AuthURL: '', Health: daemon.health,
-        Self: { ID: 'fixture-node', UserID: 7, DNSName: HOST + '.', CapMap: Object.fromEntries([...daemon.caps].map(cap => [cap, null])) },
+        Self: { ID: 'fixture-node', UserID: 7, DNSName: daemon.host + '.', CapMap: Object.fromEntries([...daemon.caps].map(cap => [cap, null])) },
         User: { 7: { ID: 7, LoginName: 'person@example.invalid' } },
-        CurrentTailnet: { Name: 'person@example.invalid', MagicDNSSuffix: 'example-tailnet.ts.net', MagicDNSEnabled: daemon.magicDns },
-        CertDomains: daemon.https ? [HOST] : null };
+        CurrentTailnet: { Name: 'person@example.invalid', MagicDNSSuffix: suffix(daemon.host), MagicDNSEnabled: daemon.magicDns },
+        CertDomains: daemon.https ? [daemon.host] : null };
     },
     run(args) {
       daemon.calls.push(args.join(' '));
@@ -65,6 +75,10 @@ export function fakeTailscaled({ state = 'NeedsLogin', caps = [], https = false,
         if (Object.entries(headers).find(([name]) => name.toLowerCase() === 'if-match')?.[1] !== etag) return text(412, 'etag mismatch');
         daemon.config = structuredClone(body); daemon.version++;
         return { status: 200, headers: {}, body: '' };
+      }
+      if (url.pathname.startsWith('/localapi/v0/profiles/') && daemon.account) {
+        const profile = ID => ({ ID, NetworkProfile: { MagicDNSName: suffix(ID === daemon.account ? daemon.host : daemon.accounts[ID].host) } });
+        return { status: 200, headers: {}, body: JSON.stringify(url.pathname.endsWith('/current') ? profile(daemon.account) : Object.keys(daemon.accounts).map(profile)) };
       }
       if (url.pathname !== '/localapi/v0/query-feature') return text(404, 'not found');
       const feature = url.searchParams.get('feature') ?? '';

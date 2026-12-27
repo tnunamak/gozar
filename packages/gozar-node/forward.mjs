@@ -64,7 +64,7 @@ import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } fr
 import { consentReview, safeSetupAction } from './consent-facts.mjs';
 import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
-import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
+import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
@@ -100,6 +100,7 @@ const LOOK_AGAIN_MS = 2000;
 const GONE = Symbol('the step went on without an answer');
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const NOT_CONNECTED = 'Not reachable right now: the service that carries this address is not connected on this computer. Start it and check that you are signed in; Gozar then brings the address back.';
+const OTHER_ACCOUNT = 'Not reachable right now: the service that carries this address is signed in to another account on this computer. Switch back to the account that the address was made with; Gozar then brings the address back. If no account brings it back, remove the accounts that you no longer use from that service.';
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.
@@ -702,6 +703,7 @@ export class ManagedRun {
     this.lastOrigin = null;      // the last announced verified origin (seeded from the record's origin)
     this.downSince = null;       // the current outage observation
     this.downCause = null;       // why it is down, for the snapshot: 'provider' when the address failed its check
+    this.removalWords = null;    // why the last removal is still owed, when the person can help
     this.waitWords = null;       // what a start that waits for its approved address tells the person, when they can help
     this.halted = null;
     this.backEvent = null;       // the latest recovery observation, for first 'back' replay
@@ -1012,11 +1014,21 @@ export class ManagedRun {
    * through here. When somebody else ended a lasting address, the engine keeps the route until the approval saved here has ended
    * too; a removal without that would forget who closed it.
    */
-  removeRoute(handle) {
+  async removeRoute(handle) {
+    const removed = await this.sendRemoval(handle);
+    this.removalWords = removed?.cleanup?.message === OTHER_ACCOUNT_REMOVAL ? OTHER_ACCOUNT_REMOVAL : null;
+    return removed;
+  }
+
+  sendRemoval(handle) {
     return this.track((async () => {
       const remove = extra => this.api.closeRoute({ home: this.home, handle, mode: 'remove', ...extra });
       try {
-        if (handle.kind !== 'durable') return await remove();
+        if (handle.kind !== 'durable') {
+          const removed = await remove();
+          if (removed?.reason === 'ended-outside') await this.endApproval();
+          return removed;
+        }
         try { return await remove({ keepIfEnded: true }); }
         catch (error) {
           if (error?.reason !== 'ended-outside') throw error;
@@ -1629,6 +1641,8 @@ export class ManagedRun {
     // Starting, stopped and signed out look the same here. Only the person can end the last two, so the wait says what to do.
     if (view?.state === 'unknown' && failure?.reason === 'PROVIDER_NOT_RUNNING')
       return Object.assign(gozarError('provider_unavailable', 'The provider of the retained route is not connected'), { waitWords: NOT_CONNECTED });
+    if (view?.state === 'unknown' && failure?.reason === 'PROVIDER_OTHER_ACCOUNT')
+      return Object.assign(gozarError('provider_unavailable', 'The provider of the retained route is signed in to another account'), { waitWords: OTHER_ACCOUNT });
     if (view?.state === 'unverified' && inconclusive(failure) && view.cleanup?.state === 'none' &&
         view.consentFactsDigest === saved.factsDigest && this.servesTarget(view))
       return gozarError('provider_unavailable', 'The retained address does not answer yet');
@@ -2019,9 +2033,9 @@ export class ManagedRun {
           ? { ...content, run: { ...content.run, operationId: null } } : null);
         return null;
       }
-      await this.retainFailedAllocation(normalized, operationId);
-      // The engine still held this address from before, and somebody had ended it. It is settled now, so ask again.
-      if (normalized.reason === 'ended-outside') return null;
+      const removed = await this.retainFailedAllocation(normalized, operationId);
+      // Somebody ended this address, before this start or during its first check. It is settled now, so ask again.
+      if ([normalized.reason, removed?.reason].includes('ended-outside')) return null;
       throw normalized;
     }
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
@@ -2062,7 +2076,7 @@ export class ManagedRun {
       await this.save(content => ({ ...content, run: { ...content.run, handle: null, operationId: null, phase: keepStop(content.run.phase, 'starting') },
         cleanup: { certainty: 'settled', debt: null } }));
       this.handle = null;
-      return;
+      return removed;
     }
     const debt = await this.persistDebt('The failed allocation left unconfirmed owned cleanup');
     debt.cause = error;
@@ -2085,9 +2099,16 @@ export class ManagedRun {
     await this.registerMark(view, mark);
     this.pub = { kind, provider: this.providerFacts(candidate), words: wayWords(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
-    this.setProof(proofOf(view));
     this.unproven = 0;
-    await this.observeVerified(view.published, { force: true });
+    const outage = this.downSince ?? this.record?.downSince ?? null;
+    if (view.verification?.failure && outage) {
+      // In doubt: only a good check ends an outage.
+      this.downSince = outage;
+      await this.markDown('provider');
+    } else {
+      this.setProof(proofOf(view));
+      await this.observeVerified(view.published, { force: true });
+    }
     this.startWatch();
   }
 
@@ -2243,10 +2264,10 @@ export class ManagedRun {
         retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : this.waitWords ?? 'Not reachable right now. Gozar keeps trying.' } : null,
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
-          words: 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
+          words: this.removalWords ?? 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
         : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none',
-          next: debt && (this.settleExpired || this.unsavedDebt) ? { retrying: false,
-            words: this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
+          next: debt && (this.settleExpired || this.unsavedDebt || this.removalWords) ? { retrying: false,
+            words: this.removalWords && !this.unsavedDebt ? this.removalWords : this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
               : 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
       protection: this.protection,
       operationId: record?.run.operationId ?? null,
@@ -2317,8 +2338,9 @@ export class ManagedRun {
     if (this.closing || this.stopped) return;
     const controller = new AbortController();
     this.watcher = { controller, done: this.watchLoop(this.handle, controller) };
-    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew.
-    if (Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
+    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew. A route taken back in
+    // doubt has no proof, and the watch may report nothing when only the doubt ends: look until a check says yes or no.
+    if (this.downSince || Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
     if (this.managed) this.monitor = this.monitorLoop(this.handle, controller);
   }
 
@@ -2395,22 +2417,26 @@ export class ManagedRun {
       signal.addEventListener('abort', done, { once: true });
     });
     const live = () => !signal.aborted && !this.closing && !this.stopped && this.handle === handle;
+    let waits = 0;  // looks in a row that found another account: they get rarer, and never count against the route
     while (live()) {
       const until = Date.parse(this.proof?.validUntil ?? '');
       await pause(Number.isFinite(until) ? Math.max(REFRESH_FLOOR_MS, Math.floor((until - this.at()) / 2))
-        : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1))));
+        : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1, waits - 1))));
       if (!live()) return;
       // Offline (no usable interface, or the check failed on the network): down for the network, and the route
       // is neither counted unproven nor replaced; a returning interface wakes this loop to prove it again.
       if (this.offline()) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
-      let view = null, lost = false, network = false;
+      let view = null, lost = false, network = false, seen = null;
       try { view = await this.api.routeStatus({ home: this.home, handle }); }
       catch (error) { lost = normalizeError(error).code === 'route_not_found'; network = this.managed && networkFailure(error); }
       if (!live()) return;
       if (network) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
-      try { if (view && await this.observeView(view, 'snapshot') === 'lost') lost = true; }
+      try { if (view) seen = await this.observeView(view, 'snapshot'); }
       catch { /* the observation is retried by the next check */ }
+      if (seen === 'lost') lost = true;
       if (!live()) return;
+      waits = this.waitWords ? waits + 1 : 0;
+      if (seen === 'doubt') continue;
       if (!lost && this.proof) { this.unproven = 0; continue; }
       if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
       if (lost || ++this.unproven >= Math.min(REPROOF_FAILURES, this.retry.attempts)) { controller.abort(); return this.reestablish(); }
@@ -2450,15 +2476,30 @@ export class ManagedRun {
         (view?.cleanup?.state && view.cleanup.state !== 'none')) return 'lost';
     const verified = view?.state === 'usable' && view.verification?.status === 'verified' &&
       typeof view.published === 'string' && view.published ? view.published : null;
+    this.waitWords = !verified && view?.verification?.failure?.reason === 'PROVIDER_OTHER_ACCOUNT' ? OTHER_ACCOUNT : null;
     if (verified) {
+      if (view.verification.failure) {
+        // In doubt: the last check failed, and the route stands on an older proof. That keeps an address
+        // which is up, but it never brings one back, even when its validity was extended meanwhile.
+        const until = offeredUntil(this.proof);
+        if (this.downSince || this.currentUrl !== verified ||
+            (Number.isFinite(until) && until <= this.at()) ||
+            (this.managed && !this.snapshot().address)) {
+          await this.markDown('provider');
+          // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
+          return offeredUntil(proofOf(view)) > this.at() ? 'doubt' : 'ok';
+        }
+      }
       const proof = proofOf(view);
       // A view without a validity (it does not expire by time) keeps the validity of the proof it confirms.
       this.setProof(proof && !proof.validUntil && this.proof?.url === proof.url ? { ...proof, validUntil: this.proof.validUntil } : proof);
-      await this.observeVerified(verified);
+      if (!view.verification.failure) await this.observeVerified(verified);
     } else {
       // The route is still held but its address failed the check through it: the provider side dropped it.
       this.setProof(null);
       await this.markDown(view?.state === 'unverified' ? 'provider' : 'unknown');
+      // In another account nothing is known about the route. It stands, and it is back with its account.
+      if (this.waitWords) return 'doubt';
     }
     return 'ok';
   }
@@ -2562,7 +2603,8 @@ export class ManagedRun {
           const removed = await this.removeRoute(handle);
           if (!await this.removalOwed(removed, record)) break;
           if (!this.managed && attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
-          if (!this.removing) { this.removing = true; this.touch(); }
+          if (!this.removing) this.removing = true;
+          this.touch();
           await this.nap(this.backoff(Math.min(attempt, 30)));
         }
       } finally { if (this.removing) { this.removing = false; this.touch(); } }

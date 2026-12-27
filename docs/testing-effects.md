@@ -49,8 +49,8 @@ Operational sessions declare `spawn/run`, `spawn/read`, `spawn/close` and
 `{stdout,stderr,exitCode}`. A long-running result has `exitCode:null` plus an opaque
 `handle` and the PID of a harmless fixture child the backend actually started.
 The normal session ledger checks that PID's birth identity and stops only that
-process. `read({handle})` returns `{present,exitCode?}`; `close({handle,signal})`
-requests cancellation. Source output still passes through the shipped parser.
+process. `read({handle})` returns `{present,exitCode?}`; leave `exitCode` out when a
+signal ended the process. `close({handle,signal})` requests cancellation. Source output still passes through the shipped parser.
 No fixture executable replaces a vendor program on PATH. The fixture proof reads
 the current owned gate challenge through `network/fetch`; fixture observations do
 not establish reachability through a real provider.

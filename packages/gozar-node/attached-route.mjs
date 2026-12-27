@@ -59,6 +59,8 @@ export const LEASE_EXPIRY_MS = 20_000;
 // After the owner is lost, owned removal gets this long, and each local forwarding close gets LOCAL_CLOSE_MS.
 // The controller then exits whatever is still owed; the debt stays in its journal.
 const OWNER_LOSS_TEARDOWN_MS = 30_000, LOCAL_CLOSE_MS = 5_000;
+// How long a failed first check waits for the end of the provider's program, before it counts as a failure of the check alone.
+const PROVIDER_EXIT_MS = 1_000;
 const within = (ms, work) => { let timer; return Promise.race([Promise.resolve().then(work).then(() => true, () => false), new Promise(resolve => { timer = setTimeout(resolve, ms, false); })]).finally(() => clearTimeout(timer)); };
 const idPattern = /^att_[0-9a-f]{16}$/;
 const here = fileURLToPath(import.meta.url);
@@ -221,6 +223,12 @@ async function dropBroker(id){
   if(!entry)return;
   await entry.broker.close();
   if(brokers.get(id)===entry)brokers.delete(id);
+}
+
+/** The route has ended, perhaps closed by another process: free what this process held for it, or it can never end by itself. */
+export async function freeRouteHost(request){
+  const id=localKey(await canonicalHome(request.home,false),checkRef(request));
+  dropLease(id);await dropBroker(id);
 }
 
 // Fixture-host disposal is not route removal. Only resources created with
@@ -1030,7 +1038,8 @@ export async function runAttachedController(directory, runtime = {}) {
   };
   const nonce = randomBytes(32).toString('hex');
   const lastView = () => ({...projectAttached(expired()&&visibleLease().state==='usable'?{...visibleLease(),state:'unverified'}:visibleLease(), { handle, now: now() }),operationId:bootstrap.operationId??null,...(lease.consentChange?{consentChange:lease.consentChange}:{}),consentFactsDigest:lease.approvedReview?.consentFactsDigest??bootstrap.consentReview?.consentFactsDigest??null});
-  let resourceRemoval=null;
+  let resourceRemoval=null, whoEnded=null, providerGone;
+  const providerExited = new Promise(resolve => { providerGone = resolve; });
   let saving = Promise.resolve();
   // The lease record names its boot: a reader on a known other boot takes the lease as gone; one that cannot read its own boot cannot adopt it.
   const ownerLease = { kind: !leased ? 'none' : runtime.lease?.kind === 'stdin' && !session ? 'stdin' : 'heartbeat', bootId };
@@ -1045,7 +1054,8 @@ export async function runAttachedController(directory, runtime = {}) {
   const admitted = (runtime.effectContext ?? (await loadRuntime())?.createAttachedEffectContext)?.({ adapter, readContext: read, request: bootstrap.request, plan: bootstrap.plan, generation: 1,
     ...(session ? { session: { request: bootstrap.request, handle, directory, gate: () => gate, runtime, operationId: bootstrap.operationId ?? null, owner: bootstrap.owner ?? null,
       // An owned provider process that exits by itself ends the session through the same removal as an explicit close.
-      onProviderLoss: async () => { await release(); if (lease.cleanup.state === 'confirmed') finish(); } } } : {}) });
+      // First the adapter may say that a person ended it: the route is withdrawn at once, and its removal waits for that answer.
+      onProviderLoss: async exit => { askWhoEnded(exit); providerGone(); await release(); if (lease.cleanup.state === 'confirmed') finish(); } } } : {}) });
   // The effect is admitted for generation 1: a new route. Receipts carry the generation create returns.
   const context = bindConfiguration({ ...read, generation: 1, ...(admitted ?? {}) }, adapter.id);
 
@@ -1368,6 +1378,9 @@ export async function runAttachedController(directory, runtime = {}) {
         try { await recordRemoval(); await releaseUse(); lease.state = 'released'; lease.cleanup = { state: 'confirmed' }; }
         catch { lease.state = 'uncertain'; lease.cleanup = { state: 'unconfirmed', message: 'Configuration reference release remains unconfirmed after a failed local bind' }; }
       } else if (receipt) {
+        // Somebody may have closed the address during its first check. The check can fail a moment before the provider's program has ended.
+        if (typeof adapter.endedByHand === 'function' && !proofAuthorityLost()) await within(PROVIDER_EXIT_MS, () => providerExited);
+        await (whoEnded ??= Promise.resolve());  // from here on it is this removal that ends the program
         try { const removal = await removeRoute(); if (!removal.removed || removal.debt) Object.assign(lease, { state: 'uncertain', cleanup: debtOf(removal) }); else {lease.cleanup = {state:'confirmed'};await recordRemoval();await releaseUse();lease.cleanup={state:'confirmed'};} }
         catch { Object.assign(lease, { state: 'uncertain', cleanup: { state: 'unconfirmed', message: 'The route could not be withdrawn; close it again' } }); }
       } else { lease.state = 'uncertain'; lease.cleanup = {state:'unconfirmed',message:'Startup failed before an owned runtime receipt was returned'}; }
@@ -1394,12 +1407,23 @@ export async function runAttachedController(directory, runtime = {}) {
     await resolver.releaseConfigurationUse({owner:bootstrap.owner,providerId:adapter.id,handle});
   }
 
+  // Starts the look at who ended the provider's process. The record keeps a yes, so that whoever removes the route can stop
+  // reopening the address. A failed look says nothing.
+  function askWhoEnded(exit) {
+    if (!exit || typeof adapter.endedByHand !== 'function' || !receipt || whoEnded || releasing || lease.cleanup.state !== 'none') return;
+    if (!failure) lease.state = 'unverified';
+    proofAbort.abort(); void save().catch(() => {});
+    whoEnded = (async () => adapter.endedByHand(context, { exitCode: exit.exitCode ?? null }))()
+      .then(byHand => { if (byHand === true) lease.reason = 'ended-outside'; }, () => {});
+  }
+
   function release() {
     proofAbort.abort();
     patience.reset();
     if(!releasing)releasingAt=observeClock();
     releasing ??= (async () => {
       await creation;
+      await whoEnded;
       // Cleanup that was already confirmed (a failed start withdraws the route and releases its configuration reference before
       // `creation` settles) is final: a later release, such as the provider-loss callback, must not release the reference again.
       if (lease.cleanup.state === 'confirmed') {lease.state='released';await save();return;}

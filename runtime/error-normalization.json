@@ -48,6 +48,7 @@
     "provider_conflict": "provider_unavailable",
     "provider_failed": "provider_unavailable",
     "provider_not_running": "setup_required",
+    "provider_other_account": "provider_unavailable",
     "ETIMEDOUT": "provider_unavailable",
     "provider_create_failed": "provider_unavailable",
     "adapter_changed": "route_conflict",
