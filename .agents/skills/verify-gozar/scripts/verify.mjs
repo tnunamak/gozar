@@ -1,0 +1,237 @@
+#!/usr/bin/env node
+// Drives the installed gozar command the way a person does, on one computer, without an account or a tunnel.
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+class Failed extends Error {}
+class Blocked extends Error {}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function claim(name, passed, expected, seen) {
+  console.log(passed ? `PASS ${name}` : `FAIL ${name}: expected ${expected}; saw ${String(seen).slice(0, 600)}`);
+  if (!passed) throw new Failed(name);
+}
+
+// One fresh installation of the package, used by every journey of this run.
+function install(folder) {
+  const quiet = (command, args, cwd) => {
+    const out = spawnSync(command, args, { cwd, encoding: 'utf8' });
+    if (out.status !== 0) throw new Blocked(`${command} ${args.join(' ')} failed: ${out.error?.message ?? out.stderr.slice(-600)}`);
+    return out.stdout;
+  };
+  let file = process.env.GOZAR_PACKAGE && path.resolve(process.env.GOZAR_PACKAGE);
+  if (!file) {
+    if (!fs.existsSync(path.join(ROOT, 'packages/gozar-core/generated/gozar_core_bg.wasm'))) throw new Blocked('the WebAssembly core is not built; run bash scripts/build-wasm.sh first');
+    quiet('npm', ['pack', '--pack-destination', folder], ROOT);
+    file = path.join(folder, fs.readdirSync(folder).find(name => name.endsWith('.tgz')));
+  }
+  fs.writeFileSync(path.join(folder, 'package.json'), '{"private":true,"type":"module"}');
+  quiet('npm', ['install', '--ignore-scripts', '--omit=optional', '--no-audit', '--no-fund', file], folder);
+  return folder;
+}
+
+class Run {
+  constructor(installed, home, evidence) {
+    Object.assign(this, { installed, home, evidence, n: 0, closers: [] });
+    this.cli = path.join(installed, 'node_modules/@tnunamak/gozar/bin/gozar.mjs');
+    // Nothing of the person's own settings, routes or accounts is in this environment.
+    this.env = { HOME: home, GOZAR_HOME: path.join(home, 'state'), PATH: '/usr/bin:/bin', TMPDIR: home, LANG: 'C.UTF-8' };
+  }
+  file(name, value, mode = 0o600) {
+    const file = path.join(this.home, name);
+    fs.rmSync(file, { force: true });
+    fs.writeFileSync(file, JSON.stringify(value), { mode });
+    fs.chmodSync(file, mode);
+    return file;
+  }
+  start(args) {
+    const child = spawn(process.execPath, [this.cli, ...args], { cwd: this.home, env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = { child, stdout: '', stderr: '' }, number = String(++this.n).padStart(2, '0');
+    child.stdout.on('data', data => { out.stdout += data; });
+    child.stderr.on('data', data => { out.stderr += data; });
+    out.ended = new Promise(resolve => child.once('close', (code, signal) => {
+      out.code = code;
+      // A candidate token is a one-time secret; it stays out of the evidence.
+      const clean = `gozar ${args.join(' ')}\nexit=${code ?? signal}\nstdout:\n${out.stdout}\nstderr:\n${out.stderr}`.replace(/("candidateToken":)"[^"]*"/g, '$1"(left out)"');
+      fs.writeFileSync(path.join(this.evidence, `${number}.txt`), clean);
+      resolve(out);
+    }));
+    return out;
+  }
+  async call(...args) {
+    const out = this.start(args);
+    out.child.stdin.end();
+    const timer = setTimeout(() => out.child.kill('SIGKILL'), 40_000);
+    await out.ended;
+    clearTimeout(timer);
+    try { out.json = JSON.parse(out.stdout); } catch { out.json = null; }
+    return out;
+  }
+  async listen(server) {
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    this.closers.push(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+    return server.address().port;
+  }
+  // The person's own app. Its reply names itself, the path and what was sent.
+  async app(name, before = () => false) {
+    const port = await this.listen(http.createServer(async (request, response) => {
+      if (before(request, response)) return;
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      response.end(`${name} ${request.method} ${request.url} ${body}`);
+    }));
+    return { port, answers: async () => await ask(`http://127.0.0.1:${port}/own`) === `${name} GET /own ` };
+  }
+  running() {
+    return spawnSync('ps', ['-Ao', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n').filter(line => line.includes(this.home) && !line.includes('verify.mjs'));
+  }
+  async end() { for (const close of this.closers.reverse()) await close(); }
+}
+
+const ask = async (url, options = {}) => {
+  try { return await (await fetch(url, { ...options, headers: { connection: 'close' }, signal: AbortSignal.timeout(5000) })).text(); }
+  catch (error) { return { failed: error.cause?.code ?? error.name }; }
+};
+const closed = reply => reply?.failed === 'ECONNREFUSED';
+
+// Gozar accepts trusted extra providers (--registry-file). This one, from the package's own testing export, opens a real address on
+// this computer only. All of Gozar runs for real around it: the choice, the approval, the check of the address, the stop.
+async function route(run, app) {
+  const { fakeRegistry } = await import(pathToFileURL(path.join(run.installed, 'node_modules/@tnunamak/gozar/packages/gozar-node/testing.mjs')));
+  const registry = await fakeRegistry({ id: 'this-computer', label: 'This computer only', kinds: ['attached'], reach: 'this-device', transport: 'http', dir: path.join(run.home, 'registry') });
+  const flags = ['--registry-file', run.file('registry.json', registry.manifest), '--registry-root', registry.root, '--json'];
+  const query = run.file('query.json', { schemaVersion: 1, owner: 'verify-gozar', home: run.env.GOZAR_HOME, target: `127.0.0.1:${app.port}`, usage: { kind: 'attached' },
+    requirements: { reach: 'this-device', transport: 'any', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] } });
+  const listed = async () => {
+    const out = await run.call('routes', '--home', run.env.GOZAR_HOME, ...flags);
+    if (out.code !== 0) throw new Failed(`gozar routes exited ${out.code}: ${out.stderr}${out.stdout}`);
+    return out.json.routes;
+  };
+  const choose = async () => {
+    const catalog = await run.call('catalog', '--query-file', query, ...flags), [choice] = catalog.json?.candidates ?? [];
+    return { catalog, choice, approval: choice && { kind: 'route', candidateToken: choice.candidateToken, consentFactsDigest: choice.consentFactsDigest, disclosureRevision: choice.disclosure?.revision } };
+  };
+  const open = approvalFile => run.call('expose', '--query-file', query, '--approval-file', approvalFile, ...flags);
+  // An attached route lives as long as the command that opened it.
+  const hold = async approvalFile => {
+    const out = run.start(['expose', '--query-file', query, '--approval-file', approvalFile, ...flags]);
+    run.closers.push(async () => { out.child.stdin.end(); await Promise.race([out.ended, sleep(20_000)]); });
+    for (let wait = 0; wait < 300 && out.code === undefined && !out.stdout.includes('\n'); wait++) await sleep(100);
+    try { out.view = JSON.parse(out.stdout); } catch { out.view = null; }
+    if (out.view?.handle) out.handle = run.file('handle.json', out.view.handle);
+    return out;
+  };
+  return { flags, listed, choose, open, hold };
+}
+
+const journeys = {
+  async 'share-and-stop'(run) {
+    const app = await run.app('my-app'), way = await route(run, app), name = 'share-and-stop';
+    const { catalog, choice, approval } = await way.choose();
+    claim(`${name}/shows-the-choice`, catalog.code === 0 && choice?.eligible && choice.display.label === 'This computer only' && !!choice.disclosure.text && (await way.listed()).length === 0,
+      'one possible route with its disclosure, and none opened', `exit ${catalog.code}, ${catalog.stdout || catalog.stderr}`);
+    const invented = await way.open(run.file('invented.json', { ...approval, candidateToken: randomBytes(32).toString('hex') }));
+    claim(`${name}/needs-your-approval`, invented.code === 3 && (await way.listed()).length === 0, 'exit 3 and no route', `exit ${invented.code}, ${invented.stdout}`);
+    const readable = await way.open(run.file('readable.json', approval, 0o644));
+    claim(`${name}/keeps-the-approval-private`, readable.code !== 0 && (await way.listed()).length === 0, 'a refusal of an approval file that others can read', `exit ${readable.code}, ${readable.stdout}`);
+
+    const file = run.file('approval.json', approval), held = await way.hold(file), address = held.view?.published;
+    claim(`${name}/gives-an-address`, !!address && held.view.verification.status === 'verified' && new URL(address).port !== String(app.port), 'a checked address of its own', held.stdout || held.stderr);
+    const reply = await ask(`${address}/notes?a=1`, { method: 'POST', body: 'hello' });
+    claim(`${name}/reaches-the-app`, reply === 'my-app POST /notes?a=1 hello', "the app's own reply", JSON.stringify(reply));
+    const routes = await way.listed();
+    claim(`${name}/lists-it`, routes.length === 1 && routes[0].published === address, address, JSON.stringify(routes.map(item => item.published)));
+    const stop = await run.call('close', '--handle-file', held.handle, ...way.flags), after = await ask(address);
+    claim(`${name}/stops`, stop.code === 0 && stop.json.cleanup.state === 'confirmed' && closed(after), 'confirmed cleanup and a closed address', `exit ${stop.code}, ${stop.json?.cleanup?.state}, ${JSON.stringify(after)}`);
+    claim(`${name}/leaves-the-app-alone`, await app.answers(), 'the app still answers at its own port', 'no answer');
+    const again = await run.call('close', '--handle-file', held.handle, ...way.flags);
+    claim(`${name}/stop-twice`, again.code === 0 && again.json.cleanup.state === 'confirmed', 'the same answer', `exit ${again.code}, ${again.stdout}`);
+    const reused = await way.open(file);
+    claim(`${name}/approval-counts-once`, reused.code === 3 && closed(await ask(address)), 'exit 3 for a used approval', `exit ${reused.code}, ${reused.stdout}`);
+  },
+
+  async 'owner-gone'(run) {
+    const app = await run.app('my-app'), way = await route(run, app), name = 'owner-gone';
+    const { approval } = await way.choose(), held = await way.hold(run.file('approval.json', approval)), address = held.view?.published;
+    claim(`${name}/open`, typeof await ask(`${address}/`) === 'string', 'an open address', held.stdout || held.stderr);
+    const killed = Date.now();
+    held.child.kill('SIGKILL');
+    let reply;
+    do { await sleep(500); reply = await ask(address); } while (!closed(reply) && Date.now() - killed < 40_000);
+    claim(`${name}/address-closes`, closed(reply), 'a closed address within 40 seconds', `after ${Math.round((Date.now() - killed) / 1000)} s: ${JSON.stringify(reply)}`);
+    const status = await run.call('route-status', '--handle-file', held.handle, ...way.flags);
+    claim(`${name}/no-longer-offered`, status.code === 0 && status.json.published === null, 'no published address', `exit ${status.code}, ${status.json?.published}`);
+    const stop = await run.call('close', '--handle-file', held.handle, ...way.flags);
+    claim(`${name}/cleanup-can-be-finished`, stop.code === 0 && stop.json.cleanup.state === 'confirmed', 'confirmed cleanup', `exit ${stop.code}, ${stop.stdout}`);
+    let left;
+    for (let wait = 0; wait < 40 && (left = run.running()).length; wait++) await sleep(250);
+    claim(`${name}/nothing-keeps-running`, left.length === 0, 'no process of this route', left.join('\n'));
+    claim(`${name}/leaves-the-app-alone`, await app.answers(), 'the app still answers at its own port', 'no answer');
+  },
+
+  async 'own-address'(run) {
+    const name = 'own-address', { createServiceVerifier } = await import(pathToFileURL(path.join(run.installed, 'node_modules/@tnunamak/gozar/packages/gozar-node/service.mjs')));
+    const mine = await run.app('mine', createServiceVerifier()), other = await run.app('other', createServiceVerifier());
+    // The person's own HTTPS proxy, with a certificate that only this run trusts.
+    const key = path.join(run.home, 'key.pem'), cert = path.join(run.home, 'cert.pem');
+    const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert], { encoding: 'utf8' });
+    if (made.status !== 0) throw new Blocked(`openssl could not make a test certificate: ${made.error?.message ?? made.stderr.slice(-300)}`);
+    const ca = fs.readFileSync(cert);
+    let behind = mine.port;
+    const port = await run.listen(https.createServer({ key: fs.readFileSync(key), cert: ca }, (request, response) => {
+      request.pipe(http.request({ host: '127.0.0.1', port: behind, path: request.url, method: request.method, headers: request.headers }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); }));
+    }));
+    run.env.NODE_EXTRA_CA_CERTS = cert;
+    const origin = `https://localhost:${port}`, visit = () => new Promise(resolve => https.get(`${origin}/page`, { ca, agent: false }, async reply => { let text = ''; for await (const chunk of reply) text += chunk; resolve(text); }).on('error', error => resolve(error.code)));
+    const status = async () => { const out = await run.call('service', 'status', '--origin', origin, '--json'); return { out, verified: /"status":\s*"verified"/.test(out.stdout), failed: /"status":\s*"failed"/.test(out.stdout) }; };
+    const added = await run.call('service', 'add', '--origin', origin, '--target', `127.0.0.1:${mine.port}`, '--json'), first = await status();
+    claim(`${name}/checks-your-address`, added.code === 0 && first.verified && !first.failed, 'a verified address', `exit ${added.code}, ${first.out.stdout || added.stderr}`);
+    behind = other.port;
+    const wrong = await status();
+    claim(`${name}/notices-another-service`, wrong.failed && !wrong.verified, 'a failed check: the address now leads to another service', wrong.out.stdout);
+    behind = mine.port;
+    const back = await status();
+    claim(`${name}/notices-it-is-back`, back.verified && !back.failed, 'a verified address', back.out.stdout);
+    const removed = await run.call('service', 'remove', '--origin', origin, '--json'), list = await run.call('service', 'status', '--json');
+    claim(`${name}/forgets-it`, removed.code === 0 && list.code === 0 && !list.stdout.includes(origin), 'no record of the address', `exit ${removed.code}, ${list.stdout}`);
+    const page = await visit();
+    claim(`${name}/leaves-your-service-alone`, page === 'mine GET /page ', 'the page is still served', page);
+  },
+};
+
+const args = process.argv.slice(2), at = args.indexOf('--evidence-dir'), wanted = args[0];
+if (!wanted || wanted.startsWith('-') || (wanted !== 'all' && !journeys[wanted])) {
+  console.error(`usage: verify.mjs all|${Object.keys(journeys).join('|')} [--evidence-dir DIR]`);
+  process.exit(2);
+}
+fs.mkdirSync(path.resolve(at < 0 ? 'artifacts/verify-gozar' : args[at + 1]), { recursive: true });
+const evidence = fs.mkdtempSync(path.join(path.resolve(at < 0 ? 'artifacts/verify-gozar' : args[at + 1]), 'run-'));
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-gozar-'));
+let result = 0;
+try {
+  const folder = path.join(scratch, 'installed');
+  fs.mkdirSync(folder);
+  const installed = install(folder);
+  // The journeys don't depend on each other: each has its own home, app and ports.
+  await Promise.all(Object.keys(journeys).filter(name => wanted === 'all' || wanted === name).map(async name => {
+    const home = path.join(scratch, name), proof = path.join(evidence, name);
+    fs.mkdirSync(home, { mode: 0o700 });
+    fs.mkdirSync(proof);
+    const run = new Run(installed, home, proof);
+    try { await journeys[name](run); } catch (error) {
+      result = 1;
+      if (!(error instanceof Failed)) console.log(`${error instanceof Blocked ? 'BLOCKED' : 'FAIL'} ${name}: ${error.message}`);
+    } finally { await run.end(); }
+  }));
+} catch (error) {
+  result = 1;
+  console.log(`BLOCKED ${error.message}`);
+} finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+console.log(`Evidence: ${path.relative(process.cwd(), evidence)}`);
+process.exit(result);
