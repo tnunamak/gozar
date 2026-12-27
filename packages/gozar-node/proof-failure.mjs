@@ -37,17 +37,25 @@ export function failedProof(error, { progress = {}, elapsedMs, limit = null }) {
 }
 
 const MOUNT = 'For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.';
+const NETWORK = 'No answer came through the address. Check the network and that the app still runs, then start again.';
 /** What the person can do about an address that did not pass its first check. Without a known reason: the usual cause. */
 export function proofAdvice(failure) {
   const reason = codeOf(failure?.reason);
   if (!reason) return MOUNT;
-  const say = words => `${words} (${reason})`;
-  if (reason === 'DNS_PRIVATE_ADDRESS') return say('The name of the address leads into a private network. Correct its entry at the name server.');
-  if (failure.step === 'name-server') return say('The name server gave no usable answer for the address. A new name can take some minutes; then start again.');
-  if (failure.step === 'tls') return say("The certificate of the address was not accepted. Check the certificate and this computer's clock.");
-  if (['SETTINGS_UNREADABLE', 'ENOSPC', 'EDQUOT'].includes(reason)) return say('This computer could not finish the check. Free some disk space and check that Gozar can read its settings.');
-  if (/^HTTP_(429|50[234])$/.test(reason)) return say('The provider answered, but did not reach this app. Check that the app still runs, then start again.');
-  if (['FRAMES_BUFFERED', 'STREAM_INCOMPLETE'].includes(reason)) return say('The app answered, but the provider held back or cut off a stream. Start again, or choose another provider.');
-  if (inconclusive(failure)) return say('No answer came through the address. Check the network and that the app still runs, then start again.');
-  return MOUNT;
+  const { step } = failure;
+  const words = () => {
+    if (reason === 'DNS_PRIVATE_ADDRESS') return 'The name of the address leads into a private network. Correct its entry at the name server.';
+    if (reason === 'ENOTFOUND' || reason === 'DNS_NO_ADDRESS') return 'The name server does not know the address yet. A new name can take some minutes; then start again.';
+    if (step === 'name-server') return 'The name server gave no usable answer. Check the network, then start again.';
+    if (['ENOSPC', 'EDQUOT'].includes(reason)) return 'This computer could not finish the check. Free some disk space, then start again.';
+    if (reason === 'SETTINGS_UNREADABLE') return "Gozar could not read its saved settings on this computer. Check that its folder and the computer's key store can be opened.";
+    if (reason === 'CANCELLED') return 'The check was stopped before it ended. Start again.';
+    if (/^HTTP_(429|50[234])$/.test(reason)) return 'The address answered with an error, not with this app. Check that the app still runs, then start again.';
+    if (['FRAMES_BUFFERED', 'STREAM_INCOMPLETE'].includes(reason)) return "The app's answer came late or was cut off. Start again; if it happens again, choose another provider.";
+    // A connection can also break while the certificate is on its way; that says nothing about the certificate.
+    if (inconclusive(failure)) return NETWORK;
+    if (step === 'tls' || reason === 'PEER_MISMATCH') return "The certificate of the address was not accepted. Check the certificate and this computer's clock.";
+    return MOUNT;
+  };
+  return `${words()} (${reason})`;
 }
