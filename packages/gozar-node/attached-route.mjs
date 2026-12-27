@@ -223,6 +223,12 @@ async function dropBroker(id){
   if(brokers.get(id)===entry)brokers.delete(id);
 }
 
+/** The route has ended, perhaps closed by another process: free what this process held for it, or it can never end by itself. */
+export async function freeRouteHost(request){
+  const id=localKey(await canonicalHome(request.home,false),checkRef(request));
+  dropLease(id);await dropBroker(id);
+}
+
 // Fixture-host disposal is not route removal. Only resources created with
 // this exact effect dispatcher are ours, independent of a route's debt.
 export async function disposeTestingRouteHosts(owner) {
