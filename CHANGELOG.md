@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.2
+
+- **A refused address says what is wrong with it.** When the name server, the certificate or the provider was the reason, an app that uses `forward` was told to mount the service check, which it often had. Now the message names the real reason and what to do.
+
 ## 0.9.1
 
 - **A temporary public Tailscale address that somebody closes in its first seconds stays closed too**, and `forward` asks first.

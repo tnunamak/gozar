@@ -2,6 +2,8 @@
 // ended it. The reason is a system error's code or one of Gozar's own words for it, never a message, so it holds no path
 // of the address, no nonce and no token. It is made for people, but proof-patience.mjs also reads the reason: it decides whether an
 // address that fails a re-check stays published while Gozar looks again.
+import { inconclusive } from './proof-patience.mjs';
+
 const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /** A proof's own refusal, with the reason it will show. */
@@ -32,4 +34,28 @@ export function failedProof(error, { progress = {}, elapsedMs, limit = null }) {
   const known = error?.proof ?? progress, reason = codeOf(error?.proof?.reason) ?? reasonOf(error);
   return { step: STEPS.includes(known.step) ? known.step : stepOf(reason), request: requestOf(known.request), reason, elapsedMs: Math.max(0, Math.round(elapsedMs)),
     limit: limitOf(limit ?? error?.proof?.limit ?? error?.limit) };
+}
+
+const MOUNT = 'For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.';
+const NETWORK = 'No answer came through the address. Check the network and that the app still runs, then start again.';
+/** What the person can do about an address that did not pass its first check. Without a known reason: the usual cause. */
+export function proofAdvice(failure) {
+  const reason = codeOf(failure?.reason);
+  if (!reason) return MOUNT;
+  const { step } = failure;
+  const words = () => {
+    if (reason === 'DNS_PRIVATE_ADDRESS') return 'The name of the address leads into a private network. Correct its entry at the name server.';
+    if (reason === 'ENOTFOUND' || reason === 'DNS_NO_ADDRESS') return 'The name server does not know the address yet. A new name can take some minutes; then start again.';
+    if (step === 'name-server') return 'The name server gave no usable answer. Check the network, then start again.';
+    if (['ENOSPC', 'EDQUOT'].includes(reason)) return 'This computer could not finish the check. Free some disk space, then start again.';
+    if (reason === 'SETTINGS_UNREADABLE') return "Gozar could not read its saved settings on this computer. Check that its folder and the computer's key store can be opened.";
+    if (reason === 'CANCELLED') return 'The check was stopped before it ended. Start again.';
+    if (/^HTTP_(429|50[234])$/.test(reason)) return 'The address answered with an error, not with this app. Check that the app still runs, then start again.';
+    if (['FRAMES_BUFFERED', 'STREAM_INCOMPLETE'].includes(reason)) return "The app's answer came late or was cut off. Start again; if it happens again, choose another provider.";
+    // A connection can also break while the certificate is on its way; that says nothing about the certificate.
+    if (inconclusive(failure)) return NETWORK;
+    if (step === 'tls' || reason === 'PEER_MISMATCH') return "The certificate of the address was not accepted. Check the certificate and this computer's clock.";
+    return MOUNT;
+  };
+  return `${words()} (${reason})`;
 }

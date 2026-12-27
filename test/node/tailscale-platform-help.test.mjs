@@ -16,3 +16,10 @@ test('only Linux with systemd has a systemctl command, and operator uses a known
   assert.equal(tailscalePlatformHelp('linux',{systemd:false,username:'root'}).operator.command,undefined);
   assert.equal(tailscalePlatformHelp('linux',{systemd:false,username:null}).daemon.command,undefined);
 });
+
+test('macOS tells the person to open the Tailscale app', () => {
+  const help = tailscalePlatformHelp('darwin');
+  assert.match(help.daemon.text, /Open the Tailscale app and connect it/);
+  assert.match(help.operator.text, /Open the Tailscale app as the same user/);
+  assert.doesNotMatch(help.daemon.text, /administrator/);
+});

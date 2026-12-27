@@ -1566,6 +1566,41 @@ test('stand-in: an HTTP proof failure names the verifier integration step', asyn
   assert.equal(s.world.routes.size, 0);
 });
 
+test('stand-in: a refused address says what is wrong with it, whether the check threw or only did not pass', async t => {
+  const mount = /mount createServiceVerifier\(\)/;
+  const cases = [
+    [{ step: 'name-server', reason: 'ENOTFOUND' }, /name server does not know the address yet/],
+    [{ step: 'name-server', reason: 'DNS_NO_ADDRESS' }, /name server does not know the address yet/],
+    [{ step: 'name-server', reason: 'DNS_PRIVATE_ADDRESS' }, /leads into a private network/],
+    [{ step: 'name-server', reason: 'HTTP_503' }, /name server gave no usable answer/],
+    [{ step: 'name-server', reason: 'TIMEOUT' }, /name server gave no usable answer/],
+    [{ step: 'tls', reason: 'CERT_HAS_EXPIRED' }, /certificate of the address was not accepted/],
+    [{ step: 'answer', reason: 'PEER_MISMATCH' }, /certificate of the address was not accepted/],
+    [{ step: 'tls', reason: 'ECONNRESET' }, /No answer came through the address/],
+    [{ step: 'tls', reason: 'TIMEOUT' }, /No answer came through the address/],
+    [{ step: 'connect', reason: 'ECONNREFUSED' }, /No answer came through the address/],
+    [{ step: 'answer', reason: 'HTTP_502' }, /address answered with an error/],
+    [{ step: 'check', reason: 'ENOSPC' }, /Free some disk space/],
+    [{ step: 'check', reason: 'SETTINGS_UNREADABLE' }, /could not read its saved settings/],
+    [{ step: 'check', reason: 'CANCELLED' }, /stopped before it ended/],
+    [{ step: 'answer', reason: 'STREAM_INCOMPLETE' }, /came late or was cut off/],
+    [{ step: 'answer', reason: 'HTTP_404' }, mount],
+    [{ step: 'answer', reason: 'WRONG_IDENTITY' }, mount],
+  ];
+  for (const thrown of [true, false]) for (const [failure, words] of cases) {
+    const s = await standIn(t);
+    s.api.expose = async () => {
+      const route = { verification: { status: 'unverified', failure } };
+      if (!thrown) return route;
+      throw Object.assign(new Error('The service did not pass its challenge'), { code: 'verification_failed', route });
+    };
+    const error = await rejects(s.forward({ app: 'faravan', port: s.port, onAction: () => ({ approve: true }) }), thrown ? 'verification_failed' : 'provider_unavailable');
+    assert.match(error.message, words);
+    assert.ok(error.message.endsWith(`(${failure.reason})`), error.message);
+    if (words !== mount) assert.doesNotMatch(error.message, /createServiceVerifier/, 'this app is not asked to mount what it has');
+  }
+});
+
 test('stand-in: old cleanup cannot race the successor reconciling the same generation', async t => {
   const s = await standIn(t);
   const old = await published(s);
