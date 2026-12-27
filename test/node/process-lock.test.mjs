@@ -9,7 +9,7 @@ import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { acquireProcessLock, withProcessLock } from '../../packages/gozar-node/process-lock.mjs';
+import { acquireProcessLock, isProcessLockName, withProcessLock } from '../../packages/gozar-node/process-lock.mjs';
 import { withExclusiveLock } from '../../packages/gozar-node/service-state.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 
@@ -112,6 +112,21 @@ test('many waiters on a dead holder: exactly one wins at a time', async t => {
   await Promise.all(Array.from({ length: 8 }, worker));
   assert.equal(finished, 8);
   assert.equal(peak, 1, 'two waiters both took over the same stale lock');
+});
+
+test('the lock names every file that it makes, also while it takes over from a dead holder', async t => {
+  const path = join(await scratch(t), 'names.lock'), made = new Set();
+  const files = { readdir, unlink,
+    open: (name, flags, ...rest) => { made.add(basename(name)); return open(name, flags, ...rest); },
+    link: (from, to) => { made.add(basename(to)); return promisify(linkCallback)(from, to); } };
+  const { child, exited } = await startHolder(t, path);
+  child.kill('SIGKILL');
+  await exited;
+  await (await acquireProcessLock(path, { files }))();
+  assert.deepEqual([...made].map(name => /^names\.lock\.([a-z]+)/.exec(name)?.[1]).sort(), ['break', 'cand', 'owner'], 'each kind of file was made');
+  for (const name of [...made, 'names.lock']) assert.ok(isProcessLockName(path, name), name);
+  for (const name of ['names.lock2', 'xnames.lock', 'names.lock.owner2', 'names.lock.cand-', 'names.lock.break-1', 'other.lock.owner', 'names'])
+    assert.ok(!isProcessLockName(path, name), name);
 });
 
 test('a live holder is never broken, and non-blocking acquisition returns busy at once', async t => {
