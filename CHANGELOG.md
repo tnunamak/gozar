@@ -3,6 +3,7 @@
 ## 0.9.2
 
 - **A refused address says what is wrong with it.** When the name server, the certificate or the provider was the reason, an app that uses `forward` was told to mount the service check, which it often had. Now the message names the real reason and what to do.
+- **An address that would not close now closes.** `gozar close`, `route-status`, `routes` and `watch` could fail with "Unexpected cleanup reference entry", and the address stayed open. If you saw this message, run `gozar close` for that address again after the update.
 
 ## 0.9.1
 

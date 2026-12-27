@@ -3,6 +3,7 @@ import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {readdir,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {canonicalHome,trustedDirectory,privateDirectory,readRecord,withExclusiveLock} from './service-state.mjs';
+import {isProcessLockName} from './process-lock.mjs';
 import {atomicWrite} from './journal.mjs';
 import {canonicalDigest,peekConsentGrant} from './consent-token.mjs';
 import {unknownProperties,projectSession,projectDurable,projectExternal,recoveryHistory,propertiesFor} from './route-view.mjs';
@@ -582,7 +583,8 @@ async function cleanupRecords(home){
  let dir;try{dir=await cleanupDirectory(home);}catch(error){if(error.code==='ENOENT')return [];throw error;}
  const rows=[];
  for(const entry of await readdir(dir,{withFileTypes:true})){
-  if(entry.name==='.cleanup-lock')continue;
+  // The lock keeps its own files here, while a stop runs and after one was killed. They carry no cleanup authority.
+  if(entry.isFile()&&isProcessLockName('.cleanup-lock',entry.name))continue;
   // journal.atomicWrite creates only regular <record>.UUIDv4.tmp siblings.
   // Never read them as authority; symlinks and malformed authoritative records still fail closed.
   if(entry.isFile()&&/^[a-f0-9]{64}\.json\.[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/.test(entry.name))continue;

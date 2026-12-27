@@ -236,6 +236,27 @@ const journeys = {
     const page = await visit();
     claim(`${name}/leaves-your-service-alone`, page === '200 mine GET /page ', 'the page is still served', page);
   },
+
+  // A program that watches an address hears that it ended, from a stop in another terminal, and
+  // the watch itself ends instead of waiting for ever.
+  async 'watch-it-end'(run) {
+    const app = await run.app('my-app'), way = await route(run, app), name = 'watch-it-end';
+    const { approval } = await way.choose(), held = await way.hold(run.file('approval.json', approval)), address = held.view?.published;
+    claim(`${name}/open`, await ask(`${address}/`) === 'my-app GET / ', 'the app at an open address', held.stdout || held.stderr);
+    const watching = run.start(['watch', '--handle-file', held.handle, '--interval-ms', '250', ...way.flags]);
+    run.closers.push(async () => { watching.child.kill('SIGKILL'); await watching.ended; });
+    for (let wait = 0; wait < 100 && !watching.stdout.includes('\n'); wait++) await sleep(100);
+    const first = watching.stdout.trim().split('\n').map(line => { try { return JSON.parse(line); } catch { return null; } })[0];
+    claim(`${name}/says-it-is-open`, first?.route?.published === address, 'a first event naming the open address', watching.stdout || watching.stderr);
+    const stop = await run.call('close', '--handle-file', held.handle, ...way.flags);
+    await Promise.race([watching.ended, sleep(20_000)]);
+    const events = watching.stdout.trim().split('\n').map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+    const last = events.at(-1);
+    claim(`${name}/hears-the-end`, stop.code === 0 && watching.code === 0 && last?.type === 'terminal' && last.route.published === null,
+      'a terminal event with no address, and the watch ends with 0', `stop exit ${stop.code}, watch exit ${watching.code}, last ${JSON.stringify(last)}`);
+    claim(`${name}/the-address-is-gone`, closed(await ask(address)), 'a closed address', JSON.stringify(await ask(address)));
+    claim(`${name}/leaves-the-app-alone`, await app.answers(), 'the app still answers at its own port', 'no answer');
+  },
 };
 
 // These need a relay, a name server, Tailscale or somebody on the internet. bwrap gives each a space of its own: no network, none of

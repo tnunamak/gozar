@@ -37,6 +37,10 @@ const breakContentionCapMs = 2000;
 // Limits are measured with a clock that nobody can set: a wall clock that goes back would lengthen them.
 const steadyNow = () => performance.now();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Every name this lock uses beside others in its folder: the path itself, which callers keep as a private anchor, and the files
+// described above. A new kind of file has to be added here too.
+const uuidText = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const ownSuffix = new RegExp(`^(?:|\\.owner|\\.cand-${uuidText}|\\.break-${uuidText}-(?:0|[1-9][0-9]*))$`);
 const busy = message => Object.assign(new Error(message), { code: 'busy' });
 
 async function readRecord(path, files = filesOnDisk) {
@@ -291,6 +295,13 @@ export async function withProcessLock(path, action, options) {
   const release = await acquireProcessLock(path, options);
   try { return await action(); } finally { await release(); }
 }
+
+/**
+ * Whether `name` is one of the names that the lock at `path` uses in its own folder. For a reader of a folder that also holds a
+ * lock: these files say who holds it and nothing about the folder's records, and a killed holder leaves them behind. It judges the
+ * name only; the reader still checks that the entry is a regular file.
+ */
+export const isProcessLockName = (path, name) => name.startsWith(basename(path)) && ownSuffix.test(name.slice(basename(path).length));
 
 /**
  * Whether a live process holds the lock at `path`, read without taking it: true (a live holder), false (no
