@@ -127,13 +127,15 @@ async function subjectWorld(t, kind, fault) {
   };
 }
 
+// Gozar itself gives a start up to 120 s. A shorter limit here would end a slow but correct run; this one only ends a hang.
+const SETTLES = 240_000;
 async function settle(f) {
   try { return {route: await f.api.expose(f.request)}; }
   catch (error) { return {failure: error, route: error.route}; }
 }
 
 for (const kind of ['attached', 'session']) {
-  test(`an honest ${kind} initial proof publishes the route bound to its exact subject`, {timeout: 60000}, async t => {
+  test(`an honest ${kind} initial proof publishes the route bound to its exact subject`, {timeout: SETTLES}, async t => {
     const f = await subjectWorld(t, kind, null);
     const payload = randomBytes(96);
     const exposedAt = Date.now();
@@ -192,7 +194,7 @@ for (const kind of ['attached', 'session']) {
     }
   });
 
-  test(`a ${kind} initial proof with the wrong nonce is rejected without publication`, {timeout: 60000}, async t => {
+  test(`a ${kind} initial proof with the wrong nonce is rejected without publication`, {timeout: SETTLES}, async t => {
     const f = await subjectWorld(t, kind, 'wrong-nonce');
     const payload = randomBytes(96);
     const {failure, route} = await settle(f);
@@ -217,7 +219,7 @@ for (const kind of ['attached', 'session']) {
 }
 
 for (const [fault, claim] of [['wrong-endpoint', 'naming another endpoint'], ['stale-attempt', 'naming a stale attempt']]) {
-  test(`a session initial proof ${claim} is rejected without publication`, {timeout: 60000}, async t => {
+  test(`a session initial proof ${claim} is rejected without publication`, {timeout: SETTLES}, async t => {
     const f = await subjectWorld(t, 'session', fault);
     const payload = randomBytes(96);
     const {failure, route} = await settle(f);
