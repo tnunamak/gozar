@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createServiceVerifier } from '@tnunamak/gozar';
@@ -22,15 +23,15 @@ import { verification } from '../../packages/gozar-node/service-state.mjs';
 import { scratch, query } from './route-schema-check.mjs';
 import { ExactAttemptHost } from './consumer-host-fixture.mjs';
 import { installFakeTailscale } from './fake-tailscale.mjs';
-import { processRunning } from './process-fixtures.mjs';
+import { processRunning, processStillRunning } from './process-fixtures.mjs';
 
 const run = promisify(execFile);
 // Gozar removes an owned process by signalling its recorded pid and treats a zombie as gone. Node learns of the exit one event later, so a fixture
 // that only watched `exitCode` could still call a just-removed child present. This reads the same fact Gozar does.
-const liveChild = child => {
-  if (child.exitCode !== null || child.signalCode !== null) return false;
-  return processRunning(child.pid);
-};
+const ended = child => child.exitCode !== null || child.signalCode !== null;
+const liveChild = child => !ended(child) && processRunning(child.pid);
+// Gozar's fixture process asks this four times a second for as long as it runs, so it must not block.
+const childStillLive = async child => !ended(child) && await processStillRunning(child.pid) && !ended(child);
 
 export const PROVIDERS = ['localhost-run', 'tunnl-gg', 'lan', 'tailscale-funnel', 'tailscale-private'];
 const REQUIREMENTS = {
@@ -111,7 +112,7 @@ export async function providerWorld(t, providerId, { acknowledge, hold, tailscal
         child.once('exit', () => events.push({ at: 'remove', handle }));
         return { handle, pid: child.pid, stdout: announce, stderr: '', exitCode: null };
       } },
-      { kind: 'spawn', operation: 'read', handle: async ({ handle }) => ({ present: owned.get(handle)?.present() === true }) },
+      { kind: 'spawn', operation: 'read', handle: async ({ handle }) => ({ present: owned.has(handle) && await childStillLive(owned.get(handle).child) }) },
       { kind: 'spawn', operation: 'close', handle: async ({ handle }) => { owned.get(handle)?.child.kill(); return { closed: true }; } },
       publicFetch,
     ];
@@ -167,7 +168,10 @@ export async function providerWorld(t, providerId, { acknowledge, hold, tailscal
       } },
       { kind: 'spawn', operation: 'read', handle: async ({ handle }) => {
         const entry = owned.get(handle);
-        return entry?.present() === true ? { present: true } : { present: false, exitCode: entry?.child.exitCode ?? null };
+        if (entry && await childStillLive(entry.child)) return { present: true };
+        // The process can be gone a moment before Node knows its exit code; an answer without the code would say that a signal ended it.
+        if (entry && !ended(entry.child)) await once(entry.child, 'exit');
+        return { present: false, exitCode: entry?.child.exitCode ?? null };
       } },
       { kind: 'spawn', operation: 'close', handle: async ({ handle }) => { owned.get(handle)?.child.kill('SIGTERM'); return { closed: true }; } },
       publicFetch,

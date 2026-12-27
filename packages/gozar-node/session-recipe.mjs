@@ -207,16 +207,19 @@ export function sessionRecipeEffects({ adapter, readContext, request, handle, di
       const start = { type: 'start', adapterId: definition.id, consent: true };
       let started = await allocation.command(start).catch(error => { throw error?.code === 'route_conflict' ? refused(error) : error; });
       // The preferred port was free when it was read, but the provider process exited before announcing: something took the port before
-      // the listener started. Any other failed start (a host error, a proof failure) is not retried.
+      // the listener started. A provider that can tell when a person ended its address (`endedByHand`) refuses a port with an error code;
+      // after code 0 somebody may have closed the address, so nothing opens again here. Any other failed start (a host error, a proof
+      // failure) is not retried.
       // Once every owned resource of that attempt is proven gone, start once more in the same session; the fresh read then picks the next free port.
-      if ((!allocation.heldProbe || !started.snapshot.candidate) && allocation.providerExitedBeforeAnnouncing && triedPreferredPort(started.snapshot, journal, providerPort)) {
+      const refusedPort = allocation.exitBeforeAnnouncing && !(allocation.exitBeforeAnnouncing.exitCode === 0 && typeof adapter.endedByHand === 'function');
+      if ((!allocation.heldProbe || !started.snapshot.candidate) && refusedPort && triedPreferredPort(started.snapshot, journal, providerPort)) {
         const again = await allocation.restart(start);
         if (again) started = again;
       }
       if (!allocation.heldProbe || !started.snapshot.candidate) {
         // Nothing was announced. The controller removes through the same receipt, so a start that changed nothing ends confirmed and one that did stays debt.
         const failure = await sessionStartFailure(started.snapshot, { home, adapterId: adapter.id, loadDefinitionFor: runtime.loadDefinition, portHoldersOf: runtime.portHolders, sessionPort: port });
-        throw runtimeFailure(Object.assign(failure, { cleanupReceipt: receipt() }));
+        throw runtimeFailure(Object.assign(failure, { cleanupReceipt: receipt(), providerExit: allocation.exitBeforeAnnouncing }));
       }
       // The origin names the one provider port this session took; the other candidates are free again for others. An https origin on 443 names no port.
       const taken = Number(new URL(started.snapshot.candidate).port || 443);

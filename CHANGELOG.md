@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1
+
+- **A temporary public Tailscale address that somebody closes in its first seconds stays closed too**, and `forward` asks first.
+- **Better advice when another Tailscale account is signed in and switching back does not help.** Sign in to the account that you want to keep, remove every other one, and add them again only when the message is gone.
+
 ## 0.9.0
 
 - **An address survives a switch to another Tailscale account.** Tailscale serves only the addresses of the account that is signed in. Before, Gozar took a lasting address for closed after a switch: an app could forget it, and it was open to the internet again when somebody switched back, with nothing left that could close it. Now Gozar keeps it, says that another account is signed in, and goes on with the same address after switching back, without a question. An address that you stop meanwhile stays listed until Gozar has removed it in its own account. This holds for addresses from earlier versions too, also when the other account is signed in at the first start after the update.
