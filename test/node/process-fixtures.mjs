@@ -1,5 +1,5 @@
 // Process facts that tests read from the operating system. Linux reads /proc; macOS has no /proc, so it asks ps.
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 
@@ -22,4 +22,16 @@ export function processRunning(pid) {
   }
   const result = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
   return result.status === 0 && result.stdout.trim() !== '' && !result.stdout.trim().startsWith('Z');
+}
+
+/**
+ * The same answer without holding up this process. For checks that repeat: on macOS each one starts `ps`, and several fixtures that
+ * look four times a second would otherwise leave the test process no time for anything else.
+ */
+export async function processStillRunning(pid) {
+  if (process.platform === 'linux') return processRunning(pid);
+  const state = await new Promise(resolve => execFile('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }, (error, stdout) =>
+    // ps ends with 1 for a process that does not exist. Any other failure says nothing about it; the next look asks again.
+    resolve(error && error.code !== 1 ? null : stdout.trim())));
+  return state === null || (state !== '' && !state.startsWith('Z'));
 }

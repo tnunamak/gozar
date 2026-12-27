@@ -24,7 +24,7 @@ import { defaultHome } from './default-home.mjs';
 import { adoptDisclosureRevision, consentDisclosureRevision } from './adopt-disclosure.mjs';
 import {currentRouteReview} from './route-consent.mjs';
 import {consentReview,consentSnapshot} from './consent-facts.mjs';
-import {instructionAction,OTHER_ACCOUNT_REMOVAL} from './error-normalizer.mjs';
+import {instructionAction,OTHER_ACCOUNT_LAST_RESORT,OTHER_ACCOUNT_REMOVAL} from './error-normalizer.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
 
@@ -524,7 +524,7 @@ async function elsewhere(record, facet, ctx, observed) {
   if (!observed.account) return !stands;
   return await facet.hasAccount?.(ctx, pin.account) !== false;
 }
-const otherAccountRefusal = () => refuse('provider_unavailable', 'The provider of this address is signed in to another account. Nothing was changed. Switch back to the account that the address was made with. If no account brings the address back, remove the accounts that you no longer use from the provider.',
+const otherAccountRefusal = () => refuse('provider_unavailable', `The service that carries this address is signed in to another account. Nothing was changed. Switch back to the account that the address was made with. ${OTHER_ACCOUNT_LAST_RESORT}`,
   { reason: 'other-account' });
 async function lookFor(record, facet, ctx) {
   const observed = await facet.observe(ctx);
