@@ -436,7 +436,7 @@ test('12. crash after intent, then a different foreign rule appears: uncertain, 
   const listed = (await w.run('status', {})).result.routes[0];
   assert.equal(listed.state, 'releasing');
   assert.deepEqual(listed.cleanupDebt, { reason: 'unattributed-rule', port: 8443 });
-  const dismissed = await w.run('release', { routeId: 'coordinator', mode: 'dismiss' });
+  const dismissed = await w.run('release', { routeId: 'coordinator', mode: 'dismiss', keepIfEnded: false });
   assert.equal(dismissed.result.removed, true);
   assert.deepEqual(await w.records(), []);
   assert.deepEqual(w.state.config, foreign);
@@ -1888,6 +1888,50 @@ test('who closed it: an app with an approval of its own is told before anything 
   await own.ensure(at8443, { adapterId: 'tailscale-private' });
   clearProvider(own);
   assert.equal((await own.run('release', keep)).result?.removed, true, 'a private address asks nobody');
+});
+
+test('who closed it: dismissing the leftover of a public address asks before anything is forgotten', async t => {
+  const dismiss = { routeId: 'coordinator', mode: 'dismiss' };
+  const leftover = async adapterId => {
+    const w = await world(t, { crash: 'after-apply' });
+    assert.equal((await w.ensure(at8443, { adapterId })).crashed, 'SIGKILL');
+    w.edit(addPath(adapterId === 'tailscale-private'));
+    assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.cleanupDebt?.reason, 'unattributed-rule');
+    return w;
+  };
+  const w = await leftover('tailscale-funnel');
+  const standing = structuredClone(w.state.config), saved = await w.mint(at8443);
+  for (let round = 0; round < 2; round++) {
+    const told = await w.run('release', dismiss);
+    assert.equal(told.error?.code, 'stopped_by_user', JSON.stringify(told));
+    assert.equal(told.error.reason, 'ended-outside');
+    assert.equal((await w.record()).state, 'releasing', 'the route is still known');
+  }
+  // The approval that the app saved before does not open it, also not after the leftover is gone by hand.
+  clearProvider(w);
+  const start = await w.run('ensure', { ...saved.query, approval: saved.approval });
+  assert.equal(start.error?.reason, 'ended-outside', JSON.stringify(start));
+  assert.deepEqual(w.state.config, {});
+  w.edit(state => { state.config = structuredClone(standing); });
+  assert.equal((await w.run('release', { ...dismiss, keepIfEnded: false })).result?.removed, true);
+  assert.deepEqual(await w.records(), []);
+  assert.equal(await reasonOf(w), undefined);
+  assert.deepEqual(w.state.config, standing, 'the rule stays');
+  // A stop by the user is stronger than either answer.
+  const stoppedOne = await leftover('tailscale-funnel');
+  await stoppedOne.gozar('stop', '--route', 'coordinator');
+  for (const keepIfEnded of [true, false]) assert.equal((await stoppedOne.run('release', { ...dismiss, keepIfEnded })).error?.code, 'stopped_by_user');
+  assert.equal((await stoppedOne.records()).length, 1);
+  const own = await leftover('tailscale-private');
+  assert.equal((await own.run('release', dismiss)).result?.removed, true, 'a private address asks nobody');
+  // A provider that this version of the app does not load can't say whether its address was public. So the call asks here too.
+  const unknown = await leftover('tailscale-funnel');
+  const [file] = await unknown.records();
+  await writeFile(join(unknown.home, 'routes', file), JSON.stringify({ ...await unknown.record(), adapterId: 'not-loaded' }));
+  const asked = await unknown.run('release', dismiss);
+  assert.equal(asked.error?.reason, 'ended-outside', JSON.stringify(asked));
+  assert.equal((await unknown.records()).length, 1);
+  assert.equal((await unknown.run('release', { ...dismiss, keepIfEnded: false })).result?.removed, true);
 });
 
 // The rule stays under the computer's old name, so there is where the look has to be.

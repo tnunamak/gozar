@@ -11,6 +11,7 @@
 - **One unanswered check no longer takes a lasting address down.** While your app keeps running, `routeStatus` keeps an address within 15 seconds of a good check and shows the `failure` beside it. A wrong answer, a pause, a stop or a fourth unanswered check takes it down. The ordinary watch looks every 60 seconds, so there one unanswered look still takes the address down, unless something else checked it within the 15 seconds before.
 - **An approved lasting address comes back by itself when Tailscale starts after the app.** A managed start waits while Tailscale starts, is not connected, or does not carry the address yet. It shows `down` with `retrying: true`, and puts the same address on again. When Tailscale is not connected, `down.words` says to start it and sign in. Before, the start ended and the person had to switch it on by hand.
 - **A removal that Tailscale could not do while it was stopped is tried again.** Until then `cleanup` is `unconfirmed`.
+- **`releaseRoute` with `mode: 'dismiss'` now fails with `stopped_by_user` and `reason: 'ended-outside'` until the app passes `keepIfEnded: false`.** This holds for what is left of a public address, and for a provider that is not available. An app that calls it has to handle this: end its saved approval, then call with `keepIfEnded: false`. Nothing changes for a private address.
 - The Tailscale setup steps show a command only on a system where it works, and with the real user name in it.
 
 ## 0.7.6

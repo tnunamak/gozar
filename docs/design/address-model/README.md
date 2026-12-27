@@ -38,6 +38,7 @@ All in `packages/gozar-node/durable-route.mjs`, unless another file is named.
 | `Allow` | `gozar allow`: `allowRoute` |
 | `Remove`, `Removing`, `Removed` | `removeListener` for a stop or a release |
 | `Drop`, `KeepDelete`, `EndYes`, `Dropped` | `removeRoute` in `forward.mjs`, `releaseRoute` with `keepIfEnded` |
+| `Dismiss`, `DismissAsk`, `DismissYes`, `Dismissed` | `releaseRoute` with `mode: 'dismiss'`; `DismissYes` is the app that ends its saved approval |
 
 Not in the model: Tailscale away (nothing is written then), hand-back, adoption, private addresses, a write whose answer is
 lost, and two routes. The tests in `test/node/durable-routes.test.mjs` cover the first five.

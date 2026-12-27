@@ -289,7 +289,7 @@ The record and its exact intended rule are written and fsynced before the provid
 |---|---|
 | Intent, no receipt, rule absent | `lost`; ensure may restore only the pinned origin. A public one asks first. |
 | Intent with empty-slot evidence, exact deep-equal rule at the pinned identity and slot, no foreign claim | `creating`; ensure reads back, saves a receipt, verifies and publishes without another provider write. Release or user stop removes by exact compare-and-delete. |
-| Intent with missing empty-slot evidence, a different rule, or a foreign claim | `uncertain`; release keeps cleanup debt and dismiss may drop that released record while leaving the rule. |
+| Intent with missing empty-slot evidence, a different rule, or a foreign claim | `uncertain`; release keeps cleanup debt and dismiss may drop that released record while leaving the rule. For a public address dismiss is refused first (`stopped_by_user`, reason `ended-outside`), and `keepIfEnded: false` drops it after the app has ended its saved approval. |
 | Receipt present | Normal reconciliation and exact compare-and-delete. |
 
 Existing records without empty-slot evidence remain conservative. Status does not save a receipt or publish an interrupted create. A different provider identity remains `address_changed` for publication; removal reads only the pinned identity, including after a node rename.
