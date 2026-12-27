@@ -64,7 +64,7 @@ import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } fr
 import { consentReview, safeSetupAction } from './consent-facts.mjs';
 import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
-import { gozarError, normalizeError, instructionAction } from './error-normalizer.mjs';
+import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
@@ -100,6 +100,7 @@ const LOOK_AGAIN_MS = 2000;
 const GONE = Symbol('the step went on without an answer');
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const NOT_CONNECTED = 'Not reachable right now: the service that carries this address is not connected on this computer. Start it and check that you are signed in; Gozar then brings the address back.';
+const OTHER_ACCOUNT = 'Not reachable right now: the service that carries this address is signed in to another account on this computer. Switch back to the account that the address was made with; Gozar then brings the address back.';
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.
@@ -702,6 +703,7 @@ export class ManagedRun {
     this.lastOrigin = null;      // the last announced verified origin (seeded from the record's origin)
     this.downSince = null;       // the current outage observation
     this.downCause = null;       // why it is down, for the snapshot: 'provider' when the address failed its check
+    this.removalWords = null;    // why the last removal is still owed, when the person can help
     this.waitWords = null;       // what a start that waits for its approved address tells the person, when they can help
     this.halted = null;
     this.backEvent = null;       // the latest recovery observation, for first 'back' replay
@@ -1012,7 +1014,13 @@ export class ManagedRun {
    * through here. When somebody else ended a lasting address, the engine keeps the route until the approval saved here has ended
    * too; a removal without that would forget who closed it.
    */
-  removeRoute(handle) {
+  async removeRoute(handle) {
+    const removed = await this.sendRemoval(handle);
+    this.removalWords = removed?.cleanup?.message === OTHER_ACCOUNT_REMOVAL ? OTHER_ACCOUNT_REMOVAL : null;
+    return removed;
+  }
+
+  sendRemoval(handle) {
     return this.track((async () => {
       const remove = extra => this.api.closeRoute({ home: this.home, handle, mode: 'remove', ...extra });
       try {
@@ -1629,6 +1637,8 @@ export class ManagedRun {
     // Starting, stopped and signed out look the same here. Only the person can end the last two, so the wait says what to do.
     if (view?.state === 'unknown' && failure?.reason === 'PROVIDER_NOT_RUNNING')
       return Object.assign(gozarError('provider_unavailable', 'The provider of the retained route is not connected'), { waitWords: NOT_CONNECTED });
+    if (view?.state === 'unknown' && failure?.reason === 'PROVIDER_OTHER_ACCOUNT')
+      return Object.assign(gozarError('provider_unavailable', 'The provider of the retained route is signed in to another account'), { waitWords: OTHER_ACCOUNT });
     if (view?.state === 'unverified' && inconclusive(failure) && view.cleanup?.state === 'none' &&
         view.consentFactsDigest === saved.factsDigest && this.servesTarget(view))
       return gozarError('provider_unavailable', 'The retained address does not answer yet');
@@ -2250,10 +2260,10 @@ export class ManagedRun {
         retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : this.waitWords ?? 'Not reachable right now. Gozar keeps trying.' } : null,
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
-          words: 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
+          words: this.removalWords ?? 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
         : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none',
-          next: debt && (this.settleExpired || this.unsavedDebt) ? { retrying: false,
-            words: this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
+          next: debt && (this.settleExpired || this.unsavedDebt || this.removalWords) ? { retrying: false,
+            words: this.removalWords && !this.unsavedDebt ? this.removalWords : this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
               : 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
       protection: this.protection,
       operationId: record?.run.operationId ?? null,
@@ -2460,6 +2470,7 @@ export class ManagedRun {
         (view?.cleanup?.state && view.cleanup.state !== 'none')) return 'lost';
     const verified = view?.state === 'usable' && view.verification?.status === 'verified' &&
       typeof view.published === 'string' && view.published ? view.published : null;
+    this.waitWords = !verified && view?.verification?.failure?.reason === 'PROVIDER_OTHER_ACCOUNT' ? OTHER_ACCOUNT : null;
     if (verified) {
       if (view.verification.failure) {
         // In doubt: the last check failed, and the route stands on an older proof. That keeps an address
@@ -2584,7 +2595,8 @@ export class ManagedRun {
           const removed = await this.removeRoute(handle);
           if (!await this.removalOwed(removed, record)) break;
           if (!this.managed && attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
-          if (!this.removing) { this.removing = true; this.touch(); }
+          if (!this.removing) this.removing = true;
+          this.touch();
           await this.nap(this.backoff(Math.min(attempt, 30)));
         }
       } finally { if (this.removing) { this.removing = false; this.touch(); } }

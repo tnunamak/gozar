@@ -201,9 +201,26 @@ start tries again without a question. Only when a write was sent and its outcome
 when it is certain; an error answer to a write is not enough, so the Tailscale adapter reads the rules again.
 
 A restart of Tailscale or of the computer is not an ending: Tailscale saves its rules, and has loaded them before it says
-that it runs. Signing out of Tailscale, or switching to another Tailscale account, is different. The rules are
-then not there any more, and under the same computer name Gozar can't tell that from a person who closed the address, so
-it asks.
+that it runs. Signing out of Tailscale is different. Tailscale then forgets the account and its rules, and under the
+same computer name Gozar can't tell that from a person who closed the address, so it asks.
+
+**Another account** is not an ending either. Tailscale keeps the rules of each account apart and serves only those of the
+one that is signed in. A rule that is missing now is served again when somebody switches back. So the intent and the
+receipt name the account (`account`), and every look says which one it read (`elsewhere` in the code):
+
+| Call, while another account is signed in | What happens |
+|---|---|
+| `ensureRoute`, `suspendRoute` | Fail with `provider_unavailable` and `reason: "other-account"`. Nothing is written or noted, and an approval is not used up. |
+| `closeRoute`, `releaseRoute`, `gozar stop` | The route stays listed as `releasing`, with a message. The next call in the right account finishes it; after `gozar stop` the next `ensureRoute` does too. A route that Gozar had paused is forgotten at once, because its rule stands nowhere. |
+| `routeStatus`, `watchRoutes` | Show `unknown` with the failure `PROVIDER_OTHER_ACCOUNT`, never `lost`. |
+
+- An account that Tailscale no longer lists can't come back. Then the rules of today count, as before.
+- Tailscale tells the account only to its operator. Without an answer, the exact rule counts when it stands, and a
+  missing one proves nothing.
+- A record from an earlier version takes the account over at the first start that sees its exact rule. Until then it behaves as before.
+- A switch exactly between the look and the write can put a new rule into the other account when both lists are the
+  same, usually empty. It carries the first account's name, so nobody reaches it. Gozar doesn't publish it, and asks
+  when the first account is back.
 
 [The model](https://github.com/tnunamak/gozar/tree/main/docs/design/address-model) checks these rules, with somebody
 closing the address between any two steps.
@@ -416,7 +433,8 @@ A provider's durable rules change only through an optional `durable` facet on it
 
 | Method | What it does |
 |---|---|
-| `observe(ctx)` | Reads the provider's rules and returns `{ identity, snapshot, version }`. `version` is an opaque token for compare-and-set. |
+| `observe(ctx)` | Reads the provider's rules and returns `{ identity, snapshot, version }`. `version` is an opaque token for compare-and-set. A provider that keeps the rules of several accounts apart adds `account`: a fixed ID of the one it read, or `null` when it can't tell. |
+| `hasAccount(ctx, account)` | Optional, with `account`. `false` only when the provider certainly has that account no longer. |
 | `slots(snapshot)` | Lists the places a route can take, each as `{ slot, origin, permitted }`. |
 | `read(snapshot, slot)` | Returns the rule in a slot, or `null`. |
 | `own(snapshot, slot)` | Optional. The part of the slot that belongs to a route, or `null`, when others can share the slot. Without it, a route owns the whole slot. |

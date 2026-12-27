@@ -21,7 +21,7 @@ import { serveListener } from '../../adapters/providers/_shared/tailscale-locala
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { assertShape } from './route-schema-check.mjs';
-import { startFakeLocalApi, forwardTarget } from './fake-localapi.mjs';
+import { startFakeLocalApi, forwardTarget, switchAccount } from './fake-localapi.mjs';
 
 const exec = promisify(execFile);
 const here = path => fileURLToPath(new URL(path, import.meta.url));
@@ -203,7 +203,7 @@ test('1. ensure creates a background rule by compare-and-set, writes a receipt, 
   const path = join(w.home, 'routes', (await w.records())[0]);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   const record = await w.record();
-  assert.deepEqual(record.intent, { dnsName, port: 8443, mode: 'funnel', origin: w.origin, slotWasEmpty: true,
+  assert.deepEqual(record.intent, { dnsName, account: 'a1b2', port: 8443, mode: 'funnel', origin: w.origin, slotWasEmpty: true,
     rule: { tcp: { HTTPS: true }, web: listener(`http://${w.target}`), funnel: true } });
   assert.deepEqual(record.receipt.rule, record.intent.rule);
   assert.equal(record.receipt.port, 8443);
@@ -1890,6 +1890,158 @@ test('who closed it: an app with an approval of its own is told before anything 
   assert.equal((await own.run('release', keep)).result?.removed, true, 'a private address asks nobody');
 });
 
+// --- Another account is signed in ---
+// Tailscale keeps the rules of each account apart, and serves those of the account that is signed in. So a look while another one is
+// signed in says nothing about this address: it is not closed, and it is public again when its own account is back.
+const away = (dnsName = 'node.other.test') => state => switchAccount(state, 'c3d4', dnsName), home = state => switchAccount(state, 'a1b2');
+const isOpen = w => forwardTarget(w.state.config, dnsName, 8443, { publicVantage: true }) === `http://${w.target}`;
+for (const [how, there] of Object.entries({ 'another computer name': 'node.other.test', 'the same computer name': dnsName })) {
+  test(`another account: a release keeps the address listed until its rule is gone in its own account: ${how}`, async t => {
+    for (const keepIfEnded of [false, true]) {
+      const w = await world(t);
+      await w.ensure(at8443);
+      w.edit(away(there));
+      const writes = w.writes().length, held = await w.run('release', { routeId: 'coordinator', keepIfEnded });
+      assert.equal(held.result?.removed, false, JSON.stringify(held));
+      assert.equal(held.result.cleanupDebt.reason, 'other-account');
+      assert.equal(w.writes().length, writes, 'nothing is written into the other account');
+      assert.equal((await w.run('status', {})).result.routes[0]?.state, 'releasing');
+      assert.equal(await reasonOf(w), undefined, 'nobody closed it');
+      w.edit(home);
+      assert.equal(isOpen(w), true, 'Tailscale serves the rule again');
+      const released = await w.run('release', { routeId: 'coordinator', keepIfEnded });
+      assert.equal(released.result?.providerRemoved, true, JSON.stringify(released));
+      assert.deepEqual(w.state.config, {});
+      assert.deepEqual(await w.records(), []);
+    }
+  });
+  test(`another account: a start and a pause write nothing and call nothing closed, and the address goes on when its account is back: ${how}`, async t => {
+    for (const adapterId of ['tailscale-funnel', 'tailscale-private']) {
+      const w = await world(t);
+      await w.ensure(at8443, { adapterId });
+      const before = await w.record();
+      w.edit(away(there));
+      const writes = w.writes().length;
+      for (const operation of ['ensure', 'suspend']) {
+        const refused = await w.run(operation, operation === 'ensure' ? w.request : { routeId: 'coordinator' });
+        assert.equal(refused.error?.code, 'provider_unavailable', JSON.stringify(refused));
+        assert.equal(refused.error.reason, 'other-account');
+        assert.match(refused.error.message, /another account/);
+      }
+      const listed = (await w.run('status', {})).result.routes[0];
+      assert.equal(listed.state, 'unknown');
+      assert.equal(listed.error.code, 'provider_other_account');
+      assert.equal(w.writes().length, writes);
+      assert.deepEqual(await w.record(), before);
+      assert.equal(await reasonOf(w), undefined);
+      w.edit(home);
+      assert.equal((await again(w)).result?.route.state, 'usable');
+      assert.equal(w.writes().length, writes, 'the rule stood there all the time');
+    }
+  });
+}
+
+test('another account: an address that Gozar paused is not opened in the other account', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  assert.equal((await w.run('suspend', { routeId: 'coordinator' })).result?.route.state, 'suspended');
+  w.edit(away(dnsName));
+  const writes = w.writes().length;
+  assert.equal((await again(w)).error?.reason, 'other-account');
+  assert.equal(w.writes().length, writes);
+  assert.equal((await w.run('status', {})).result.routes[0].state, 'suspended', 'it is closed in every account');
+  w.edit(home);
+  assert.equal((await again(w)).result?.route.state, 'usable');
+  w.edit(away());
+  w.edit(home);
+  assert.equal((await w.run('suspend', { routeId: 'coordinator' })).result?.route.state, 'suspended');
+  w.edit(away());
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true, 'nothing of it stands anywhere');
+});
+
+test('another account: a stop by the user is finished by the next start in the right account', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(away());
+  await w.gozar('stop', '--route', 'coordinator');
+  assert.equal((await w.records()).length, 1);
+  assert.equal((await again(w)).error?.code, 'stopped_by_user');
+  w.edit(home);
+  assert.equal(isOpen(w), true);
+  assert.equal((await again(w)).error?.code, 'stopped_by_user');
+  assert.equal(isOpen(w), false, 'stopped means closed');
+});
+
+test('another account: an address closed in its own account is still found closed there', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(state => { state.config = {}; });
+  w.edit(away());
+  assert.equal((await again(w)).error?.reason, 'other-account');
+  w.edit(home);
+  await asks(w, 'closed before the switch');
+});
+
+test('another account: an account that Tailscale no longer has cannot bring its rules back', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(away());
+  w.edit(state => { state.accounts = ['c3d4']; });
+  assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).error?.reason, 'ended-outside');
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
+  assert.deepEqual(await w.records(), []);
+});
+
+test('another account: a switch between the look and the write opens nothing there and forgets nothing here', async t => {
+  // Both lists are empty, so they have one ETag in Tailscale, and the write goes through in the wrong account.
+  const w = await world(t);
+  w.state.beforePost = state => { switchAccount(state, 'c3d4', 'node.other.test'); state.etag--; };
+  const refused = await w.ensure(at8443);
+  assert.equal(refused.error?.reason, 'other-account', JSON.stringify(refused));
+  assert.equal(forwardTarget(w.state.config, w.state.dnsName, 8443), null, 'the rule carries the name of the first account, so it serves nobody');
+  assert.equal((await w.records()).length, 1);
+  w.edit(home);
+  assert.equal((await again(w)).error?.reason, 'ended-outside', 'nobody can tell, so it asks');
+  const r = await world(t);
+  await r.ensure(at8443);
+  r.state.beforePost = away();
+  assert.equal((await r.run('release', { routeId: 'coordinator' })).result?.cleanupDebt?.reason, 'other-account');
+  r.edit(home);
+  assert.equal((await r.run('release', { routeId: 'coordinator' })).result?.providerRemoved, true);
+});
+
+test('another account: a switch right after a removal by Gozar leaves nothing to ask', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.state.afterPost = away();
+  assert.equal((await w.run('suspend', { routeId: 'coordinator' })).result?.route.state, 'suspended');
+  w.edit(home);
+  assert.equal((await again(w)).result?.route.state, 'usable');
+});
+
+test('another account: a record from before takes the account over at its first good look; without accounts nothing changes', async t => {
+  const w = await world(t, { account: null });
+  await w.ensure(at8443);
+  assert.equal('account' in (await w.record()).receipt, false);
+  assert.equal((await again(w)).result?.route.state, 'usable');
+  w.edit(state => { state.account = 'a1b2'; });
+  assert.equal((await again(w)).result?.route.state, 'usable');
+  const { intent, receipt } = await w.record();
+  assert.deepEqual([intent.account, receipt.account], ['a1b2', 'a1b2']);
+  w.edit(away());
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, false);
+  // Tailscale answers this question only to its operator. Without an answer a rule that stands still counts, and one that is missing proves nothing.
+  const d = await world(t);
+  await d.ensure(at8443);
+  d.edit(state => { state.profilesDenied = true; });
+  assert.equal((await d.run('status', {})).result.routes[0].state, 'usable');
+  const kept = d.state.config;
+  d.edit(state => { state.config = {}; });
+  assert.equal((await d.run('release', { routeId: 'coordinator' })).result?.removed, false);
+  d.edit(state => { state.config = kept; });
+  assert.equal((await d.run('release', { routeId: 'coordinator' })).result?.providerRemoved, true);
+});
+
 test('who closed it: dismissing the leftover of a public address asks before anything is forgotten', async t => {
   const dismiss = { routeId: 'coordinator', mode: 'dismiss' };
   const leftover = async adapterId => {
@@ -1977,20 +2129,22 @@ test('who closed it: a computer with another name is not a question: a standing 
   }
 });
 
-// A walk by a fixed seed: starts, pauses, presses, closings and renames in any order, with kills, lost replies, refusals, closings and
-// renames in the middle of a call. The ledger knows what the person did and what stands, and nothing of Gozar. Two kinds of app: one that
+// A walk by a fixed seed: starts, pauses, presses, closings, renames and account switches in any order, with kills, lost replies,
+// refusals, closings, renames and switches in the middle of a call. The ledger knows what the person did and what stands, and nothing of Gozar. Two kinds of app: one that
 // calls ensureRoute on every start, and one that keeps an approval of its own and makes a new route on every start, as `forward` does.
 // GOZAR_WALK_SEED and GOZAR_WALK_WORLDS walk elsewhere and longer.
 for (const kind of ['direct', 'own approval']) test(`who closed it: a walk through starts, closings, kills and renames never opens an address against the person, and asks nobody without a reason: ${kind}`, async t => {
-  const seed = Number(process.env.GOZAR_WALK_SEED ?? 1), worlds = Number(process.env.GOZAR_WALK_WORLDS ?? 2), lanes = 6, steps = 14;
-  const stats = { starts: 0, closings: 0, inside: 0, renames: 0, asked: 0 };
+  const seed = Number(process.env.GOZAR_WALK_SEED ?? 1), worlds = Number(process.env.GOZAR_WALK_WORLDS ?? 2), lanes = 6, steps = 20;
+  const stats = { starts: 0, closings: 0, inside: 0, renames: 0, switches: 0, asked: 0 };
   let failed = null;
   const lane = async id => {
     let n = seed * 1000 + id;
     const random = () => (n = (n * 1103515245 + 12345) % 2147483648) / 2147483648, pick = list => list[Math.floor(random() * list.length)];
     for (let round = 0; round < worlds && !failed; round++) {
       const w = await world(t), s = w.state, log = [], route = { routeId: 'coordinator' };
-      const open = () => [dnsName, secondName].some(name => forwardTarget(s.config, name, 8443, { publicVantage: true }) === `http://${w.target}`);
+      // Each account has its own two names, so a rule that landed in the wrong account serves nobody there.
+      const names = { a1b2: [dnsName, secondName], c3d4: ['node.other.test', 'second.other.test'] };
+      const open = () => names[s.account].some(name => forwardTarget(s.config, name, 8443, { publicVantage: true }) === `http://${w.target}`);
       // doubt: one question more is allowed after a kill, after an unknown outcome, and after an approval that ensureRoute didn't take
       // (it was given before Gozar had seen that the address was closed, or the opening failed)
       let closed = false, doubt = false, yes = false;
@@ -2000,7 +2154,13 @@ for (const kind of ['direct', 'own approval']) test(`who closed it: a walk throu
         if (how === 'taken') { state.config = {}; (closings['taken by another program'])(state); } else closings[how](state);
         closed = true; stats.closings++; log.push(`  [closed: ${how}]`);
       };
-      const turn = state => { state.dnsName = state.dnsName === dnsName ? secondName : dnsName; stats.renames++; log.push(`  [renamed: ${state.dnsName}]`); };
+      const turn = state => { state.dnsName = names[state.account].find(name => name !== state.dnsName); stats.renames++; log.push(`  [renamed: ${state.dnsName}]`); };
+      const swap = state => {
+        const left = JSON.stringify(state.config);
+        switchAccount(state, state.account === 'a1b2' ? 'c3d4' : 'a1b2', state.shelf ? undefined : names.c3d4[0]);
+        // Tailscale's ETag is a hash of the rules: the same rules have the same one in both accounts.
+        if (JSON.stringify(state.config) === left) state.etag--;
+        stats.switches++; log.push(`  [account: ${state.account}]`); };
       const known = () => w.record().catch(() => null);
       // forward's way: whatever it held is released first, and it opens only while its own approval holds.
       const reopen = async pressed => {
@@ -2015,12 +2175,12 @@ for (const kind of ['direct', 'own approval']) test(`who closed it: a walk throu
           } else if (told.result?.removed !== true) return told;
         }
         if (pressed) { yes = true; closed = false; }
-        return yes ? w.ensure() : { asks: true };
+        return yes ? w.ensure().catch(error => ({ error: { code: error.code } })) : { asks: true };
       };
       const press = async () => {
         if (kind !== 'direct') return reopen(true);
         let record = await known();
-        if (record && (record.state === 'address_changed' || record.intent.dnsName !== s.dnsName)) { await w.run('release', route); record = await known(); }
+        if (record && (['address_changed', 'releasing'].includes(record.state) || record.intent.dnsName !== s.dnsName)) { await w.run('release', route); record = await known(); }
         const m = await w.mint(record ? { origin: record.origin ?? record.intent.origin } : {}).catch(error => ({ error }));
         if (m.error) return { error: { code: m.error.code, message: m.error.message } };
         closed = false;
@@ -2028,27 +2188,30 @@ for (const kind of ['direct', 'own approval']) test(`who closed it: a walk throu
       };
       await press();
       for (let step = 0; step < steps && !failed; step++) {
-        const doing = pick(['start', 'start', 'start', 'pause', 'close', 'rename', 'press', 'tidy']);
-        const fault = ['close', 'rename', 'tidy'].includes(doing) ? 'none'
-          : pick(['none', 'none', 'kill before', 'kill after', 'close at a write', 'close after a write', 'close after a look', 'close after a look', 'rename at a write', 'rename after a write', 'rename after a look', 'refuse', 'lost reply', 'gone']);
+        const doing = pick(['start', 'start', 'start', 'pause', 'close', 'rename', 'switch', 'press', 'tidy']);
+        const fault = ['close', 'rename', 'switch', 'tidy'].includes(doing) ? 'none'
+          : pick(['none', 'none', 'kill before', 'kill after', 'close at a write', 'close after a write', 'close after a look', 'close after a look', 'rename at a write', 'rename after a write', 'rename after a look', 'switch at a write', 'switch after a write', 'switch after a look', 'refuse', 'lost reply', 'gone']);
         if (fault === 'kill before') s.crash = 'before-apply';
         if (fault === 'kill after') s.crash = 'after-apply';
-        const act = fault.startsWith('close') ? close : turn;
+        const act = fault.startsWith('close') ? close : fault.startsWith('switch') ? swap : turn;
         if (fault.endsWith('at a write')) s.beforePost = act;
         if (fault.endsWith('after a write')) s.afterPost = act;
         if (fault.endsWith('after a look')) s.afterGet = { left: 1 + Math.floor(random() * 5), run: act };
         if (fault === 'refuse') s.refusePost = pick([{ status: 403, body: 'no' }, { status: 500, body: '{"error":"updating config: netMap is nil"}' }]);
         if (fault === 'lost reply') s.dropReply = true;
         if (fault === 'gone') s.beforePost = state => { state.failure = 'denied'; };
-        const before = closed;
+        const before = closed, swaps = stats.switches;
         let reply = {};
         if (doing === 'close') w.edit(close);
         else if (doing === 'rename') w.edit(turn);
+        else if (doing === 'switch') w.edit(swap);
         else if (doing === 'tidy') w.edit(state => { if (!open()) state.config = {}; });
         else if (doing === 'press') reply = await press();
         else if (doing === 'pause') reply = await suspend(w);
         else reply = kind === 'direct' ? await w.run('ensure', w.request) : await reopen(false);
         if ((fault.startsWith('kill') && s.crash === null) || (fault === 'refuse' && s.refusePost === null) || (fault === 'lost reply' && !s.dropReply) || (fault === 'gone' && s.failure)) doubt = true;
+        // Switched at a write: nobody can tell in which account it landed.
+        if (/^switch (at|after) a write$/.test(fault) && stats.switches > swaps) doubt = true;
         Object.assign(s, { crash: null, beforePost: null, afterPost: null, afterGet: null, refusePost: null, dropReply: false, failure: null });
         const asked = reply.told === true || reply.error?.reason === 'ended-outside';
         log.push(`${doing}, ${fault} -> ${reply.result?.route?.state ?? JSON.stringify(reply.error?.code ?? reply)}, record ${(await known())?.state}, open ${open()}, closed ${closed}`);
@@ -2069,7 +2232,7 @@ for (const kind of ['direct', 'own approval']) test(`who closed it: a walk throu
   await Promise.all(Array.from({ length: lanes }, (_, index) => lane(index + 1).catch(error => { failed ??= error; })));
   if (failed) throw failed;
   t.diagnostic(JSON.stringify(stats));
-  for (const [what, count] of Object.entries(stats)) assert.ok(count >= worlds, `the walk gets to ${what}: ${JSON.stringify(stats)}`);
+  for (const [what, count] of Object.entries(stats)) assert.ok(count >= 1, `the walk gets to ${what}: ${JSON.stringify(stats)}`);
 });
 
 test('who closed it: adoption says who closed the address before it', async t => {

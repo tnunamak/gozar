@@ -164,6 +164,26 @@ export async function getNode(ctx) {
   return { dnsName, funnelPorts };
 }
 
+// The signed-in account. Tailscale keeps the serve config of each account ("login profile") apart and serves only the current one:
+//   ipn/ipnlocal/serve.go     reloadServeConfigLocked: the config is stored under the current profile's ID
+//   ipn/localapi/localapi.go  serveProfiles: GET profiles/current is one LoginProfile, GET profiles/ is the list of them; both need write
+//                             permission, so a reader who is not the operator gets 403
+//   ipn/prefs.go              LoginProfile { ID, ... }: random, made once per account, empty for one that is not saved yet
+// Nobody has to be able to answer this: null means unknown.
+async function profiles(ctx, path) {
+  try {
+    const reply = await requestFor(ctx, `/localapi/v0/profiles/${path}`);
+    return reply.status === 200 ? JSON.parse(reply.body) : null;
+  } catch { return null; }
+}
+const profileId = profile => typeof profile?.ID === 'string' && profile.ID ? profile.ID : null;
+export const getAccount = async ctx => profileId(await profiles(ctx, 'current'));
+export async function getAccounts(ctx) {
+  const list = await profiles(ctx, '');
+  return Array.isArray(list) ? list.map(profileId) : null;
+}
+export const accountChanged = () => typed('provider_unavailable', 'Tailscale switched to another account during this look: retry', 'retry');
+
 // Ask how this tailnet can allow 'serve' (HTTPS certificates) or 'funnel' (these and Funnel for this node).
 //   ipn/localapi/localapi.go  serveQueryFeature: POST query-feature?feature=NAME, read permission. "This request itself does
 //                             not directly enable the feature"; it passes the question to the control server.
