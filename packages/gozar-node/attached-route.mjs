@@ -1038,7 +1038,7 @@ export async function runAttachedController(directory, runtime = {}) {
   };
   const nonce = randomBytes(32).toString('hex');
   const lastView = () => ({...projectAttached(expired()&&visibleLease().state==='usable'?{...visibleLease(),state:'unverified'}:visibleLease(), { handle, now: now() }),operationId:bootstrap.operationId??null,...(lease.consentChange?{consentChange:lease.consentChange}:{}),consentFactsDigest:lease.approvedReview?.consentFactsDigest??bootstrap.consentReview?.consentFactsDigest??null});
-  let resourceRemoval=null, whoEnded=null, providerGone;
+  let resourceRemoval=null, whoEnded=null, exitBeforeReceipt=null, providerGone;
   const providerExited = new Promise(resolve => { providerGone = resolve; });
   let saving = Promise.resolve();
   // The lease record names its boot: a reader on a known other boot takes the lease as gone; one that cannot read its own boot cannot adopt it.
@@ -1341,6 +1341,7 @@ export async function runAttachedController(directory, runtime = {}) {
       if(ownerLost){await closeForwarding();throw gozarError('verification_failed','The owner released the lease before the route was created');}
       providerCreateStarted = true;
       receipt = await adapter.create(context, plan);
+      lookWhoEnded(exitBeforeReceipt);
       if(receipt?.adapterId!==adapter.id||receipt.resourceKey!==plan.resourceKey||receipt.generation!==context.generation||
         receipt.operationId!==undefined&&receipt.operationId!==(bootstrap.operationId??null))throw gozarError('provider_unavailable','The adapter returned a receipt for another allocation');
       if(expired())throw gozarError('verification_failed','The session lifetime has expired');
@@ -1378,7 +1379,9 @@ export async function runAttachedController(directory, runtime = {}) {
         try { await recordRemoval(); await releaseUse(); lease.state = 'released'; lease.cleanup = { state: 'confirmed' }; }
         catch { lease.state = 'uncertain'; lease.cleanup = { state: 'unconfirmed', message: 'Configuration reference release remains unconfirmed after a failed local bind' }; }
       } else if (receipt) {
-        // Somebody may have closed the address during its first check. The check can fail a moment before the provider's program has ended.
+        // Somebody may have closed the address while its program still started, or during its first check. The check can fail a moment
+        // before the program has ended.
+        lookWhoEnded(cause.providerExit ?? exitBeforeReceipt);
         if (typeof adapter.endedByHand === 'function' && !proofAuthorityLost()) await within(PROVIDER_EXIT_MS, () => providerExited);
         await (whoEnded ??= Promise.resolve());  // from here on it is this removal that ends the program
         try { const removal = await removeRoute(); if (!removal.removed || removal.debt) Object.assign(lease, { state: 'uncertain', cleanup: debtOf(removal) }); else {lease.cleanup = {state:'confirmed'};await recordRemoval();await releaseUse();lease.cleanup={state:'confirmed'};} }
@@ -1409,8 +1412,13 @@ export async function runAttachedController(directory, runtime = {}) {
 
   // Starts the look at who ended the provider's process. The record keeps a yes, so that whoever removes the route can stop
   // reopening the address. A failed look says nothing.
+  // Before the start has its receipt there is nothing to withdraw yet: the exit is kept, and the start looks when it has it.
   function askWhoEnded(exit) {
-    if (!exit || typeof adapter.endedByHand !== 'function' || !receipt || whoEnded || releasing || lease.cleanup.state !== 'none') return;
+    if (releasing) return;
+    if (receipt) lookWhoEnded(exit); else exitBeforeReceipt = exit;
+  }
+  function lookWhoEnded(exit) {
+    if (!exit || typeof adapter.endedByHand !== 'function' || !receipt || whoEnded || lease.cleanup.state !== 'none') return;
     if (!failure) lease.state = 'unverified';
     proofAbort.abort(); void save().catch(() => {});
     whoEnded = (async () => adapter.endedByHand(context, { exitCode: exit.exitCode ?? null }))()

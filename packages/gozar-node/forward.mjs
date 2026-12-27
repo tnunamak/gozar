@@ -64,7 +64,7 @@ import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } fr
 import { consentReview, safeSetupAction } from './consent-facts.mjs';
 import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
-import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
+import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_LAST_RESORT, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
@@ -100,7 +100,7 @@ const LOOK_AGAIN_MS = 2000;
 const GONE = Symbol('the step went on without an answer');
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const NOT_CONNECTED = 'Not reachable right now: the service that carries this address is not connected on this computer. Start it and check that you are signed in; Gozar then brings the address back.';
-const OTHER_ACCOUNT = 'Not reachable right now: the service that carries this address is signed in to another account on this computer. Switch back to the account that the address was made with; Gozar then brings the address back. If no account brings it back, remove the accounts that you no longer use from that service.';
+const OTHER_ACCOUNT = `Not reachable right now: the service that carries this address is signed in to another account on this computer. Switch back to the account that the address was made with; Gozar then brings the address back. ${OTHER_ACCOUNT_LAST_RESORT}`;
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.

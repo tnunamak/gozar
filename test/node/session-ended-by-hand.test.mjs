@@ -11,9 +11,9 @@ import { providerWorld } from './session-provider-fixtures.mjs';
 
 const run = promisify(execFile);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check, what, ms = 40_000) {
+async function until(check, what, { ms = 40_000, state } = {}) {
   for (const end = Date.now() + ms; Date.now() < end; await wait(50)) { const value = await check(); if (value) return value; }
-  assert.fail(`timed out: ${what}`);
+  assert.fail(`timed out: ${what}${state ? `\n${state()}` : ''}`);
 }
 const answerOf = step => ({ stepId: step.id, stepRevision: step.revision, generation: step.generation, approve: true });
 const programOf = w => [...w.owned.values()].at(-1).child;
@@ -62,9 +62,10 @@ test('tailscale-private: a private address that somebody closed gives no reason,
 });
 
 /** The fixture host proves only addresses that it acknowledged; here the app is `forward`, which asks for each new one. */
-async function forwarded(t, { beforeCheck, inCheck } = {}) {
+async function forwarded(t, { beforeCheck, inCheck, inStart, before } = {}) {
   let looked = false;
-  const w = await providerWorld(t, 'tailscale-funnel', { hold: async () => { if (!looked) { looked = true; await inCheck?.(w); } }, acknowledge: async request => {
+  const w = await providerWorld(t, 'tailscale-funnel', { before: before && ((effect, input) => before(w, effect, input)),
+    hold: async () => { if (!looked) { looked = true; await inCheck?.(w); } }, acknowledge: async request => {
     if (w.events.filter(event => event.at === 'ack').length === 1) await beforeCheck?.(w);
     w.host.approvesChallengeAuthority = () => true;
     return { acknowledged: true, origin: request.origin, handle: { id: request.handle.id, generation: request.handle.generation }, attemptId: request.attemptId };
@@ -76,11 +77,20 @@ async function forwarded(t, { beforeCheck, inCheck } = {}) {
   const asked = await until(() => ['needs-you', 'off'].includes(route.snapshot().status) && route.snapshot(), 'the first question');
   assert.equal(asked.status, 'needs-you', JSON.stringify(asked.error));
   await route.answer(answerOf(asked.step));
+  const began = Date.now(), seen = [];
+  const note = setInterval(() => {
+    const { status, error, step, cleanup } = route.snapshot();
+    const line = JSON.stringify({ status, error: error && { code: error.code, message: error.message }, step: step && { kind: step.kind, reason: step.reason }, cleanup: cleanup?.state, events: w.events.length });
+    if (line !== seen.at(-1)?.line) seen.push({ after: Date.now() - began, line });
+  }, 100);
+  t.after(() => clearInterval(note));
+  const state = () => [...seen.map(({ after, line }) => `${after} ms ${line}`), JSON.stringify(w.events)].join('\n');
   const opened = () => w.events.filter(event => event.at === 'allocate').length;
-  if (beforeCheck || inCheck) return { w, route, opened };
+  if (inStart) { await until(() => opened() === 1, 'its program runs'); await inStart(w); }
+  if (beforeCheck || inCheck || inStart || before) return { w, route, opened, state };
   await until(() => route.snapshot().status === 'on', 'the address is on');
   assert.equal(opened(), 1);
-  return { w, route, opened };
+  return { w, route, opened, state };
 }
 
 test('forward asks before it opens a public address again that somebody closed with Tailscale\'s own command', async t => {
@@ -100,24 +110,34 @@ test('forward opens the address again by itself after a crash of Tailscale', asy
   await until(() => opened() === 2 && route.snapshot().status === 'on', 'on again without a question');
 });
 
-// The end of the program can reach Gozar before the first check has failed, or a moment after it.
+// Gozar reads what the program says for two seconds, reads the address back, and then checks it. The end of the program can reach Gozar
+// before the check has failed, or a moment after it.
+const inReadBack = end => {
+  let done = false;
+  return { before: async (w, effect, input) => {
+    if (done || w.ownedNow() === 0 || input.longRunning || input.args?.[1] !== 'status') return;
+    done = true; await end(w); await wait(800);
+  } };
+};
 const EARLY = {
+  ...Object.fromEntries([200, 1000, 1700].map(ms => [`${ms} ms after its program started`, end => ({ inStart: async w => { await wait(ms); await end(w); } })])),
+  'while it is read back': inReadBack,
   'before its first check': end => ({ beforeCheck: async w => { await end(w); await wait(800); } }),
   'during its first check': end => ({ inCheck: end }),
 };
 test('an address that ends before its first check has passed', { concurrency: true }, async t => {
   await Promise.all(Object.entries(EARLY).flatMap(([when, at]) => [
     t.test(`forward asks before it opens a public address again that somebody closed ${when}`, async t => {
-      const { route, opened } = await forwarded(t, at(w => command(w, 'funnel', 'reset')));
+      const { route, opened, state } = await forwarded(t, at(w => command(w, 'funnel', 'reset')));
       const asked = await until(() => {
         const now = route.snapshot();
         assert.ok(opened() <= 1, 'nothing opens again without an answer');
         assert.notEqual(now.status, 'off', JSON.stringify(now.error));
         return now.status === 'needs-you' && opened() === 1 && now;
-      }, 'the question');
+      }, 'the question', { state });
       assert.equal(asked.step.reason, 'approval-ended');
       await route.answer(answerOf(asked.step));
-      await until(() => route.snapshot().status === 'on', 'on after the answer');
+      await until(() => route.snapshot().status === 'on', 'on after the answer', { state });
       assert.equal(opened(), 2);
     }),
     t.test(`forward keeps the approval of a public address whose Tailscale crashed ${when}`, async t => {
