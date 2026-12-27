@@ -282,8 +282,8 @@ test('a short wait in the queue is not used up by the pause for another process'
   const exited = new Promise(resolve => child.once('exit', resolve));
   t.after(async () => { child.kill('SIGKILL'); await exited; });
   await writeFile(`${path}.cand-other`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: await processIdentity(child.pid) }), { mode: 0o600 });
-  // The clock stands still, so this does not depend on the speed of the computer.
-  const now = performance.now();
+  // The clock stands still, so this does not depend on the speed of the computer. Whole, so that the 400 ms stay 400.
+  const now = Math.round(performance.now());
   t.mock.method(performance, 'now', () => now);
   const paused = [], timer = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { paused.push(ms); return timer(run, ms === 400 ? 20_000 : ms, ...rest); });
