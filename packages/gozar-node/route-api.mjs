@@ -29,7 +29,7 @@ import { runSetupOperation, readSetupOperation, cancelSetupOperation } from './s
 import {offeredConfiguration,readConfigurationDraft,clearConfigurationInput} from './embedding-setup.mjs';
 import {withRouteOperation,routeGuidanceScope,listRecordedRoutes,recordOperationView,operationReferenceForRoute,retainedOperationView,recordPendingReferenceCleanup,retryRecordedReferenceCleanup,referenceCleanupDebt} from './route-operations.mjs';
 import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,listCleanupReferences} from './route-operations.mjs';
-import {attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
+import {freeRouteHost,attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
 import {validateSocketDirectory} from './runtime-sockets.mjs';
 import {catalogFactsFor} from './catalog-facts.mjs';
@@ -240,9 +240,14 @@ export function createRouteApi(deps = {}) {
     }
     return viewStatus(request,{adapters:await adapters(),...deps.view,...(observe&&observing()?{observe}:{})});
   },request);
-  const routeStatus = async request => observed(request, await statusOf(request, false));
+  const look = async (request, observe) => {
+    const view = await statusOf(request, observe);
+    if (view.state === 'released' && view.cleanup.state === 'confirmed' && ['attached','session'].includes(view.handle.kind)) await freeRouteHost(request).catch(() => {});
+    return observed(request, view);
+  };
+  const routeStatus = request => look(request, false);
   // The watch's read (internal, not part of the public API): the same view, observed rather than proven when a host acknowledgment is declared.
-  const observeRoute = request => guard(async () => withRouteGuidance(request, await observed(request, await statusOf(request, true))));
+  const observeRoute = request => guard(async () => withRouteGuidance(request, await look(request, true)));
 
   const api = {
     catalogRoutes: query => guard(()=>verified(async () => (await inventoryHome(query), buildCatalog(query, { ...await shared(query), profileHome: deps.profileHome,

@@ -89,18 +89,48 @@ async function readApproval(options, { needed }) {
 }
 async function readRef(options){const file=await readJson(required(options,'handle-file'),'The handle file');return {home:file.home??options.home??defaultHome(),handle:file.handle??file};}
 
-/** Resolves when the lease holder (stdin) ends or the process is asked to stop. */
-function untilReleased(stdin) {
+/**
+ * Resolves 'ended' when the lease holder (stdin) ends or the process is asked to stop, and 'released' when the
+ * route itself ends first, for example closed by another process. Only a terminal watch event counts as released:
+ * a failed check, or a route in doubt or down and retrying, keeps the command holding. Whichever way it ends,
+ * the watch is aborted and every listener is removed, so nothing keeps the process alive afterwards.
+ */
+function untilHeldEnds(stdin, api, ref) {
   return new Promise(resolve => {
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-    const done = () => {
-      stdin.off('end', done); stdin.off('close', done); stdin.off('error', done);
-      for (const signal of signals) process.off(signal, done);
-      resolve();
+    const controller = new AbortController();
+    let settled = false;
+    const done = value => {
+      if (settled) return;
+      settled = true;
+      stdin.off('end', ended); stdin.off('close', ended); stdin.off('error', ended);
+      for (const signal of signals) process.off(signal, ended);
+      stdin.pause?.();
+      controller.abort();
+      resolve(value);
     };
-    stdin.once('end', done); stdin.once('close', done); stdin.once('error', done);
-    for (const signal of signals) process.once(signal, done);
+    const ended = () => done('ended');
+    stdin.once('end', ended); stdin.once('close', ended); stdin.once('error', ended);
+    for (const signal of signals) process.once(signal, ended);
     stdin.resume();
+    if (typeof api.watchRoutes !== 'function') return;
+    (async () => {
+      while (!controller.signal.aborted) {
+        try {
+          for await (const event of api.watchRoutes({ ...ref, signal: controller.signal })) {
+            if (event?.type === 'terminal' || event?.route?.state === 'released') { done('released'); return; }
+          }
+          return;
+        } catch {
+          if (controller.signal.aborted) return;
+          // One failed look must not end the command: wait, then watch again.
+          await new Promise(waited => {
+            const timer = setTimeout(waited, 1000);
+            controller.signal.addEventListener('abort', () => { clearTimeout(timer); waited(); }, { once: true });
+          });
+        }
+      }
+    })();
   });
 }
 
@@ -172,8 +202,20 @@ const commandsRun = {
     if (view.handle.kind !== 'attached') return 0;
     // An attached route lives only while this process does: closing stdin (or a signal) ends it.
     err('The route is held by this process. Close stdin to end it.');
-    await untilReleased(stdin);
+    const ref = { home: request.home, handle: view.handle };
+    if (await untilHeldEnds(stdin, api, ref) === 'released') {
+      err('The route was closed elsewhere.');
+      return 0;
+    }
     try {
+      // An outside close can race stdin ending or a signal: a route already released is not closed again.
+      if (typeof api.routeStatus === 'function') {
+        try {
+          if ((await api.routeStatus(ref)).state === 'released') { err('The route was closed elsewhere.'); return 0; }
+        } catch (error) {
+          if (normalizeError(error).code === 'route_not_found') { err('The route was closed elsewhere.'); return 0; }
+        }
+      }
       const closed = await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' });
       if (closed.cleanup.state !== 'confirmed') {
         err('Route cleanup is unconfirmed. Check the route before trying again.');
