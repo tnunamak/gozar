@@ -1,11 +1,11 @@
 ---
 name: verify-gozar
-description: Build Gozar, install the package fresh, and prove that sharing a local app, stopping it, losing its owner, and keeping your own HTTPS address work through the real command. Use when a change affects these user journeys.
+description: Build Gozar, install the package fresh, and prove through the real command and a real app that a person gets an address only after a yes, keeps or loses it as they expect, and hears why when something goes wrong. Use when a change affects what a person or an app sees of Gozar.
 ---
 
 ## Launch
 
-From the repository root, with Node.js 22.13 or newer, npm, `openssl`, and the Rust tools from "Develop" in the README:
+From the repository root, with Node.js 22.13 or newer, npm, `openssl`, `script`, `bwrap` (bubblewrap, for the closed space; Linux only), and the Rust tools from "Develop" in the README:
 
 ```sh
 bash scripts/build-wasm.sh
@@ -16,27 +16,28 @@ The script packs this checkout and installs the package into a new folder, so it
 
 Each journey has its own home folder, Gozar state, app and ports, and an environment without your settings. No account, tunnel, tailnet or public address is used, and your own routes aren't read or changed.
 
+Journeys that need the outside world run in a closed space without a network. There, stand-ins play the two relays, the public name server, Tailscale and a visitor from outside. Gozar itself runs unchanged: a small file that loads first sends each outside connection to its stand-in. `outside.mjs` is the world, `outside-journeys.mjs` the person, and `app.mjs` an app as a developer would build it.
+
 ## Doctor
 
 - `BLOCKED the WebAssembly core is not built`: run the build above.
 - `Unsafe service state path`: Gozar refuses a folder that others can write to, or that lies in one. Set `TMPDIR` to a folder that only you can write to.
+- `bubblewrap (bwrap) could not start the closed space`: install bubblewrap, or allow user namespaces. These journeys are blocked then, not passed.
 - `openssl could not make a test certificate`: `own-address` needs `openssl` for a certificate that only this run trusts.
 
 ## Drive
 
-See [the feature map](features/README.md). Each journey runs alone:
+See [the feature map](features/README.md). It also lists the ways in that nothing here covers. Each journey runs alone, for example:
 
 ```sh
-node .agents/skills/verify-gozar/scripts/verify.mjs share-and-stop --evidence-dir artifacts/verify-gozar
-node .agents/skills/verify-gozar/scripts/verify.mjs owner-gone --evidence-dir artifacts/verify-gozar
-node .agents/skills/verify-gozar/scripts/verify.mjs own-address --evidence-dir artifacts/verify-gozar
+node .agents/skills/verify-gozar/scripts/verify.mjs lasting-address --evidence-dir artifacts/verify-gozar
 ```
 
-All three together take about half a minute after the build. Most of that is `owner-gone`: Gozar waits 20 seconds after the last sign of life. Each PASS line is one thing a person can see. A FAIL or BLOCKED line makes the command exit with 1.
+All of them together take about a minute after the build, side by side. Each PASS line is one thing a person can see. A FAIL or BLOCKED line makes the command exit with 1.
 
 ## What this doesn't prove
 
-The address is on this computer. Tailscale, localhost.run, tunnl.gg, ngrok, Cloudflare and LAN routes aren't opened, and no second computer connects. After a change to one of those providers, use [the live harness](../../../harness/README.md) too.
+The relays and Tailscale are stand-ins, which do what the real ones did when they were last looked at. After a change to a provider, or when a provider changed, use [the live harness](../../../harness/README.md) too. The map's "Not covered" list names the rest.
 
 ## Evidence & cleanup
 

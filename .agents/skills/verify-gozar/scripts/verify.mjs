@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Drives the installed gozar command the way a person does, on one computer, without an account or a tunnel.
+// Drives the installed gozar command and package the way a person does. Nothing leaves this computer and no account is used: the journeys
+// that need the outside world run in a closed space with stand-ins (outside-journeys.mjs).
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -37,6 +38,7 @@ function install(folder) {
   }
   fs.writeFileSync(path.join(folder, 'package.json'), '{"private":true,"type":"module"}');
   quiet('npm', ['install', '--ignore-scripts', '--omit=optional', '--no-audit', '--no-fund', file], folder);
+  fs.copyFileSync(path.join(ROOT, 'examples/forward-start.mjs'), path.join(folder, 'forward-start.mjs'));
   return folder;
 }
 
@@ -230,6 +232,26 @@ const journeys = {
     const page = await visit();
     claim(`${name}/leaves-your-service-alone`, page === '200 mine GET /page ', 'the page is still served', page);
   },
+};
+
+// These need a relay, a name server, Tailscale or somebody on the internet. bwrap gives each a space of its own: no network, none of
+// the person's files or programs of theirs that run, and outside.mjs answers for the world.
+for (const name of ['temporary-address', 'address-in-trouble', 'lasting-address', 'tailscale-not-ready', 'says-why-not', 'change-of-mind', 'your-devices-only', 'address-of-your-own', 'several-at-once', 'from-the-terminal', 'example-in-a-terminal']) journeys[name] = async run => {
+  const node = path.dirname(path.dirname(fs.realpathSync(process.execPath))), folder = path.dirname(fileURLToPath(import.meta.url));
+  const links = ['bin', 'sbin', 'lib', 'lib64'].filter(one => fs.existsSync(`/${one}`)).flatMap(one => (fs.lstatSync(`/${one}`).isSymbolicLink() ? ['--symlink', fs.readlinkSync(`/${one}`), `/${one}`] : ['--ro-bind', `/${one}`, `/${one}`]));
+  const child = spawn('bwrap', ['--die-with-parent', '--unshare-net', '--unshare-pid', '--ro-bind', '/usr', '/usr', '--ro-bind', '/etc', '/etc', ...links, '--dev', '/dev', '--proc', '/proc', '--perms', '0700', '--tmpfs', '/tmp', '--tmpfs', '/run',
+    '--ro-bind', node, '/node', '--ro-bind', run.installed, '/app', '--ro-bind', folder, '/recipe', '--bind', run.evidence, '/evidence', '--chdir', '/tmp', '--clearenv',
+    '/node/bin/node', '/recipe/outside-journeys.mjs', '/app', name, '/evidence'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', wrong = '';
+  child.stdout.on('data', data => { out += data; });
+  child.stderr.on('data', data => { wrong += data; });
+  const timer = setTimeout(() => child.kill('SIGKILL'), 240_000);
+  const code = await new Promise(resolve => child.once('error', error => { wrong += error.message; resolve(null); }).once('close', resolve));
+  clearTimeout(timer);
+  process.stdout.write(out);
+  if (!/^(PASS|FAIL) /m.test(out)) throw new Blocked(`bubblewrap (bwrap) could not start the closed space: ${wrong.slice(-400)}`);
+  if (code !== 0 && !/^FAIL /m.test(out)) throw new Failed(`ended early: ${wrong.slice(-400)}`);
+  if (code !== 0) throw new Failed(name);
 };
 
 const args = process.argv.slice(2), at = args.indexOf('--evidence-dir'), wanted = args[0];

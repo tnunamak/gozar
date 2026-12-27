@@ -10,14 +10,17 @@ A person already has an HTTPS address with their own proxy. Gozar saves it and c
 - `forgets-it`: after `service remove`, `status` no longer lists the address. A second saved address stays.
 - `leaves-your-service-alone`: the page is still served.
 
+The same from an app (`address-of-your-own`): an address that only this computer or its network can open is never turned on, however it is written. The app asks once, turns on, notices that the address leads to another app, comes back without a question, and a stop leaves the person's server alone.
+
 ## How to get to it (user POV)
 
-`gozar service add`, `gozar service status` and `gozar service remove`, as in "Keep an existing service address" in the README. The app uses `createServiceVerifier()`.
+`gozar service add`, `gozar service status` and `gozar service remove`, as in "Keep an existing service address" in the README. The app uses `createServiceVerifier()`. In an app: `forward.start({ app, port, way: 'own-address:durable' })`.
 
 ## Driving it with the harness
 
 ```sh
 node .agents/skills/verify-gozar/scripts/verify.mjs own-address --evidence-dir artifacts/verify-gozar
+node .agents/skills/verify-gozar/scripts/verify.mjs address-of-your-own --evidence-dir artifacts/verify-gozar
 ```
 
 The harness is the HTTPS proxy, with a certificate for `localhost` that only this run trusts (`NODE_EXTRA_CA_CERTS`).
