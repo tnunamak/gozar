@@ -2033,9 +2033,9 @@ export class ManagedRun {
           ? { ...content, run: { ...content.run, operationId: null } } : null);
         return null;
       }
-      await this.retainFailedAllocation(normalized, operationId);
-      // The engine still held this address from before, and somebody had ended it. It is settled now, so ask again.
-      if (normalized.reason === 'ended-outside') return null;
+      const removed = await this.retainFailedAllocation(normalized, operationId);
+      // Somebody ended this address, before this start or during its first check. It is settled now, so ask again.
+      if ([normalized.reason, removed?.reason].includes('ended-outside')) return null;
       throw normalized;
     }
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
@@ -2076,7 +2076,7 @@ export class ManagedRun {
       await this.save(content => ({ ...content, run: { ...content.run, handle: null, operationId: null, phase: keepStop(content.run.phase, 'starting') },
         cleanup: { certainty: 'settled', debt: null } }));
       this.handle = null;
-      return;
+      return removed;
     }
     const debt = await this.persistDebt('The failed allocation left unconfirmed owned cleanup');
     debt.cause = error;
