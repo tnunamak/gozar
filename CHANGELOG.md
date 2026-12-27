@@ -6,6 +6,7 @@
 - New for apps: `reason: 'other-account'` with `provider_unavailable`, and the failure reason `PROVIDER_OTHER_ACCOUNT` in `routeStatus`. `forward` waits and tells the person what to do. To leave the old account for good, remove it from Tailscale: Gozar then goes on in the new one.
 - **A lock wait keeps its limit when the computer's clock is set back.** Before, an app that waited for its turn could wait longer than the limit that it asked for.
 - **A wrong answer at the public address is told although your app's own port refuses.** Before, the refused port hid it for up to 15 seconds, and `routeStatus` kept the address up although another program answered there.
+- **A good check of a lasting address counts for 15 seconds at most**, also when the computer's clock is set back or the computer sleeps in between.
 
 ## 0.8.0
 
