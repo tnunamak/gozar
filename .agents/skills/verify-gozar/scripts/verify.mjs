@@ -12,11 +12,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 class Failed extends Error {}
+// Its FAIL line is already printed.
+class Told extends Failed {}
 class Blocked extends Error {}
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function claim(name, passed, expected, seen) {
   console.log(passed ? `PASS ${name}` : `FAIL ${name}: expected ${expected}; saw ${String(seen).slice(0, 600)}`);
-  if (!passed) throw new Failed(name);
+  if (!passed) throw new Told(name);
 }
 
 // One fresh installation of the package, used by every journey of this run.
@@ -24,7 +26,7 @@ function install(folder) {
   // npm works with a home, settings and cache of this run, not with the person's own.
   const home = path.join(folder, 'npm-home');
   fs.mkdirSync(home);
-  const env = { HOME: home, npm_config_cache: path.join(home, 'cache'), PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: home, LANG: 'C.UTF-8' };
+  const env = { HOME: home, npm_config_cache: path.join(home, 'cache'), npm_config_offline: 'true', npm_config_update_notifier: 'false', PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: home, LANG: 'C.UTF-8' };
   const quiet = (command, args, cwd) => {
     const out = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: 180_000 });
     if (out.status !== 0) throw new Blocked(`${command} ${args.join(' ')} failed: ${out.error?.message ?? out.stderr.slice(-600)}`);
@@ -253,7 +255,7 @@ for (const name of ['temporary-address', 'address-in-trouble', 'lasting-address'
   process.stdout.write(out);
   if (!/^(PASS|FAIL) /m.test(out)) throw new Blocked(`bubblewrap (bwrap) could not start the closed space: ${wrong.slice(-400)}`);
   if (code !== 0 && !/^FAIL /m.test(out)) throw new Failed(`ended early: ${wrong.slice(-400)}`);
-  if (code !== 0) throw new Failed(name);
+  if (code !== 0) throw new Told(name);
 };
 
 const args = process.argv.slice(2), at = args.indexOf('--evidence-dir'), wanted = args[0];
@@ -277,7 +279,7 @@ try {
     const run = new Run(installed, home, proof);
     try { await journeys[name](run); } catch (error) {
       result = 1;
-      if (!(error instanceof Failed)) console.log(`${error instanceof Blocked ? 'BLOCKED' : 'FAIL'} ${name}: ${error.message}`);
+      if (!(error instanceof Told)) console.log(`${error instanceof Blocked ? 'BLOCKED' : 'FAIL'} ${name}: ${error.message}`);
     } finally {
       const left = await run.end();
       if (left.length) { result = 1; keep = true; console.log(`BLOCKED ${name}: these processes of the run are still there, so its folder stays: ${left.join('; ')}`); }

@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NODE, Outside } from './outside.mjs';
@@ -55,6 +56,8 @@ const run = {
     return out;
   },
 };
+// Started by hand it would use the person's own network and computer.
+if (Object.keys(os.networkInterfaces()).some(name => name !== 'lo')) { console.error('verify.mjs starts this file, in a space without a network'); process.exit(2); }
 fs.mkdirSync(run.home, { mode: 0o700 });
 const outside = await new Outside(run).start();
 
@@ -445,20 +448,24 @@ const journeys = {
       app.reply = await app.answer(step, { value: address });
       return app;
     };
-    // Each of these leads to this computer only, however it is written. The app's page does answer there.
-    let near;
-    await new Promise(resolve => https.createServer(outside.tls, (request, response) => outside.forward(near.port, request, response)).listen(8443, '::', resolve));
-    near = await App.open('near');
-    const local = ['https://localhost:8443', 'https://localhost.:8443', 'https://127.0.0.1:8443', 'https://127.1:8443', 'https://[::1]:8443', 'https://[::ffff:127.0.0.1]:8443', 'https://192.168.7.20:8443', 'https://0.0.0.0:8443', 'https://[::]:8443', 'https://[::127.0.0.1]:8443', 'https://[64:ff9b::127.0.0.1]:8443', 'https://[fd00::20]:8443', 'https://[fe80::20]:8443', 'http://photos.example'];
-    const tried = await Promise.all(local.map(async (address, n) => {
-      const app = await typed(address, `try${n}`);
-      if (app.reply.error?.code === 'invalid_input') return { address, refused: true };
+    // Each of these leads to this computer or its own network only, however it is written. Behind each one the app itself answers, with a
+    // certificate that fits, so that nothing but Gozar's own look at the address can refuse it.
+    const local = ['localhost', 'localhost.', '127.0.0.1', '127.1', '[::1]', '[::ffff:127.0.0.1]', '192.168.7.20', '0.0.0.0', '[::]', '[::127.0.0.1]', '[64:ff9b::127.0.0.1]', '[fd00::20]', '[fe80::20]'];
+    const tried = await Promise.all(local.map(async (host, n) => {
+      const address = `https://${host}:${9001 + n}`, asked = [];
+      let app;
+      outside.answer(`${new URL(address).hostname.replace(/^\[|\]$/g, '')}:${9001 + n}`, await run.listen(https.createServer(outside.tls, (request, response) => { asked.push(request.url); outside.forward(app.port, request, response); })));
+      app = await typed(address, `try${n}`);
       // Somebody who says yes to everything still doesn't get an address that nobody else can open.
-      const step = await until(() => app.now.error || (app.now.step?.kind === 'approve' && app.now.step), 20);
-      if (step?.id) { await app.answer(step, { approve: true }); await sleep(6000); }
-      return { address, refused: !app.seen.some(one => one.status === 'on') && !!(app.now.error || app.now.status !== 'on'), now: brief(app) };
+      const step = app.reply.error ? null : await until(() => app.now.error || (app.now.step?.kind === 'approve' && app.now.step), 20);
+      if (step?.id) { await app.answer(step, { approve: true }); await until(() => app.now.error || app.now.status === 'on', 30); }
+      return { address, reply: app.reply.error, error: app.now.error, on: app.seen.some(one => one.status === 'on'), asked: asked.length, now: brief(app) };
     }));
-    claim('an-address-of-this-computer-is-refused', tried.every(one => one.refused), 'none of them turned on', tried.filter(one => !one.refused));
+    fs.writeFileSync(path.join(evidence, 'tried.json'), JSON.stringify(tried, null, 1));
+    // Refused because of where it leads, not for another reason: before the question, or for a rarer form after it.
+    const refused = one => !one.on && (one.error?.unmet?.[0]?.missing.includes('public-internet-https') || /does not give the internet reach/.test(one.error?.message));
+    const plain = await typed('http://photos.example', 'plain');
+    claim('an-address-of-this-computer-is-refused', tried.every(refused) && plain.reply.error?.code === 'invalid_input', 'each one refused because others cannot open it, and one without HTTPS too', [...tried.filter(one => !refused(one)), plain.reply]);
 
     let behind;
     outside.ownAddress('photos.example', () => behind);

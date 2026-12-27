@@ -17,7 +17,7 @@ export class Outside {
     this.cert = path.join(this.world, 'cert.pem');
     const key = path.join(this.world, 'key.pem');
     const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=stand-in',
-      '-addext', `subjectAltName=IP:1.1.1.1,DNS:*.tunnl.gg,DNS:*.lhr.life,DNS:${NODE},DNS:photos.example,DNS:localhost,IP:127.0.0.1,IP:::1,IP:192.168.7.20`, '-keyout', key, '-out', this.cert], { encoding: 'utf8' });
+      '-addext', `subjectAltName=IP:1.1.1.1,DNS:*.tunnl.gg,DNS:*.lhr.life,DNS:${NODE},DNS:photos.example,DNS:localhost,IP:127.0.0.1,IP:::1,IP:192.168.7.20,IP:0.0.0.0,IP:::,IP:::ffff:127.0.0.1,IP:::127.0.0.1,IP:64:ff9b::127.0.0.1,IP:fd00::20,IP:fe80::20`, '-keyout', key, '-out', this.cert], { encoding: 'utf8' });
     if (made.status !== 0) throw new Error(`openssl: ${made.stderr}`);
     this.tls = { key: fs.readFileSync(key), cert: fs.readFileSync(this.cert) };
     fs.writeFileSync(path.join(this.world, 'world.mjs'), fs.readFileSync(new URL('./world.mjs', import.meta.url)));

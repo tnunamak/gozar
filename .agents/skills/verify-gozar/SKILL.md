@@ -25,6 +25,8 @@ Journeys that need the outside world run in a closed space without a network. Th
 - `bubblewrap (bwrap) could not start the closed space`: install bubblewrap, or allow user namespaces. These journeys are blocked then, not passed.
 - `openssl could not make a test certificate`: `own-address` needs `openssl` for a certificate that only this run trusts.
 
+- `change-of-mind` fails once at `restarts-leave-one-address` or `stop-after-restarts` with "The generic session recovery binding is unreadable": a known, rare fault of Gozar on a slow computer. The app was killed before it had written its whole record. Run that journey again, and report it if it fails twice.
+
 ## Drive
 
 See [the feature map](features/README.md). It also lists the ways in that nothing here covers. Each journey runs alone, for example:
@@ -41,6 +43,6 @@ The relays and Tailscale are stand-ins, which do what the real ones did when the
 
 ## Evidence & cleanup
 
-Each run writes the arguments, exit code and output of every command into a new folder below the evidence folder. One-time approval tokens are left out. The script closes its own apps and routes and deletes its own scratch folder. When a process of the run is still there after 30 seconds, it says so, exits with 1 and leaves the folder. The evidence stays.
+Each run writes the arguments, exit code and output of every command into a new folder below the evidence folder. One-time approval tokens are left out. The script closes its own apps and routes and deletes its own scratch folder. When a process of the run is still there after 30 seconds, it says so, exits with 1 and leaves the folder. The evidence stays. A run that you stop halfway leaves its scratch folder `verify-gozar-*` in the temporary folder; delete it by hand.
 
 When a user journey changes, change its feature file and its claims in the same commit, and break the journey once to see the claim fail.

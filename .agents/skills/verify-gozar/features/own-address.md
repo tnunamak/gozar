@@ -10,7 +10,7 @@ A person already has an HTTPS address with their own proxy. Gozar saves it and c
 - `forgets-it`: after `service remove`, `status` no longer lists the address. A second saved address stays.
 - `leaves-your-service-alone`: the page is still served.
 
-The same from an app (`address-of-your-own`): an address that only this computer or its network can open is never turned on, however it is written. The app asks once, turns on, notices that the address leads to another app, comes back without a question, and a stop leaves the person's server alone.
+The same from an app (`address-of-your-own`): an address that only this computer or its network can open is refused, in each of the 13 spellings that the journey tries, also after a yes and although the app does answer there. An address without HTTPS is refused too. The app asks once, turns on, notices that the address leads to another app, comes back without a question, and a stop leaves the person's server alone.
 
 ## How to get to it (user POV)
 
