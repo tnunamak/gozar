@@ -517,13 +517,18 @@ function standsForeign(record, facet, observed) {
 }
 // The stop is written first, then our own entry goes, and the record stays paused: origin, slot and approval are kept for the
 // person's next yes. A stop by the user is never replaced by this weaker reason.
+async function noteEnded(dir, routeId) {
+  if (!await stopped(dir, routeId))
+    await atomicWrite(tombstonePath(dir, routeId), { schemaVersion: 1, routeId, stoppedAt: new Date().toISOString(), reason: 'ended-outside' });
+}
 async function endRoute(dir, record, adapters, ctx) {
-  if (!await stopped(dir, record.routeId))
-    await atomicWrite(tombstonePath(dir, record.routeId), { schemaVersion: 1, routeId: record.routeId, stoppedAt: new Date().toISOString(), reason: 'ended-outside' });
+  await noteEnded(dir, record.routeId);
   if (mayStand(record)) await removeListener(dir, record, adapters, ctx, { suspend: true, ended: true });
   return load(dir, record.routeId);
 }
 const endedRefusal = routeId => refuse('stopped_by_user', 'Somebody ended or changed this address outside Gozar. Show durable consent again, then pass reconsent: true with a fresh approval for the same address, or run `gozar allow --route ' + routeId + '`',
+  { reason: 'ended-outside' });
+const dismissRefusal = () => refuse('stopped_by_user', 'Somebody changed this address outside Gozar, and its rule stays where it is. End the approval that your app saved, then dismiss again with keepIfEnded: false',
   { reason: 'ended-outside' });
 
 // `uncertain`, and a pause that could not be confirmed, end by a fresh look, never by themselves:
@@ -1043,17 +1048,18 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
 }
 
 // mode 'remove': compare-and-set removal. mode 'hand-back': phase 1 of a two-phase hand-back.
-// mode 'dismiss': drop a record that only carries cleanup debt, leaving the foreign rule in place.
+// mode 'dismiss': drop a record that only carries cleanup debt, leaving the foreign rule in place. The rule of a public address was
+// changed by somebody, and with the record goes the last trace of that. So this mode asks, on every call, until the caller says keepIfEnded: false.
 // No mode clears a user stop.
 // `keepIfEnded` is for an app that keeps an approval of its own: when somebody else ended the address, nothing is forgotten yet. The
 // route is closed and the release is refused with the reason 'ended-outside'. The app ends its approval, then releases without it.
-export async function releaseRoute({ routeId, mode = 'remove', home = defaultHome(), expectedGeneration, keepIfEnded = false }, deps) {
+export async function releaseRoute({ routeId, mode = 'remove', home = defaultHome(), expectedGeneration, keepIfEnded = mode === 'dismiss' }, deps) {
   routeId = routeIdValue(routeId);
   forgetProofs(routeId, expectedGeneration);
   if (!['remove', 'hand-back', 'dismiss'].includes(mode)) throw refuse('invalid_input', 'mode must be remove, hand-back or dismiss');
   return reserved(home, async dir => {
     statusPatience.forget(dirname(dir),routeId,expectedGeneration);
-    if (mode !== 'remove') await refuseStopped(dir, routeId);
+    if (mode === 'hand-back' || (mode === 'dismiss' && await stopReason(dir, routeId) !== 'ended-outside')) await refuseStopped(dir, routeId);
     const record = await load(dir, routeId);
     // A handle names one generation of a route; a replaced route is not ended by a stale handle.
     if (expectedGeneration !== undefined && record && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
@@ -1065,7 +1071,12 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
     if (record.state === 'handing-back') throw refuse('handing_back', 'This route is being handed back; confirm or cancel the hand-back first');
     if (mode === 'dismiss') {
       if (record.state !== 'releasing' || !record.cleanupDebt) throw refuse('nothing_to_dismiss', 'Only a released route with cleanup debt can be dismissed');
+      const facet = (await adaptersOf(deps)).find(adapter => adapter.id === record.adapterId)?.durable;
+      const rule = (record.receipt ?? record.intent)?.rule;
+      // Only a rule that is known to be private asks nobody: a provider that is not loaded can't say it.
+      if (keepIfEnded && (rule ? facet?.isPublic?.(rule) : undefined) !== false) { await noteEnded(dir, routeId); throw dismissRefusal(); }
       await drop(dir, routeId);
+      await clearStop(dir, routeId);
       return { schemaVersion: 1, routeId, removed: true, providerRemoved: false, cleanupDebt: record.cleanupDebt };
     }
     const adapters = await adaptersOf(deps), ctx = durableContext(home,record.owner);

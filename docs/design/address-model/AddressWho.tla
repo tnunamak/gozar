@@ -55,7 +55,8 @@ Press == Begin("press") /\ pc' = (IF App = "direct" THEN "look" ELSE "drop") /\ 
 Pause == App = "direct" /\ MayStand /\ note # "user" /\ st # "releasing" /\ Begin("pause") /\ pc' = "look" /\ UNCHANGED <<yes, shut, note>>
 Stop == Begin("stop") /\ st # "none" /\ note' = "user" /\ shut' = TRUE /\ pc' = "remove" /\ UNCHANGED yes
 Leave == App = "forward" /\ st # "none" /\ Begin("leave") /\ pc' = "drop" /\ UNCHANGED <<yes, shut, note>>   \* forward's stop, settle, close
-Enter == (Start \/ Press \/ Pause \/ Stop \/ Leave) /\ UNCHANGED <<Ports, Rec, Env, Flags, Call>>
+Dismiss == App = "forward" /\ st = "releasing" /\ note # "user" /\ Begin("dismiss") /\ pc' = "dismiss" /\ UNCHANGED <<yes, shut, note>>
+Enter == (Start \/ Press \/ Pause \/ Stop \/ Leave \/ Dismiss) /\ UNCHANGED <<Ports, Rec, Env, Flags, Call>>
 
 (* ---- ensureRoute and suspendRoute: the look ---- *)
 Dead == note = "ended" /\ st = "none"                                 \* a note whose route is gone says nothing any more
@@ -189,6 +190,17 @@ Dropped ==
   /\ (IF goal = "press" THEN yes' = "ok" /\ shut' = FALSE ELSE UNCHANGED <<yes, shut>>)      \* forward asks when nothing is left of the old route
   /\ IF goal = "leave" \/ yes' # "ok" \/ note = "user" THEN End ELSE pc' = "look" /\ UNCHANGED goal
 
+(* dismiss: the app gives up a leftover that Gozar can't clear, and the rule stays where it is. Nobody can tell any more what becomes of it, so
+   the note comes first and the call is refused; the app ends its yes, and only then the record goes *)
+DismissAsk ==
+  /\ pc = "dismiss" /\ UNCHANGED <<Ports, yes, shut, Env, Flags, Call>>
+  /\ IF Has("dismiss") THEN note' = "ended" /\ pc' = "dismissyes" /\ UNCHANGED <<Rec, goal>>
+     ELSE End /\ st' = "none" /\ rcpt' = FALSE /\ note' = "none"
+DismissYes == pc = "dismissyes" /\ yes' = "ended" /\ pc' = "dismissed" /\ UNCHANGED <<Ports, Rec, note, shut, goal, Env, Flags, Call>>
+Dismissed == /\ pc = "dismissed" /\ End /\ st' = "none" /\ rcpt' = FALSE /\ note' = "none"
+             /\ mine' = FALSE                                             \* given up: from here on the rule is nobody's, like one that a person wrote
+             /\ UNCHANGED <<slot, yes, shut, Env, Flags, Call>>
+
 (* ---- the world ---- *)
 (* A rule that a person put there and took away again after our look saw "/" empty ends nothing of ours. *)
 SeenGone == pc \in {"look2", "intent", "put", "refused", "paused", "closed", "removed", "dropped"}
@@ -205,7 +217,7 @@ Rename == st # "none" /\ renames > 0 /\ renames' = renames - 1 /\ named' = ~name
 (* gozar allow: the person's own word, typed in a terminal. It takes the note away and looks at nothing. *)
 Allow == pc = "idle" /\ note # "none" /\ note' = "none" /\ shut' = FALSE /\ UNCHANGED <<Ports, Rec, yes, goal, pc, Env, Flags, Call>>
 Next == Enter \/ Fresh \/ Look \/ Half \/ Look2 \/ Close \/ Closing \/ ClosedNow \/ PauseDelete \/ Paused \/ Intent \/ Put \/ Refused \/ Receipt \/ Clear \/ Remove \/ Removing
-        \/ Removed \/ Drop \/ KeepDelete \/ EndYes \/ Dropped \/ Person \/ Kill \/ Rename \/ Allow
+        \/ Removed \/ Drop \/ KeepDelete \/ EndYes \/ Dropped \/ DismissAsk \/ DismissYes \/ Dismissed \/ Person \/ Kill \/ Rename \/ Allow
 Spec == Init /\ [][Next]_vars
 
 NotUndone == ~undone      \* what a person closed is not opened again without a new yes

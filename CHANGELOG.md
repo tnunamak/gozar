@@ -1,15 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
+- **An address is called back only after a good check.** `forward` no longer ends an outage on a view that carries a `failure`. One unanswered check still leaves an address up that was up. After a restart, an address whose check gets no answer is looked at again. If it answers while its last good check still counts, the same address comes back by itself. If not, Gozar removes the address and opens it again, and a session then gets a new address.
 - **An expired caller no longer takes its turn in an app's own queue for a lock.** It is told that the lock is busy, and the next caller gets the turn.
 - **The list of ways to reach your app fills faster.** It no longer waits for itself when several ways are read at once.
 - **An app can read why a paused public address waits.** When somebody closed it outside Gozar, for example with Tailscale's own command, `routeStatus`, `listRoutes` and `watchRoutes` now carry `reason: 'ended-outside'`. A pause by the app carries none.
 - The contract now says that a new approval without an `operationId` comes back with `operationId: null`. Pass a new one if your app compares it.
 - **An app can say why the check of a lasting address failed.** `verification.failure` now has the reason there too: no answer, a late answer, or an answer that is not from this app.
-- **One unanswered check no longer takes a lasting address down.** While your app keeps running, `routeStatus` keeps an address within 15 seconds of a good check and shows the `failure` beside it. A wrong answer, a pause, a stop or a fourth unanswered check takes it down.
+- **One unanswered check no longer takes a lasting address down.** While your app keeps running, `routeStatus` keeps an address within 15 seconds of a good check and shows the `failure` beside it. A wrong answer, a pause, a stop or a fourth unanswered check takes it down. The ordinary watch looks every 60 seconds, so there one unanswered look still takes the address down, unless something else checked it within the 15 seconds before.
 - **An approved lasting address comes back by itself when Tailscale starts after the app.** A managed start waits while Tailscale starts, is not connected, or does not carry the address yet. It shows `down` with `retrying: true`, and puts the same address on again. When Tailscale is not connected, `down.words` says to start it and sign in. Before, the start ended and the person had to switch it on by hand.
 - **A removal that Tailscale could not do while it was stopped is tried again.** Until then `cleanup` is `unconfirmed`.
+- **`releaseRoute` with `mode: 'dismiss'` now fails with `stopped_by_user` and `reason: 'ended-outside'` until the app passes `keepIfEnded: false`.** This holds for what is left of a public address, and for a provider that is not available. An app that calls it has to handle this: end its saved approval, then call with `keepIfEnded: false`. A private address of a built-in way is dismissed as before. If your app brings its own provider without the optional `isPublic`, Gozar can't tell whether the address was private, so the call fails there too.
 - The Tailscale setup steps show a command only on a system where it works, and with the real user name in it.
 
 ## 0.7.6

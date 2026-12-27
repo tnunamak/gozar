@@ -2325,3 +2325,110 @@ test('a lasting address whose provider stopped is not called removed: the remova
   s.w.statusScript = null;
   assert.equal((await until(route, x => x.status === 'on')).status, 'on');
 });
+
+test('inert managed observation: an in-doubt check never resurrects an expired address; only a good check is back', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const run = f.run;
+  const url = 'https://one.fixture.example';
+  const offered = candidate();
+  run.pub = { kind: 'session', provider: run.providerFacts(offered), words: {}, reach: 'internet' };
+  run.currentUrl = url;
+  run.lastOrigin = url;
+  run.setProof({ url, verifiedAt: new Date(100).toISOString(), validUntil: new Date(900).toISOString(), vantage: 'public', streaming: true });
+  assert.equal(run.snapshot().status, 'down');
+  const backs = [];
+  run.on('back', event => backs.push(event));
+  const bad = routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() });
+  bad.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+  await run.observeView(bad, 'snapshot');
+  assert.equal(run.snapshot().status, 'down');
+  assert.equal(run.snapshot().address, null);
+  const since = run.downSince;
+  assert.ok(since, 'the outage is recorded');
+  assert.equal(f.record().downSince, since);
+  assert.deepEqual(backs, []);
+  await run.observeView(bad, 'snapshot');
+  assert.equal(run.downSince, since);
+  assert.deepEqual(backs, []);
+  await run.observeView(routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() }), 'snapshot');
+  await Promise.resolve();
+  assert.equal(run.snapshot().status, 'on');
+  assert.equal(backs.length, 1);
+  assert.equal(backs[0].downSince, since);
+  clearTimeout(run.expiryTimer);
+});
+
+test('inert managed observation: taking a route back in doubt keeps a known outage, and keeps an address up without one', async () => {
+  for (const downSince of [new Date(50).toISOString(), null]) {
+    const f = inertManagedRun({ record: { ...inertRecord(inertHandle), downSince } });
+    const run = f.run, url = 'https://one.fixture.example';
+    run.startWatch = () => {};
+    run.canonicalHome = async () => null;
+    run.record = f.record();
+    const view = routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() });
+    view.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+    await run.adoptPublication({ view, kind: 'session', candidate: candidate() });
+    assert.equal(run.snapshot().status, downSince ? 'down' : 'on');
+    assert.equal(run.downSince, downSince);
+    assert.equal(f.record().downSince, downSince);
+    clearTimeout(run.expiryTimer);
+  }
+});
+
+test('inert managed observation: one unanswered check keeps a currently good address up', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const run = f.run, url = 'https://one.fixture.example';
+  run.pub = { kind: 'session', provider: run.providerFacts(candidate()), words: {}, reach: 'internet' };
+  run.currentUrl = url;
+  run.lastOrigin = url;
+  run.setProof({ url, verifiedAt: new Date(100).toISOString(), validUntil: new Date(2000).toISOString(), vantage: 'public', streaming: true });
+  assert.equal(run.snapshot().status, 'on');
+  const bad = routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() });
+  bad.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+  await run.observeView(bad, 'snapshot');
+  assert.equal(run.snapshot().status, 'on');
+  assert.equal(run.downSince, null);
+  assert.equal(run.snapshot().address.validUntil, new Date(5000).toISOString());
+  clearTimeout(run.expiryTimer);
+});
+
+// The manager's own loops run here: a route that is taken back in doubt has no proof, and the watch reports nothing new when only the
+// doubt ends. So the manager has to look again by itself.
+for (const [kind, known] of [['session', 'an outage from before the restart'], ['durable', 'an outage from before the restart'],
+  ['durable', 'an outage of this start']])
+test(`a ${kind} route taken back in doubt comes back with the same address after a good check: ${known}`, async t => {
+  const s = await scripted(t, { kind, reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  const url = (await until(first, x => x.status === 'on')).address.url;
+  await first.release();
+  let looks = 0, doubts = 0;
+  const early = known === 'an outage of this start';
+  if (early) {
+    // The first look is good, but the list of ways does not answer yet.
+    const { catalogRoutes } = s.w.api;
+    let missed = false;
+    s.w.api.catalogRoutes = async query => { if (!missed) { missed = true; return offline(); } return catalogRoutes(query); };
+  } else await rewrite(s.home, content => ({ ...content, downSince: iso(s.clock.at - 60_000) }));
+  // More looks in doubt than a route may stay unproven: its own controller still decides, so it is not replaced.
+  s.w.statusScript = async request => {
+    if (early && ++looks === 1 || doubts === 4) return null;
+    doubts++;
+    const route = s.w.routes.get(request.handle.id);
+    const view = routeView({ handle: request.handle, url: route.url, target: route.target, consentFactsDigest: route.digest,
+      operationId: route.operationId, validUntil: iso(s.clock.at + 15_000) });
+    view.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+    return view;
+  };
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const backs = [];
+  second.on('snapshot', snapshot => { if (snapshot.status === 'on') backs.push(doubts); });
+  assert.equal((await until(second, x => x.status === 'down'))?.status, 'down');
+  const on = await until(second, x => x.status === 'on', 5000);
+  assert.equal(on?.address?.url, url, JSON.stringify(second.snapshot()));
+  assert.equal(doubts, 4);
+  assert.deepEqual([...new Set(backs)], [4], 'on only after the good check');
+  assert.equal(s.count('expose'), 1);
+  assert.equal(s.count('closeRoute'), 0);
+});

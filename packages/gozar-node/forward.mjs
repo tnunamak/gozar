@@ -2085,9 +2085,16 @@ export class ManagedRun {
     await this.registerMark(view, mark);
     this.pub = { kind, provider: this.providerFacts(candidate), words: wayWords(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
-    this.setProof(proofOf(view));
     this.unproven = 0;
-    await this.observeVerified(view.published, { force: true });
+    const outage = this.downSince ?? this.record?.downSince ?? null;
+    if (view.verification?.failure && outage) {
+      // In doubt: only a good check ends an outage.
+      this.downSince = outage;
+      await this.markDown('provider');
+    } else {
+      this.setProof(proofOf(view));
+      await this.observeVerified(view.published, { force: true });
+    }
     this.startWatch();
   }
 
@@ -2317,8 +2324,9 @@ export class ManagedRun {
     if (this.closing || this.stopped) return;
     const controller = new AbortController();
     this.watcher = { controller, done: this.watchLoop(this.handle, controller) };
-    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew.
-    if (Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
+    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew. A route taken back in
+    // doubt has no proof, and the watch may report nothing when only the doubt ends: look until a check says yes or no.
+    if (this.downSince || Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
     if (this.managed) this.monitor = this.monitorLoop(this.handle, controller);
   }
 
@@ -2403,14 +2411,16 @@ export class ManagedRun {
       // Offline (no usable interface, or the check failed on the network): down for the network, and the route
       // is neither counted unproven nor replaced; a returning interface wakes this loop to prove it again.
       if (this.offline()) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
-      let view = null, lost = false, network = false;
+      let view = null, lost = false, network = false, seen = null;
       try { view = await this.api.routeStatus({ home: this.home, handle }); }
       catch (error) { lost = normalizeError(error).code === 'route_not_found'; network = this.managed && networkFailure(error); }
       if (!live()) return;
       if (network) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
-      try { if (view && await this.observeView(view, 'snapshot') === 'lost') lost = true; }
+      try { if (view) seen = await this.observeView(view, 'snapshot'); }
       catch { /* the observation is retried by the next check */ }
+      if (seen === 'lost') lost = true;
       if (!live()) return;
+      if (seen === 'doubt') continue;
       if (!lost && this.proof) { this.unproven = 0; continue; }
       if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
       if (lost || ++this.unproven >= Math.min(REPROOF_FAILURES, this.retry.attempts)) { controller.abort(); return this.reestablish(); }
@@ -2451,10 +2461,22 @@ export class ManagedRun {
     const verified = view?.state === 'usable' && view.verification?.status === 'verified' &&
       typeof view.published === 'string' && view.published ? view.published : null;
     if (verified) {
+      if (view.verification.failure) {
+        // In doubt: the last check failed, and the route stands on an older proof. That keeps an address
+        // which is up, but it never brings one back, even when its validity was extended meanwhile.
+        const until = offeredUntil(this.proof);
+        if (this.downSince || this.currentUrl !== verified ||
+            (Number.isFinite(until) && until <= this.at()) ||
+            (this.managed && !this.snapshot().address)) {
+          await this.markDown('provider');
+          // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
+          return offeredUntil(proofOf(view)) > this.at() ? 'doubt' : 'ok';
+        }
+      }
       const proof = proofOf(view);
       // A view without a validity (it does not expire by time) keeps the validity of the proof it confirms.
       this.setProof(proof && !proof.validUntil && this.proof?.url === proof.url ? { ...proof, validUntil: this.proof.validUntil } : proof);
-      await this.observeVerified(verified);
+      if (!view.verification.failure) await this.observeVerified(verified);
     } else {
       // The route is still held but its address failed the check through it: the provider side dropped it.
       this.setProof(null);

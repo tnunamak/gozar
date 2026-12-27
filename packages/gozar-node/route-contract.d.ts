@@ -576,7 +576,12 @@ export type ReleaseRouteResult = { schemaVersion: 1; routeId: string; removed: b
 /** `claim` is opaque Gozar-owned rollback data, never an adopt input. */
 export type HandBackResult = { schemaVersion: 1; routeId: string; claim: unknown; transfer: string };
 export function releaseRoute(request: { routeId: string; mode: 'hand-back'; home?: string }): Promise<HandBackResult>;
-export function releaseRoute(request: { routeId: string; mode?: 'remove' | 'dismiss'; home?: string }): Promise<ReleaseRouteResult>;
+/**
+ * `mode: 'dismiss'` forgets a released route whose rule Gozar can't remove, and leaves the rule in place. For a public address,
+ * and when its provider is not available, every call is refused with `stopped_by_user` and `reason: 'ended-outside'` until you pass
+ * `keepIfEnded: false`: somebody changed the rule. End the approval that your app saved, then call with that option.
+ */
+export function releaseRoute(request: { routeId: string; mode?: 'remove' | 'dismiss'; home?: string; keepIfEnded?: boolean }): Promise<ReleaseRouteResult>;
 export function confirmHandBack(request: { routeId: string; transfer: string; home?: string }): Promise<{ schemaVersion: 1; routeId: string; handedBack: true; claim: unknown }>;
 export function cancelHandBack(request: { routeId: string; transfer: string; home?: string }): Promise<{ schemaVersion: 1; route: ServiceRoute }>;
 
