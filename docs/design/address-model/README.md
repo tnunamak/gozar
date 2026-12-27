@@ -40,7 +40,7 @@ All in `packages/gozar-node/durable-route.mjs`, unless another file is named.
 | `SayAway` | `elsewhere` in every look: another account is signed in, so nothing is written and nothing is called closed |
 | `Switch` | somebody runs `tailscale switch` |
 | `Status` | `noteAccount` in `statusRoutes`: a good look notes the account of a record from an earlier version |
-| `Guess` | `hasOtherAccount` of the adapter: for a record that names no account, could another account carry its name? |
+| `Guess` | `hasOtherAccount` of the adapter: for a record that names no account, does Tailscale have another account that may have the rule? |
 | `Allow` | `gozar allow`: `allowRoute` |
 | `Remove`, `Removing`, `Removed` | `removeListener` for a stop or a release |
 | `Drop`, `KeepDelete`, `EndYes`, `Dropped` | `removeRoute` in `forward.mjs`, `releaseRoute` with `keepIfEnded` |
@@ -48,7 +48,8 @@ All in `packages/gozar-node/durable-route.mjs`, unless another file is named.
 
 `Old` says whether an earlier version made the route, so that its record names no account. `AddressWho_old.cfg` and
 `AddressWho_old_seen.cfg` pass; `AddressWho_no_guess.cfg` and `AddressWho_no_status_note.cfg` show the route forgotten.
-In the model the answer to `Guess` is always right.
+In the model `Guess` is asked only while another account is signed in. In the code a renamed computer with a second account gets the
+same answer: its route stays listed until that account is removed.
 
 Not in the model: Tailscale away (nothing is written then), hand-back, adoption, private addresses, a write whose answer is
 lost, and two routes. The tests in `test/node/durable-routes.test.mjs` cover the first five.

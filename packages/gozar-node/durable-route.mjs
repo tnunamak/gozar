@@ -515,16 +515,16 @@ const renamed = (record, observed) => (record.receipt ?? record.intent)?.dnsName
 // called closed, nothing is written, and the record stays. An account that the provider no longer has can't come back: then the rules
 // that the look found count. When nobody can say which account it is, our exact rule counts and a missing one proves nothing.
 // A record from before the account was noted has only the name of the computer. When that is another one now and our rule is not there, the
-// computer was renamed or another account is signed in. Only the provider can tell: could an account that it still has carry our name?
+// computer was renamed or another account is signed in. While the provider has another account, that one may have our rule.
 async function elsewhere(record, facet, ctx, observed) {
   const pin = record.receipt ?? record.intent;
   if (!pin || (pin.account ? pin.account === observed.account : !renamed(record, observed))) return false;
   const stands = isDeepStrictEqual(ownAt(facet, observed.snapshot, pin.port, pin.dnsName), pin.rule);
-  if (!pin.account) return !stands && await facet.hasOtherAccount?.(ctx, { account: observed.account ?? null, identity: pin.dnsName }) === true;
+  if (!pin.account) return !stands && await facet.hasOtherAccount?.(ctx, { account: observed.account ?? null }) === true;
   if (!observed.account) return !stands;
   return await facet.hasAccount?.(ctx, pin.account) !== false;
 }
-const otherAccountRefusal = () => refuse('provider_unavailable', 'The provider of this address is signed in to another account. Nothing was changed. Switch back to the account that the address was made with, or remove that account from the provider.',
+const otherAccountRefusal = () => refuse('provider_unavailable', 'The provider of this address is signed in to another account. Nothing was changed. Switch back to the account that the address was made with. If no account brings the address back, remove the accounts that you no longer use from the provider.',
   { reason: 'other-account' });
 async function lookFor(record, facet, ctx) {
   const observed = await facet.observe(ctx);

@@ -48,12 +48,11 @@ export function tailscaleDurable(definition, { transport = localapi } = {}) {
       const accounts = await transport.getAccounts?.(ctx) ?? null;
       return accounts === null || accounts.includes(account);
     },
-    // For a rule whose account nobody noted: can another account than `account` have this name for the computer?
-    // An account whose network Tailscale doesn't name may be it.
-    async hasOtherAccount(ctx, { account, identity }) {
-      const networks = await transport.getNetworks?.(ctx);
-      if (networks === undefined) return false;
-      return networks === null || networks.some(other => other.account !== account && (!other.network || identity.endsWith('.' + other.network)));
+    // For a missing rule whose account nobody noted: is there another account than `account` that can have it? Any other may. The name of
+    // its network says nothing, because Tailscale doesn't save a new one by itself.
+    async hasOtherAccount(ctx, { account }) {
+      const accounts = await transport.getAccounts?.(ctx);
+      return accounts === null || accounts !== undefined && accounts.some(other => other !== account);
     },
     // The recipe's candidate ports, then any adopt-only legacy ports: an existing exact rule there can be adopted,
     // but core never allocates or restores one there.

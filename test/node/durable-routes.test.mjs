@@ -2070,8 +2070,9 @@ test('another account: a status notes the account of a record from before, and n
 });
 
 test('another account: a record from before that is first looked at in the other account is neither closed nor forgotten', async t => {
-  // A saved profile without the name of its network may be the one of this address too, and so may one that can't be read.
-  for (const change of [() => {}, state => { state.networkUnknown = true; }, state => { state.profilesDenied = true; }]) {
+  // What Tailscale saved about a network proves nothing: the name can be missing, or be the one from before the network was renamed.
+  // A list of accounts that can't be read proves nothing either.
+  for (const change of [() => {}, state => { state.savedNetwork = ''; }, state => { state.savedNetwork = 'before.test'; }, state => { state.profilesDenied = true; }]) {
     const w = await world(t);
     await w.ensure(at8443);
     await forgetAccount(w);
@@ -2088,7 +2089,7 @@ test('another account: a record from before that is first looked at in the other
     assert.equal(w.writes().length, writes);
     assert.equal(await reasonOf(w), undefined);
     w.edit(home);
-    w.edit(state => { state.networkUnknown = state.profilesDenied = false; });
+    w.edit(state => { state.savedNetwork = undefined; state.profilesDenied = false; });
     assert.equal(isOpen(w), true);
     assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).result?.providerRemoved, true);
     assert.equal(isOpen(w), false);
@@ -2096,12 +2097,22 @@ test('another account: a record from before that is first looked at in the other
 });
 
 test('another account: a record from before still tells a new computer name from another account', async t => {
-  for (const others of [state => { state.accounts = ['a1b2']; }, state => { state.accounts = ['a1b2', 'c3d4']; state.shelf = { c3d4: { dnsName: 'node.other.test', config: {} } }; }, state => { state.account = null; }]) {
+  const second = state => { state.accounts = ['a1b2', 'c3d4']; state.shelf = { c3d4: { dnsName: 'node.other.test', config: {} } }; };
+  for (const others of [state => { state.accounts = ['a1b2']; }, second, state => { state.account = null; }]) {
     const w = await world(t);
     await w.ensure(at8443);
     await forgetAccount(w);
     w.edit(state => { others(state); state.dnsName = 'renamed.tailnet.test'; state.config = {}; });
-    assert.equal((await w.run('status', {})).result.routes[0].state, 'address_changed');
+    if (others === second) {
+      // The other account may have the rule. Signing in there shows that it doesn't, but only its removal from Tailscale settles it.
+      assert.equal((await w.run('status', {})).result.routes[0].error?.code, 'provider_other_account');
+      for (const id of ['c3d4', 'a1b2']) {
+        w.edit(state => switchAccount(state, id));
+        assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).result?.cleanupDebt?.reason, 'other-account');
+      }
+      w.edit(state => { state.accounts = ['a1b2']; });
+    }
+    assert.equal((await w.run('status', {})).result.routes[0].state, others === second ? 'releasing' : 'address_changed');
     assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).error?.reason, 'ended-outside');
   }
 });

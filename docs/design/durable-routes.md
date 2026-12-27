@@ -220,10 +220,12 @@ receipt name the account (`account`), and every look says which one it read (`el
 - A record from an earlier version names no account. The first good look that sees its exact rule notes it: a start, or
   `routeStatus`, which is all that `forward` asks for a route that stands. An observing watch notes nothing.
 - Until then only the computer's name can tell. When it is another one and the rule is not there, Gozar asks Tailscale
-  which networks its other accounts belong to. If one of them could carry the old name, or Tailscale doesn't say, the
-  route counts as one of another account: it stays listed, and that account is not noted. If none could, the computer was
-  renamed. A computer that was renamed inside one network, with a second account of that same network on it, is taken
-  for the first case too. Then `closeRoute` keeps the route listed until that account is signed in or removed.
+  whether it has another account. If it has, or Tailscale doesn't say, the route counts as one of that account: it stays
+  listed, and the account is not noted. If it has none, the computer was renamed. The networks of the accounts are not
+  compared, because Tailscale doesn't save the new name of a network by itself.
+- So a computer that was renamed, whose rule is gone, and that has a second account is taken for the first case too. Then
+  signing in to the other account doesn't help. The route stays listed until the other accounts are removed from
+  Tailscale; after that it counts as renamed.
 - `dismiss` in the other account is refused with `other-account`. Nothing is noted, because nobody changed the address.
 - A switch exactly between the look and the write can put a new rule into the other account when both lists are the
   same, usually empty. It carries the first account's name, so nobody reaches it. Gozar doesn't publish it, and asks
@@ -442,7 +444,7 @@ A provider's durable rules change only through an optional `durable` facet on it
 |---|---|
 | `observe(ctx)` | Reads the provider's rules and returns `{ identity, snapshot, version }`. `version` is an opaque token for compare-and-set. A provider that keeps the rules of several accounts apart adds `account`: a fixed ID of the one it read, or `null` when it can't tell. |
 | `hasAccount(ctx, account)` | Optional, with `account`. `false` only when the provider certainly has that account no longer. |
-| `hasOtherAccount(ctx, { account, identity })` | Optional, with `account`. Asked for a rule whose account nobody noted: `true` when another account than `account` could carry `identity`, also when the provider can't tell. Without it, another identity is a rename. |
+| `hasOtherAccount(ctx, { account })` | Optional, with `account`. Asked for a missing rule whose account nobody noted: `true` when the provider has another account than `account`, also when it can't tell. Without it, another identity is a rename. |
 | `slots(snapshot)` | Lists the places a route can take, each as `{ slot, origin, permitted }`. |
 | `read(snapshot, slot)` | Returns the rule in a slot, or `null`. |
 | `own(snapshot, slot)` | Optional. The part of the slot that belongs to a route, or `null`, when others can share the slot. Without it, a route owns the whole slot. |

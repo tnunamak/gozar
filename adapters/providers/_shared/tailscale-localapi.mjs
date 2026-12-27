@@ -168,8 +168,7 @@ export async function getNode(ctx) {
 //   ipn/ipnlocal/serve.go     reloadServeConfigLocked: the config is stored under the current profile's ID
 //   ipn/localapi/localapi.go  serveProfiles: GET profiles/current is one LoginProfile, GET profiles/ is the list of them; both need write
 //                             permission, so a reader who is not the operator gets 403
-//   ipn/prefs.go              LoginProfile { ID, NetworkProfile { MagicDNSName }, ... }: the ID is random, made once per account, and empty
-//                             for one that is not saved yet; the name is the part of the computer's name after the first dot, saved since 2023
+//   ipn/prefs.go              LoginProfile { ID, ... }: the ID is random, made once per account, and empty for one that is not saved yet
 // Nobody has to be able to answer this: null means unknown, undefined that this Tailscale has no accounts.
 async function profiles(ctx, path) {
   try {
@@ -181,16 +180,8 @@ const profileId = profile => typeof profile?.ID === 'string' && profile.ID ? pro
 export const getAccount = async ctx => profileId(await profiles(ctx, 'current'));
 export async function getAccounts(ctx) {
   const list = await profiles(ctx, '');
-  return Array.isArray(list) ? list.map(profileId) : null;
-}
-/** Each account, and the network that the computer has its name from there: null when Tailscale didn't save it. */
-export async function getNetworks(ctx) {
-  const list = await profiles(ctx, '');
   if (!Array.isArray(list)) return list === null ? null : undefined;  // an answer that is no list has no accounts either
-  return list.map(profile => {
-    const name = profile?.NetworkProfile?.MagicDNSName;
-    return { account: profileId(profile), network: typeof name === 'string' && name.replace(/^\.|\.$/g, '').toLowerCase() || null };
-  });
+  return list.map(profileId);
 }
 export const accountChanged = () => typed('provider_unavailable', 'Tailscale switched to another account during this look: retry', 'retry');
 
