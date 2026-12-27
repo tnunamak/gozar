@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.9.0
 
 - **An address survives a switch to another Tailscale account.** Tailscale serves only the addresses of the account that is signed in. Before, Gozar took a lasting address for closed after a switch: an app could forget it, and it was open to the internet again when somebody switched back, with nothing left that could close it. Now Gozar keeps it, says that another account is signed in, and goes on with the same address after switching back, without a question. An address that you stop meanwhile stays listed until Gozar has removed it in its own account. This holds for addresses from earlier versions too, also when the other account is signed in at the first start after the update.
 - New for apps: `reason: 'other-account'` with `provider_unavailable`, and the failure reason `PROVIDER_OTHER_ACCOUNT` in `routeStatus`. `forward` waits and tells the person what to do. To leave the old account for good, remove it from Tailscale: Gozar then goes on in the new one.
