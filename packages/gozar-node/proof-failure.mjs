@@ -2,6 +2,8 @@
 // ended it. The reason is a system error's code or one of Gozar's own words for it, never a message, so it holds no path
 // of the address, no nonce and no token. It is made for people, but proof-patience.mjs also reads the reason: it decides whether an
 // address that fails a re-check stays published while Gozar looks again.
+import { inconclusive } from './proof-patience.mjs';
+
 const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /** A proof's own refusal, with the reason it will show. */
@@ -32,4 +34,20 @@ export function failedProof(error, { progress = {}, elapsedMs, limit = null }) {
   const known = error?.proof ?? progress, reason = codeOf(error?.proof?.reason) ?? reasonOf(error);
   return { step: STEPS.includes(known.step) ? known.step : stepOf(reason), request: requestOf(known.request), reason, elapsedMs: Math.max(0, Math.round(elapsedMs)),
     limit: limitOf(limit ?? error?.proof?.limit ?? error?.limit) };
+}
+
+const MOUNT = 'For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.';
+/** What the person can do about an address that did not pass its first check. Without a known reason: the usual cause. */
+export function proofAdvice(failure) {
+  const reason = codeOf(failure?.reason);
+  if (!reason) return MOUNT;
+  const say = words => `${words} (${reason})`;
+  if (reason === 'DNS_PRIVATE_ADDRESS') return say('The name of the address leads into a private network. Correct its entry at the name server.');
+  if (failure.step === 'name-server') return say('The name server gave no usable answer for the address. A new name can take some minutes; then start again.');
+  if (failure.step === 'tls') return say("The certificate of the address was not accepted. Check the certificate and this computer's clock.");
+  if (['SETTINGS_UNREADABLE', 'ENOSPC', 'EDQUOT'].includes(reason)) return say('This computer could not finish the check. Free some disk space and check that Gozar can read its settings.');
+  if (/^HTTP_(429|50[234])$/.test(reason)) return say('The provider answered, but did not reach this app. Check that the app still runs, then start again.');
+  if (['FRAMES_BUFFERED', 'STREAM_INCOMPLETE'].includes(reason)) return say('The app answered, but the provider held back or cut off a stream. Start again, or choose another provider.');
+  if (inconclusive(failure)) return say('No answer came through the address. Check the network and that the app still runs, then start again.');
+  return MOUNT;
 }

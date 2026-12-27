@@ -1566,6 +1566,32 @@ test('stand-in: an HTTP proof failure names the verifier integration step', asyn
   assert.equal(s.world.routes.size, 0);
 });
 
+test('stand-in: a refused address says what is wrong with it, whether the check threw or only did not pass', async t => {
+  const cases = [
+    [{ step: 'name-server', reason: 'ENOTFOUND' }, /name server gave no usable answer/],
+    [{ step: 'name-server', reason: 'DNS_PRIVATE_ADDRESS' }, /leads into a private network/],
+    [{ step: 'tls', reason: 'CERT_HAS_EXPIRED' }, /certificate of the address was not accepted/],
+    [{ step: 'answer', reason: 'HTTP_502' }, /provider answered, but did not reach this app/],
+    [{ step: 'connect', reason: 'ECONNREFUSED' }, /No answer came through the address/],
+    [{ step: 'check', reason: 'ENOSPC' }, /Free some disk space/],
+    [{ step: 'answer', reason: 'STREAM_INCOMPLETE' }, /cut off a stream/],
+  ];
+  for (const thrown of [true, false]) for (const [failure, words] of [...cases, [{ step: 'answer', reason: 'HTTP_404' }, null], [{ step: 'answer', reason: 'WRONG_IDENTITY' }, null]]) {
+    const s = await standIn(t);
+    s.api.expose = async () => {
+      const route = { verification: { status: 'unverified', failure } };
+      if (!thrown) return route;
+      throw Object.assign(new Error('The service did not pass its challenge'), { code: 'verification_failed', route });
+    };
+    const error = await rejects(s.forward({ app: 'faravan', port: s.port, onAction: () => ({ approve: true }) }), thrown ? 'verification_failed' : 'provider_unavailable');
+    if (words) {
+      assert.match(error.message, words);
+      assert.ok(error.message.endsWith(`(${failure.reason})`), error.message);
+      assert.doesNotMatch(error.message, /createServiceVerifier/, 'this app is not asked to mount what it has');
+    } else assert.match(error.message, /mount createServiceVerifier\(\)/);
+  }
+});
+
 test('stand-in: old cleanup cannot race the successor reconciling the same generation', async t => {
   const s = await standIn(t);
   const old = await published(s);
