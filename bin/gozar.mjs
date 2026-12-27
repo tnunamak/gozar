@@ -55,7 +55,7 @@ function renderInventory(reply) {
   const lines = [];
   if (reply.sessions) {
     lines.push('Sessions:', ...(reply.sessions.length ? reply.sessions.map(item => `  port ${item.port}  ${item.state}${item.origin ? '  ' + item.origin : ''}${item.earlierVersion ? '  (recorded by an earlier Gozar version)' : ''}${item.cleanup === 'unconfirmed' ? '  cleanup unconfirmed' : ''}${item.targetCheck ? `  target: ${item.targetCheck}` : ''}${item.error ? `  (${item.error})` : ''}`) : ['  none']));
-    lines.push('Service routes:', ...(reply.serviceRoutes.length ? reply.serviceRoutes.map(item => `  ${item.origin} -> ${item.target}  ${item.verification.status}`) : ['  none']));
+    lines.push('Service routes:', ...(reply.serviceRoutes.length ? reply.serviceRoutes.map(item => `  ${item.origin} -> ${item.target}  ${item.verification.status}${item.verification.status === 'verified' && item.verification.failure ? ' (in doubt)' : ''}`) : ['  none']));
   }
   lines.push('Durable routes:', ...(reply.durableRoutes.length ? reply.durableRoutes.map(item =>
     `  ${item.routeId}  provider ${item.adapterId}  origin ${item.origin ?? '(none yet)'}  owner ${item.owner}  created ${item.createdAt}  state ${item.state}` +

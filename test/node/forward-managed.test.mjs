@@ -2325,3 +2325,69 @@ test('a lasting address whose provider stopped is not called removed: the remova
   s.w.statusScript = null;
   assert.equal((await until(route, x => x.status === 'on')).status, 'on');
 });
+
+test('inert managed observation: an in-doubt check never resurrects an expired address; only a good check is back', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const run = f.run;
+  const url = 'https://one.fixture.example';
+  const offered = candidate();
+  run.pub = { kind: 'session', provider: run.providerFacts(offered), words: {}, reach: 'internet' };
+  run.currentUrl = url;
+  run.lastOrigin = url;
+  run.setProof({ url, verifiedAt: new Date(100).toISOString(), validUntil: new Date(900).toISOString(), vantage: 'public', streaming: true });
+  assert.equal(run.snapshot().status, 'down');
+  const backs = [];
+  run.on('back', event => backs.push(event));
+  const bad = routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() });
+  bad.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+  await run.observeView(bad, 'snapshot');
+  assert.equal(run.snapshot().status, 'down');
+  assert.equal(run.snapshot().address, null);
+  const since = run.downSince;
+  assert.ok(since, 'the outage is recorded');
+  assert.equal(f.record().downSince, since);
+  assert.deepEqual(backs, []);
+  await run.observeView(bad, 'snapshot');
+  assert.equal(run.downSince, since);
+  assert.deepEqual(backs, []);
+  await run.observeView(routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() }), 'snapshot');
+  await Promise.resolve();
+  assert.equal(run.snapshot().status, 'on');
+  assert.equal(backs.length, 1);
+  assert.equal(backs[0].downSince, since);
+  clearTimeout(run.expiryTimer);
+});
+
+test('inert managed observation: taking a route back in doubt keeps a known outage, and keeps an address up without one', async () => {
+  for (const downSince of [new Date(50).toISOString(), null]) {
+    const f = inertManagedRun({ record: { ...inertRecord(inertHandle), downSince } });
+    const run = f.run, url = 'https://one.fixture.example';
+    run.startWatch = () => {};
+    run.canonicalHome = async () => null;
+    run.record = f.record();
+    const view = routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() });
+    view.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+    await run.adoptPublication({ view, kind: 'session', candidate: candidate() });
+    assert.equal(run.snapshot().status, downSince ? 'down' : 'on');
+    assert.equal(run.downSince, downSince);
+    assert.equal(f.record().downSince, downSince);
+    clearTimeout(run.expiryTimer);
+  }
+});
+
+test('inert managed observation: one unanswered check keeps a currently good address up', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const run = f.run, url = 'https://one.fixture.example';
+  run.pub = { kind: 'session', provider: run.providerFacts(candidate()), words: {}, reach: 'internet' };
+  run.currentUrl = url;
+  run.lastOrigin = url;
+  run.setProof({ url, verifiedAt: new Date(100).toISOString(), validUntil: new Date(2000).toISOString(), vantage: 'public', streaming: true });
+  assert.equal(run.snapshot().status, 'on');
+  const bad = routeView({ handle: inertHandle, url, validUntil: new Date(5000).toISOString() });
+  bad.verification.failure = { step: 'request', request: 'identity', reason: 'TIMEOUT', elapsedMs: 300, limit: null };
+  await run.observeView(bad, 'snapshot');
+  assert.equal(run.snapshot().status, 'on');
+  assert.equal(run.downSince, null);
+  assert.equal(run.snapshot().address.validUntil, new Date(5000).toISOString());
+  clearTimeout(run.expiryTimer);
+});

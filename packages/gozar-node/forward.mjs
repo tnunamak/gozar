@@ -2085,9 +2085,16 @@ export class ManagedRun {
     await this.registerMark(view, mark);
     this.pub = { kind, provider: this.providerFacts(candidate), words: wayWords(candidate), reach: candidate.properties?.reach ?? null };
     if (this.closing) return;
-    this.setProof(proofOf(view));
     this.unproven = 0;
-    await this.observeVerified(view.published, { force: true });
+    const outage = this.downSince ?? this.record?.downSince ?? null;
+    if (view.verification?.failure && outage) {
+      // In doubt: only a good check ends an outage.
+      this.downSince = outage;
+      await this.markDown('provider');
+    } else {
+      this.setProof(proofOf(view));
+      await this.observeVerified(view.published, { force: true });
+    }
     this.startWatch();
   }
 
@@ -2451,10 +2458,21 @@ export class ManagedRun {
     const verified = view?.state === 'usable' && view.verification?.status === 'verified' &&
       typeof view.published === 'string' && view.published ? view.published : null;
     if (verified) {
+      if (view.verification.failure) {
+        // In doubt: the last check failed, and the route stands on an older proof. That keeps an address
+        // which is up, but it never brings one back, even when its validity was extended meanwhile.
+        const until = offeredUntil(this.proof);
+        if (this.downSince || this.currentUrl !== verified ||
+            (Number.isFinite(until) && until <= this.at()) ||
+            (this.managed && !this.snapshot().address)) {
+          await this.markDown('provider');
+          return 'ok';
+        }
+      }
       const proof = proofOf(view);
       // A view without a validity (it does not expire by time) keeps the validity of the proof it confirms.
       this.setProof(proof && !proof.validUntil && this.proof?.url === proof.url ? { ...proof, validUntil: this.proof.validUntil } : proof);
-      await this.observeVerified(verified);
+      if (!view.verification.failure) await this.observeVerified(verified);
     } else {
       // The route is still held but its address failed the check through it: the provider side dropped it.
       this.setProof(null);

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **An address is called back only after a good check.** `forward` no longer ends an outage on a view that carries a `failure`. One unanswered check still leaves an address up that was up.
 - **An expired caller no longer takes its turn in an app's own queue for a lock.** It is told that the lock is busy, and the next caller gets the turn.
 - **The list of ways to reach your app fills faster.** It no longer waits for itself when several ways are read at once.
 - **An app can read why a paused public address waits.** When somebody closed it outside Gozar, for example with Tailscale's own command, `routeStatus`, `listRoutes` and `watchRoutes` now carry `reason: 'ended-outside'`. A pause by the app carries none.
