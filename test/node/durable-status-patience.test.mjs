@@ -50,3 +50,23 @@ test('a clock that is set back does not lengthen a kept proof or the patience',(
    assert.equal(p.size,0);
  }
 });
+test('a clock set back between the check and its first use does not lengthen the proof',()=>{
+ let wall=3_600_100,mono=0;const p=durableStatusPatience({now:()=>wall,monotonicNow:()=>mono,upNow:()=>mono});
+ const fresh={...good,verification:{...good.verification,checkedAt:new Date(wall).toISOString(),validUntil:new Date(wall+15_000).toISOString()}};
+ wall-=3_600_000;p.answer(row,fresh,true);
+ mono+=14_000;wall+=14_000;assert.equal(p.answer(row,failed,true).state,'usable');
+ mono+=1000;wall+=1000;assert.equal(p.answer(row,failed,true),failed,'15 seconds after the good check');
+});
+test('time asleep counts towards the age of a proof, also when the clock is set back in the sleep',()=>{
+ let wall=100_000,mono=0,up=0;const p=durableStatusPatience({now:()=>wall,monotonicNow:()=>mono,upNow:()=>up});
+ const fresh={...good,verification:{...good.verification,checkedAt:new Date(wall).toISOString(),validUntil:new Date(wall+15_000).toISOString()}};
+ p.answer(row,fresh,true);
+ // Linux: the steady clock stands still in a sleep. The time since the start of the computer goes on.
+ up+=60_000;mono+=1000;up+=1000;wall+=1000;
+ assert.equal(p.answer(row,failed,true),failed);
+ assert.equal(p.size,0);
+});
+test('a computer that can not say how long it has been on keeps no proof',()=>{
+ const p=durableStatusPatience({now:()=>100,monotonicNow:()=>100,upNow:()=>NaN});
+ p.answer(row,good,true);assert.equal(p.answer(row,failed,true),failed);
+});

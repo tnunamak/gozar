@@ -5,6 +5,9 @@
 //     the watcher prints the error and exits 1 a moment later, as the real CLI does after asking tailscaled.
 //   - On SIGTERM the watcher records when it exited and leaves. The entry stays visible for `lingerMs` after that,
 //     which is how a tailscaled that tears a foreground session down late looks to `serve status`.
+//     The real program has no handler for SIGTERM, so it ends by the signal, without an exit code.
+//   - SIGINT, and `serve reset` or `funnel reset` from another terminal, end it with exit code 0; the reset also empties the list. SIGUSR2
+//     stands for a tailscaled that died: exit code 1. (Seen on Tailscale 1.106.6 with a throwaway account.)
 //   - With `failServeStatus` set in the state, `serve status` fails, as a tailscaled that stops answering does.
 //   - Every call is appended to the state's `calls`, so a test can prove which ports were ever asked for.
 //
@@ -39,6 +42,11 @@ const takenPort = (state, port) => portsOf(state.config).includes(port) || Objec
 const state = load();
 if (args[0] === 'status') { record(state); console.log(JSON.stringify(state.status)); process.exit(0); }
 if (args[0] === 'serve' && args[1] === 'status') { record(state); if (state.failServeStatus) { console.error('error: tailscaled is not responding'); process.exit(1); } console.log(JSON.stringify(config(state))); process.exit(0); }
+if ((args[0] === 'serve' || args[0] === 'funnel') && args[1] === 'reset') {
+  state.config = { TCP: {}, Web: {}, AllowFunnel: {} }; record(state);
+  for (const [id, entry] of Object.entries(state.foreground ?? {})) if (entry.exitedAt === undefined) try { process.kill(Number(id.slice(8)), 'SIGINT'); } catch {}
+  process.exit(0);
+}
 if (args[0] === 'funnel' || (args[0] === 'serve' && args[1] !== 'status')) {
   const port = Number(args.find(arg => arg.startsWith('--https='))?.slice(8)), target = args.at(-1), host = state.status.Self.DNSName.replace(/\\.$/, '');
   record(state);
@@ -48,7 +56,9 @@ if (args[0] === 'funnel' || (args[0] === 'serve' && args[1] !== 'status')) {
   const fresh = load();
   (fresh.foreground ??= {})[id] = { config: { TCP: { [port]: { HTTPS: true } }, Web: { [host + ':' + port]: { Handlers: { '/': { Proxy: target } } } }, ...(args[0] === 'funnel' ? { AllowFunnel: { [host + ':' + port]: true } } : {}) } };
   save(fresh);
-  process.on('SIGTERM', () => { const current = load(); current.foreground[id].exitedAt = Date.now(); save(current); process.exit(0); });
+  process.on('SIGTERM', () => { const current = load(); current.foreground[id].exitedAt = Date.now(); save(current); process.removeAllListeners('SIGTERM'); process.kill(process.pid, 'SIGTERM'); });
+  process.on('SIGINT', () => { const current = load(); current.foreground[id].exitedAt = Date.now(); save(current); process.exit(0); });
+  process.on('SIGUSR2', () => { const current = load(); current.foreground[id].exitedAt = Date.now(); save(current); process.exit(1); });
   console.log((args[0] === 'funnel' ? 'Available on the internet:' : 'Available within your tailnet:') + '\\n\\nhttps://' + host + (port === 443 ? '' : ':' + port) + '/\\n|-- proxy ' + target + '\\n\\nPress Ctrl+C to exit.');
   setInterval(() => {}, 1000);
 } else { record(state); console.error('unsupported fake tailscale call: ' + args.join(' ')); process.exit(2); }

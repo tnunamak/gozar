@@ -103,7 +103,7 @@ export async function main(argv = process.argv.slice(2)) {
     const reply = await stopRoute({ routeId: options.route, home });
     console.log(options.json ? JSON.stringify(reply) : reply.removed ? `Stopped durable route ${reply.routeId}.${reply.providerRemoved ? ' Provider rule removed.' : ''}` +
       (reply.cleanupDebt ? ` Cleanup debt: ${reply.cleanupDebt.reason} on port ${reply.cleanupDebt.port}; the rule was left in place.` : '') :
-      `Durable route ${reply.routeId} was not removed.` + (reply.cleanupDebt ? ` Cleanup debt: ${reply.cleanupDebt.reason} on port ${reply.cleanupDebt.port}; the provider rule changed and was left in place.` : ' No record exists.'));
+      `Durable route ${reply.routeId} was not removed.` + (reply.cleanupDebt?.message ? ` ${reply.cleanupDebt.message}` : reply.cleanupDebt ? ` Cleanup debt: ${reply.cleanupDebt.reason} on port ${reply.cleanupDebt.port}; the provider rule changed and was left in place.` : ' No record exists.'));
     if (!reply.removed || reply.cleanupDebt) process.exitCode = 1;
     return;
   }

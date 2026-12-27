@@ -187,7 +187,7 @@ export function sessionRecipeEffects({ adapter, readContext, request, handle, di
     const choices = typeof adapter.hostChoices === 'function' ? await adapter.hostChoices(readContext) : {};
     const target = gate();
     const allocation = new SessionAllocation({ step: await loadCore(), journal, adapters, requirements, targetPort: target.port, servicePort: port, sessionId,
-      origin: request.origin ?? plan.origin ?? undefined, ...(choices ?? {}), onProviderExit: async () => { await onProviderLoss?.(); } });
+      origin: request.origin ?? plan.origin ?? undefined, ...(choices ?? {}), onProviderExit: async exit => { await onProviderLoss?.(exit); } });
     allocation.driver.lifetimeMs = target.lifetimeMs;
     if (runtime.dispatchEffect) {
       allocation.driver.fixtureForward = fixture;

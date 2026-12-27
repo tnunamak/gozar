@@ -3,6 +3,10 @@
 // 412 on a stale If-Match (an absent If-Match writes unconditionally, as in tailscaled), and GET /localapi/v0/status?peers=false. State lives in memory in
 // the test process, so tests read and edit it directly.
 //
+// `accounts` and `account` model Tailscale's login profiles (ipn/localapi/localapi.go, serveProfiles; ipn/ipnlocal/serve.go keeps the
+// serve config per profile). `account: null` is a tailscaled without them. switchAccount(state, id, dnsName) does what
+// `tailscale switch` does: the rules of the other account take the place of these, and come back with it.
+//
 // Hooks: beforePost(state) runs when a POST arrives, before the ETag check, so a test can
 // inject a foreign edit between Gozar's GET and its POST. crash ('before-apply' | 'after-apply')
 // kills the client process around the write. createProxy makes the provider store a different
@@ -11,9 +15,17 @@
 // { status, body, applied } answers one write with an error, and applies it only with `applied`. failure selects a typed transport failure.
 import http from 'node:http';
 
+export function switchAccount(state, id, dnsName) {
+  (state.shelf ??= {})[state.account] = { config: state.config, dnsName: state.dnsName };
+  state.config = state.shelf[id]?.config ?? {};
+  state.dnsName = dnsName ?? state.shelf[id]?.dnsName ?? state.dnsName;
+  state.account = id;
+  if (!state.accounts.includes(id)) state.accounts.push(id);
+}
+
 export async function startFakeLocalApi(socketPath, initial = {}) {
   const state = { dnsName: 'node.tailnet.test', backendState: 'Running', funnelPorts: [8443], config: {}, etag: 1,
-    requests: [], writes: [], crash: null, createProxy: null, createDelayMs: 0, beforePost: null, afterGet: null, refusePost: null, failure: null, client: null, ...initial };
+    requests: [], writes: [], crash: null, createProxy: null, createDelayMs: 0, beforePost: null, afterGet: null, refusePost: null, failure: null, client: null, account: 'a1b2', accounts: ['a1b2'], ...initial };
   const etag = () => `"fake-${state.etag}"`;
   const send = (res, status, body, headers = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...headers }); res.end(body); };
   const server = http.createServer((req, res) => {
@@ -28,6 +40,13 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
         const capMap = { funnel: null, https: null };
         if (state.funnelPorts.length) capMap[`https://tailscale.com/cap/funnel-ports?ports=${state.funnelPorts.join(',')}`] = null;
         return send(res, 200, JSON.stringify({ BackendState: state.backendState, Self: { ID: 'node-1', DNSName: state.dnsName + '.', CapMap: capMap } }));
+      }
+      if (req.url.startsWith('/localapi/v0/profiles/') && req.method === 'GET' && state.account !== null) {
+        // `savedNetwork`: the name of the network as Tailscale saved it, which is empty in an old profile, and stays the old one after a rename.
+        const profile = ID => { const name = ID === state.account ? state.dnsName : state.shelf?.[ID]?.dnsName;
+          return { ID, Name: 'someone', NetworkProfile: { MagicDNSName: state.savedNetwork ?? name?.slice(name.indexOf('.') + 1) ?? '' } }; };
+        if (state.profilesDenied) return send(res, 403, 'profiles access denied');
+        return send(res, 200, JSON.stringify(req.url.endsWith('/current') ? profile(state.account) : state.accounts.map(profile)));
       }
       if (req.url !== '/localapi/v0/serve-config') return send(res, 404, '404 page not found');
       if (req.method === 'GET') {

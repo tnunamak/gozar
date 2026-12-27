@@ -288,7 +288,7 @@ export interface ProofFailure {
   limit: { name: 'request' | 'probe' | 'proof'; ms: number } | null;
 }
 export type RouteView = {
-  /** Present when recorded evidence says the address was ended outside Gozar. A fresh approval clears it. */
+  /** Present when recorded evidence says the address was ended outside Gozar. A fresh approval clears it. A removed session keeps it. */
   reason?:'ended-outside';
   consentFactsDigest?:string|null;
   consentChange?:{oldDigest:string;newDigest:string;nextAction:Action|null;reason:string};
@@ -319,6 +319,7 @@ export type RouteView = {
      * exact unexpired earlier proof after an unanswered check. It is never saved, renewed or used to publish,
      * and does not survive a stop, changed consent, wrong answer or expired proof.
      * Beside state `unknown` it says why the provider could not be read, such as `PROVIDER_UNAVAILABLE` or `PROVIDER_DENIED`.
+     * `PROVIDER_OTHER_ACCOUNT`: the provider is signed in to another account. The address comes back by itself with its own account.
      */
     failure?: ProofFailure };
   limits: { recommendedPollIntervalMs: number; idleTimeoutMs: number | null };
@@ -342,8 +343,9 @@ export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; mess
 
 /** What JS callers catch: `.code` and `.nextAction` carry the same data as the CLI GozarError envelope. */
 export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;
-  /** With `stopped_by_user`: 'ended-outside' when somebody ended or changed the address outside Gozar; absent for a stop by the user. */
-  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside';migration?:import('./embedding-contract.js').ConfigurationMigration }
+  /** With `stopped_by_user`: 'ended-outside' when somebody ended or changed the address outside Gozar; absent for a stop by the user.
+   * With `provider_unavailable`: 'other-account' when the provider is signed in to another account than the one the address was made with. */
+  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside'|'other-account';migration?:import('./embedding-contract.js').ConfigurationMigration }
 
 // --- Results and records ------------------------------------------------------------------------
 

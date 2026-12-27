@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
-- **`gozar expose` now ends when its address is closed from another terminal.** It says the route was closed elsewhere and exits 0, instead of holding on until it is killed. A check that fails for a moment does not end it.
+- **An address survives a switch to another Tailscale account.** Tailscale serves only the addresses of the account that is signed in. Before, Gozar took a lasting address for closed after a switch: an app could forget it, and it was open to the internet again when somebody switched back, with nothing left that could close it. Now Gozar keeps it, says that another account is signed in, and goes on with the same address after switching back, without a question. An address that you stop meanwhile stays listed until Gozar has removed it in its own account. This holds for addresses from earlier versions too, also when the other account is signed in at the first start after the update.
+- New for apps: `reason: 'other-account'` with `provider_unavailable`, and the failure reason `PROVIDER_OTHER_ACCOUNT` in `routeStatus`. `forward` waits and tells the person what to do. To leave the old account for good, remove it from Tailscale: Gozar then goes on in the new one.
+- **A lock wait keeps its limit when the computer's clock is set back.** Before, an app that waited for its turn could wait longer than the limit that it asked for.
+- **A wrong answer at the public address is told although your app's own port refuses.** Before, the refused port hid it for up to 15 seconds, and `routeStatus` kept the address up although another program answered there.
+- **A good check of a lasting address counts for 15 seconds at most**, also when the computer's clock is set back or the computer sleeps in between.
+- **A temporary public Tailscale address that somebody closes stays closed.** This holds for `tailscale funnel reset`, `tailscale serve reset` and Ctrl-C at its program. Before, `forward` opened it to the internet again without a question. Now it asks first. After a crash or a restart of Tailscale, the address still comes back by itself.
+- New for apps: the view of a removed session, from `routeStatus` and `closeRoute`, carries `reason: 'ended-outside'` in that case. An app that opens sessions itself asks the person before it opens the next one. For `@tnunamak/gozar/testing`: a `spawn` / `read` answer without an `exitCode` now means that a signal ended the process, not that it ended with 0.
+- **`gozar expose` now ends when its address is closed from another terminal.** It says that the route has ended and exits 0, instead of holding on until it is killed. A check that fails for a moment does not end it.
 - **A program that opened an attached or session address can end after another process closed it.** Once the program has seen that the address is released, nothing Gozar held for it keeps the program running.
 
 ## 0.8.0

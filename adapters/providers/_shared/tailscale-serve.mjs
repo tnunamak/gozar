@@ -36,9 +36,23 @@ export function tailscaleDurable(definition, { transport = localapi } = {}) {
     definition,
 
     async observe(ctx) {
+      const account = await transport.getAccount?.(ctx) ?? null;
       const node = await transport.getNode(ctx);
       const { config, etag } = await transport.getServeConfig(ctx);
-      return { identity: node.dnsName, snapshot: { dnsName: node.dnsName, funnelPorts: node.funnelPorts, config }, version: etag };
+      // The name and the rules are two answers. Around a switch they can be of two accounts.
+      if (account !== null && ![account, null].includes(await transport.getAccount(ctx))) throw transport.accountChanged();
+      return { identity: node.dnsName, account, snapshot: { dnsName: node.dnsName, funnelPorts: node.funnelPorts, config }, version: etag };
+    },
+    // Can the rules of this account still come back? Not once Tailscale has forgotten it. A list that can't be read proves nothing.
+    async hasAccount(ctx, account) {
+      const accounts = await transport.getAccounts?.(ctx) ?? null;
+      return accounts === null || accounts.includes(account);
+    },
+    // For a missing rule whose account nobody noted: is there another account than `account` that can have it? Any other may. The name of
+    // its network says nothing, because Tailscale doesn't save a new one by itself.
+    async hasOtherAccount(ctx, { account }) {
+      const accounts = await transport.getAccounts?.(ctx);
+      return accounts === null || accounts !== undefined && accounts.some(other => other !== account);
     },
     // The recipe's candidate ports, then any adopt-only legacy ports: an existing exact rule there can be adopted,
     // but core never allocates or restores one there.

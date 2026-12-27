@@ -300,7 +300,7 @@ test('expose ends by itself when the route is closed elsewhere', async t => {
   const { w, running, lines, errors, closeElsewhere } = await heldExpose(t);
   await closeElsewhere();
   assert.equal(await heldCode(running), 0, 'a route that ended without a fault exits 0');
-  assert.match(errors.join(''), /The route was closed elsewhere\./);
+  assert.match(errors.join(''), /The route has ended\./);
   assert.equal(lines.length, 1, 'ending elsewhere prints no second envelope');
   assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the held route is not closed a second time');
 });
@@ -327,7 +327,7 @@ test('the process that holds a route ends after the route was closed elsewhere',
   });
   await api.closeRoute({ home: w.home, handle: JSON.parse(envelope).handle, mode: 'remove' });
   assert.deepEqual(await heldCode(ended), { code: 0, signal: null });
-  assert.match(errors, /The route was closed elsewhere\./);
+  assert.match(errors, /The route has ended\./);
 });
 
 test('expose ends when stdin ends after the route was closed elsewhere', async t => {
@@ -387,7 +387,7 @@ test('a route that cannot be found is not reported as closed elsewhere', async (
   }));
   assert.equal(code, 3);
   assert.match(errors.join(''), /Closing the route failed: route_not_found/);
-  assert.doesNotMatch(errors.join(''), /closed elsewhere/);
+  assert.doesNotMatch(errors.join(''), /The route has ended/);
 });
 
 test('a failed route check does not end expose; only a released route does', async () => {
@@ -423,7 +423,7 @@ test('a failed route check does not end expose; only a released route does', asy
   stdin.end();
   assert.equal(await heldCode(running), 0);
   assert.deepEqual(closes, [{ home, handle: view.handle, mode: 'remove' }], 'stdin ending still closes the route once');
-  assert.doesNotMatch(errors.join(''), /closed elsewhere/);
+  assert.doesNotMatch(errors.join(''), /The route has ended/);
 });
 
 test('red: expose without an approval file cannot publish, whatever else is passed', async t => {

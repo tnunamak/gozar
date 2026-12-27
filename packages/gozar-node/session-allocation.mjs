@@ -29,14 +29,15 @@ export class SessionAllocation {
     this.onProviderExit = onProviderExit;
     this.rotated = false;
     this.driver = driver ?? new EffectDriver({ adapters, journal, sessionId, targetPort, origin, bindAddresses, firewallApproved,
-      onExit: () => this.providerLost(),
+      onExit: exit => this.providerLost(exit),
       onProcessOutput: row => this.observeRouteOutput(row) });
   }
 
   // Told to the session controller, which decides what the loss means. Never awaited from the effect completion it must drain.
-  providerLost() {
+  // `exit` is the ended process's own answer ({ exitCode }, null after a signal); a replaced origin has none.
+  providerLost(exit) {
     if (this.driver.stopped) return;
-    setImmediate(() => Promise.resolve(this.onProviderExit ? this.onProviderExit() : this.shutdown()).catch(() => {}));
+    setImmediate(() => Promise.resolve(this.onProviderExit ? this.onProviderExit(exit) : this.shutdown()).catch(() => {}));
   }
 
   /**

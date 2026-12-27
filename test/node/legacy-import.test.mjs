@@ -38,7 +38,7 @@ const untouched = (w, before) => {
   assert.equal(w.state.etag, before.etag);
   assert.deepEqual(w.state.writes, []);
   assert.ok(w.state.requests.every(request => request.method === 'GET'), JSON.stringify(w.state.requests));
-  assert.ok(w.state.requests.every(request => ['/localapi/v0/serve-config', '/localapi/v0/status?peers=false'].includes(request.path)));
+  assert.ok(w.state.requests.every(request => ['/localapi/v0/serve-config', '/localapi/v0/status?peers=false', '/localapi/v0/profiles/current'].includes(request.path)));
 };
 const snapshot = w => ({ config: structuredClone(w.state.config), etag: w.state.etag });
 const resultKeys = Object.keys(schema.$defs.InspectLegacyRouteResult.properties).sort();

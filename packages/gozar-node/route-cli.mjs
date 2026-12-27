@@ -209,7 +209,7 @@ const commandsRun = {
         err('Route cleanup is unconfirmed. Check the route before trying again.');
         return 1;
       }
-      if (ending === 'released') err('The route was closed elsewhere.');
+      if (ending === 'released') err('The route has ended.');
     }
     catch (error) { const normalized = normalizeError(error); err(`Closing the route failed: ${normalized.code}`); return exitCodeFor(normalized.code); }
     return 0;

@@ -2,6 +2,7 @@
 // their resumption across a restart, approval reasons, owner passthrough and adoption. Real-SDK cases use the shipped
 // testing fakes through the configured route API; stand-in cases script the SDK's answers to reach states the fakes
 // cannot (a setup that reports complete while it still offers a step, an expiring proof, a locked secret store).
+import { OTHER_ACCOUNT_REMOVAL } from '../../packages/gozar-node/error-normalizer.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { constants as fsConstants } from 'node:fs';
@@ -2211,7 +2212,7 @@ const silent = (s, reason, change = {}) => async request => {
   return { ...view, verification: { ...view.verification, failure: { step: 'check', request: 'identity', reason, elapsedMs: 0, limit: null } }, ...change };
 };
 const waits = { 'listed as unknown': s => unread(s, 'PROVIDER_UNAVAILABLE'), 'an error of the call': () => offline,
-  'started, not connected yet': s => unread(s, 'PROVIDER_NOT_RUNNING'), 'a relay that answers 502': s => silent(s, 'HTTP_502'),
+  'started, not connected yet': s => unread(s, 'PROVIDER_NOT_RUNNING'), 'another account': s => unread(s, 'PROVIDER_OTHER_ACCOUNT'), 'a relay that answers 502': s => silent(s, 'HTTP_502'),
   'a relay that does not answer': s => silent(s, 'TIMEOUT') };
 for (const how of Object.keys(waits))
 test(`an approved durable startup waits on an unavailable provider and reattaches the same route: ${how}`, async t => {
@@ -2228,7 +2229,8 @@ test(`an approved durable startup waits on an unavailable provider and reattache
   assert.equal(waiting.status,'down');
   assert.equal(waiting.down.retrying,true);
   // Only a person can start the provider or sign in: the wait says so.
-  assert.equal(/signed in/.test(waiting.down.words),how==='started, not connected yet');
+  assert.equal(/check that you are signed in/.test(waiting.down.words),how==='started, not connected yet');
+  assert.equal(/Switch back to the account/.test(waiting.down.words),how==='another account');
   assert.equal(waiting.address,null);
   assert.deepEqual((await s.state()).run.handle,before.run.handle);
   assert.equal(s.count('closeRoute'),0);
@@ -2324,6 +2326,42 @@ test('a lasting address whose provider stopped is not called removed: the remova
   s.w.api.closeRoute = closeRoute;
   s.w.statusScript = null;
   assert.equal((await until(route, x => x.status === 'on')).status, 'on');
+});
+
+test('another account: a running lasting address is down with a reason, is not replaced, and comes back by itself', async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const { address } = await until(route, x => x.status === 'on');
+  s.w.statusScript = unread(s, 'PROVIDER_OTHER_ACCOUNT');
+  s.clock.at += 3_600_000;
+  const down = await until(route, x => x.status === 'down' && /Switch back to the account/.test(x.down.words));
+  assert.equal(down.down?.retrying, true, JSON.stringify(down));
+  const looks = s.count('routeStatus');
+  await waitFor(() => s.count('routeStatus') >= looks + 5);
+  assert.equal(route.snapshot().status, 'down', 'however often it looks');
+  assert.equal(s.count('closeRoute'), 0);
+  s.w.statusScript = null;
+  assert.deepEqual((await until(route, x => x.status === 'on')).address?.url, address.url);
+  assert.equal(s.count('closeRoute'), 0);
+  assert.equal(s.count('expose'), 1);
+});
+
+test('another account: a stop there stays owed and tells the person how it ends', async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const route = s.start();
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const { closeRoute } = s.w.api;
+  s.w.api.closeRoute = async request => ({ handle: request.handle, cleanup: { state: 'unconfirmed', message: OTHER_ACCOUNT_REMOVAL } });
+  await route.stop().catch(() => {});
+  const owed = route.snapshot();
+  assert.equal(owed.status, 'cleanup-unconfirmed');
+  assert.match(owed.cleanup.next?.words ?? '', /signed in to another account/);
+  s.w.api.closeRoute = closeRoute;
+  await route.stop();
+  assert.deepEqual([route.snapshot().status, route.snapshot().cleanup.next], ['off', null]);
 });
 
 test('inert managed observation: an in-doubt check never resurrects an expired address; only a good check is back', async () => {

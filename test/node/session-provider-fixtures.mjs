@@ -167,7 +167,7 @@ export async function providerWorld(t, providerId, { acknowledge, hold, tailscal
       } },
       { kind: 'spawn', operation: 'read', handle: async ({ handle }) => {
         const entry = owned.get(handle);
-        return entry?.present() === true ? { present: true } : { present: false, exitCode: entry?.child.exitCode ?? 0 };
+        return entry?.present() === true ? { present: true } : { present: false, exitCode: entry?.child.exitCode ?? null };
       } },
       { kind: 'spawn', operation: 'close', handle: async ({ handle }) => { owned.get(handle)?.child.kill('SIGTERM'); return { closed: true }; } },
       publicFetch,
