@@ -17,3 +17,26 @@ test('durable challenge identifies no answer versus wrong answer without leaking
  assert.equal(view.verification.failure.reason,'ECONNREFUSED');
  assert.equal(view.published,null);
 });
+
+const refuse = () => { throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }); };
+const isPublic = url => url.protocol === 'https:';
+test('a wrong public answer is told although the own port of the app refuses first', async () => {
+ for (const [answer, reason] of [[() => new Response('another program', { status: 200 }), 'WRONG_IDENTITY'], [() => new Response('', { status: 404 }), 'HTTP_404']]) {
+  const checked = await verification(route, { fetch: async url => {
+   if (!isPublic(url)) return refuse();
+   await new Promise(resolve => setTimeout(resolve, 50));
+   return answer();
+  } });
+  assert.equal(checked.status, 'failed');
+  assert.equal(checked.failure.reason, reason);
+ }
+});
+test('without a wrong answer the first reason stays, also when the public address never answers', async t => {
+ const away = await verification(route, { fetch: async url => isPublic(url) ? new Response('', { status: 502 }) : refuse() });
+ assert.equal(away.failure.reason, 'ECONNREFUSED');
+ const timer = globalThis.setTimeout;
+ t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => timer(run, ms === 5000 ? 100 : ms, ...rest));
+ const silent = await verification(route, { fetch: (url, { signal }) => isPublic(url)
+  ? new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })) : (async () => refuse())() });
+ assert.equal(silent.failure.reason, 'ECONNREFUSED');
+});
