@@ -2417,10 +2417,11 @@ export class ManagedRun {
       signal.addEventListener('abort', done, { once: true });
     });
     const live = () => !signal.aborted && !this.closing && !this.stopped && this.handle === handle;
+    let waits = 0;  // looks in a row that found another account: they get rarer, and never count against the route
     while (live()) {
       const until = Date.parse(this.proof?.validUntil ?? '');
       await pause(Number.isFinite(until) ? Math.max(REFRESH_FLOOR_MS, Math.floor((until - this.at()) / 2))
-        : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1))));
+        : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1, waits - 1))));
       if (!live()) return;
       // Offline (no usable interface, or the check failed on the network): down for the network, and the route
       // is neither counted unproven nor replaced; a returning interface wakes this loop to prove it again.
@@ -2434,6 +2435,7 @@ export class ManagedRun {
       catch { /* the observation is retried by the next check */ }
       if (seen === 'lost') lost = true;
       if (!live()) return;
+      waits = this.waitWords ? waits + 1 : 0;
       if (seen === 'doubt') continue;
       if (!lost && this.proof) { this.unproven = 0; continue; }
       if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
@@ -2496,6 +2498,8 @@ export class ManagedRun {
       // The route is still held but its address failed the check through it: the provider side dropped it.
       this.setProof(null);
       await this.markDown(view?.state === 'unverified' ? 'provider' : 'unknown');
+      // In another account nothing is known about the route. It stands, and it is back with its account.
+      if (this.waitWords) return 'doubt';
     }
     return 'ok';
   }

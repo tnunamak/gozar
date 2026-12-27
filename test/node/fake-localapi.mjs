@@ -42,8 +42,11 @@ export async function startFakeLocalApi(socketPath, initial = {}) {
         return send(res, 200, JSON.stringify({ BackendState: state.backendState, Self: { ID: 'node-1', DNSName: state.dnsName + '.', CapMap: capMap } }));
       }
       if (req.url.startsWith('/localapi/v0/profiles/') && req.method === 'GET' && state.account !== null) {
+        // The name of its network is missing in a profile that is older than this field (2023), or not signed in yet.
+        const profile = ID => { const name = ID === state.account ? state.dnsName : state.shelf?.[ID]?.dnsName;
+          return { ID, Name: 'someone', NetworkProfile: { MagicDNSName: name && !state.networkUnknown ? name.slice(name.indexOf('.') + 1) : '' } }; };
         if (state.profilesDenied) return send(res, 403, 'profiles access denied');
-        return send(res, 200, JSON.stringify(req.url.endsWith('/current') ? { ID: state.account, Name: 'someone' } : state.accounts.map(ID => ({ ID, Name: 'someone' }))));
+        return send(res, 200, JSON.stringify(req.url.endsWith('/current') ? profile(state.account) : state.accounts.map(profile)));
       }
       if (req.url !== '/localapi/v0/serve-config') return send(res, 404, '404 page not found');
       if (req.method === 'GET') {

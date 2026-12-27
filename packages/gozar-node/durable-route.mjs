@@ -514,10 +514,14 @@ const renamed = (record, observed) => (record.receipt ?? record.intent)?.dnsName
 // look while another account is signed in says nothing about our rule: it is served again when its own account is back. So it is not
 // called closed, nothing is written, and the record stays. An account that the provider no longer has can't come back: then the rules
 // that the look found count. When nobody can say which account it is, our exact rule counts and a missing one proves nothing.
+// A record from before the account was noted has only the name of the computer. When that is another one now and our rule is not there, the
+// computer was renamed or another account is signed in. Only the provider can tell: could an account that it still has carry our name?
 async function elsewhere(record, facet, ctx, observed) {
   const pin = record.receipt ?? record.intent;
-  if (!pin?.account || pin.account === observed.account) return false;
-  if (!observed.account) return !isDeepStrictEqual(ownAt(facet, observed.snapshot, pin.port, pin.dnsName), pin.rule);
+  if (!pin || (pin.account ? pin.account === observed.account : !renamed(record, observed))) return false;
+  const stands = isDeepStrictEqual(ownAt(facet, observed.snapshot, pin.port, pin.dnsName), pin.rule);
+  if (!pin.account) return !stands && await facet.hasOtherAccount?.(ctx, { account: observed.account ?? null, identity: pin.dnsName }) === true;
+  if (!observed.account) return !stands;
   return await facet.hasAccount?.(ctx, pin.account) !== false;
 }
 const otherAccountRefusal = () => refuse('provider_unavailable', 'The provider of this address is signed in to another account. Nothing was changed. Switch back to the account that the address was made with, or remove that account from the provider.',
@@ -533,6 +537,18 @@ function accountNoted(record, facet, observed) {
   const pin = record.receipt;
   if (!pin || pin.account || !observed.account || renamed(record, observed) || !isDeepStrictEqual(ownAt(facet, observed.snapshot, pin.port), pin.rule)) return record;
   return { ...record, intent: inAccount(record.intent, observed), receipt: inAccount(pin, observed) };
+}
+// A look can note it too: an app may only ever ask for the status of a route that stands. Without the note this look is as good as before.
+async function noteAccount(home, record, facet, observed) {
+  if (accountNoted(record, facet, observed) === record) return record;
+  const note = async dir => {
+    const fresh = await load(dir, record.routeId);
+    if (!fresh || fresh.generation !== record.generation || !isDeepStrictEqual(fresh.receipt, record.receipt)) return record;
+    await save(dir, accountNoted(fresh, facet, observed));
+    return accountNoted(record, facet, observed);
+  };
+  try { const held = heldReservation.getStore(); return held ? await note(held) : await reserved(home, note); }
+  catch { return record; }
 }
 
 // An entry like ours stands although our record says that ours is gone. It is not ours, and the address is not closed.
@@ -861,7 +877,7 @@ export async function ensureRoute(request, deps) {
     };
     if (tombstone || !record) {
       // In another account the approval could not be used, and it can be used only once.
-      if (record?.intent?.account) await lookFor(record, durableEntry(adapters, record.adapterId).facet, ctx);
+      if (record?.intent) await lookFor(record, durableEntry(adapters, record.adapterId).facet, ctx);
       if (!approval) throw refuse('consent_required', tombstone ? 'Clearing a user stop needs a fresh approval from the catalog' : 'A new durable route needs an approval token from the catalog');
       grant = await spend();
     }
@@ -1111,6 +1127,11 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
       if (record.state !== 'releasing' || !record.cleanupDebt) throw refuse('nothing_to_dismiss', 'Only a released route with cleanup debt can be dismissed');
       const facet = (await adaptersOf(deps)).find(adapter => adapter.id === record.adapterId)?.durable;
       const rule = (record.receipt ?? record.intent)?.rule;
+      // In another account nobody can say what became of the rule, so nothing is noted and nothing is forgotten.
+      if (keepIfEnded && facet) {
+        const ctx = durableContext(home, record.owner), observed = await facet.observe(ctx).catch(() => null);
+        if (observed && await elsewhere(record, facet, ctx, observed)) throw otherAccountRefusal();
+      }
       // Only a rule that is known to be private asks nobody: a provider that is not loaded can't say it.
       if (keepIfEnded && (rule ? facet?.isPublic?.(rule) : undefined) !== false) { await noteEnded(dir, routeId); throw dismissRefusal(); }
       await drop(dir, routeId);
@@ -1327,6 +1348,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
       routes.push({ ...view(record, hidden ? { state: 'unknown' } : {}, extra), ...(hidden ? { error: { code: 'provider_other_account', message: otherAccountRefusal().message } } : {}) });
       continue;
     }
+    if (!observing) record = await noteAccount(home, record, entry.facet, observed);
     const current = await reconcile(record, entry.facet, observed, { fence: action => whileEligible(home, record, action), observe: observing });
     const fresh=await load(dir,record.routeId);
     if(!fresh||fresh.generation!==record.generation||(fresh.state!==record.state&&['releasing','handing-back','suspending','suspended'].includes(fresh.state))){

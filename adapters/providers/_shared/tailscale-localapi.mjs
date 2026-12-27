@@ -168,12 +168,13 @@ export async function getNode(ctx) {
 //   ipn/ipnlocal/serve.go     reloadServeConfigLocked: the config is stored under the current profile's ID
 //   ipn/localapi/localapi.go  serveProfiles: GET profiles/current is one LoginProfile, GET profiles/ is the list of them; both need write
 //                             permission, so a reader who is not the operator gets 403
-//   ipn/prefs.go              LoginProfile { ID, ... }: random, made once per account, empty for one that is not saved yet
-// Nobody has to be able to answer this: null means unknown.
+//   ipn/prefs.go              LoginProfile { ID, NetworkProfile { MagicDNSName }, ... }: the ID is random, made once per account, and empty
+//                             for one that is not saved yet; the name is the part of the computer's name after the first dot, saved since 2023
+// Nobody has to be able to answer this: null means unknown, undefined that this Tailscale has no accounts.
 async function profiles(ctx, path) {
   try {
     const reply = await requestFor(ctx, `/localapi/v0/profiles/${path}`);
-    return reply.status === 200 ? JSON.parse(reply.body) : null;
+    return reply.status === 200 ? JSON.parse(reply.body) : reply.status === 404 ? undefined : null;
   } catch { return null; }
 }
 const profileId = profile => typeof profile?.ID === 'string' && profile.ID ? profile.ID : null;
@@ -181,6 +182,15 @@ export const getAccount = async ctx => profileId(await profiles(ctx, 'current'))
 export async function getAccounts(ctx) {
   const list = await profiles(ctx, '');
   return Array.isArray(list) ? list.map(profileId) : null;
+}
+/** Each account, and the network that the computer has its name from there: null when Tailscale didn't save it. */
+export async function getNetworks(ctx) {
+  const list = await profiles(ctx, '');
+  if (!Array.isArray(list)) return list === null ? null : undefined;  // an answer that is no list has no accounts either
+  return list.map(profile => {
+    const name = profile?.NetworkProfile?.MagicDNSName;
+    return { account: profileId(profile), network: typeof name === 'string' && name.replace(/^\.|\.$/g, '').toLowerCase() || null };
+  });
 }
 export const accountChanged = () => typed('provider_unavailable', 'Tailscale switched to another account during this look: retry', 'retry');
 

@@ -2338,6 +2338,10 @@ test('another account: a running lasting address is down with a reason, is not r
   s.clock.at += 3_600_000;
   const down = await until(route, x => x.status === 'down' && /Switch back to the account/.test(x.down.words));
   assert.equal(down.down?.retrying, true, JSON.stringify(down));
+  const looks = s.count('routeStatus');
+  await waitFor(() => s.count('routeStatus') >= looks + 5);
+  assert.equal(route.snapshot().status, 'down', 'however often it looks');
+  assert.equal(s.count('closeRoute'), 0);
   s.w.statusScript = null;
   assert.deepEqual((await until(route, x => x.status === 'on')).address?.url, address.url);
   assert.equal(s.count('closeRoute'), 0);

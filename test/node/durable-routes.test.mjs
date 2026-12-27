@@ -1963,7 +1963,10 @@ test('another account: a stop by the user is finished by the next start in the r
   const w = await world(t);
   await w.ensure(at8443);
   w.edit(away());
-  await w.gozar('stop', '--route', 'coordinator');
+  const told = await w.gozar('stop', '--route', 'coordinator');
+  assert.equal(told.code, 1);
+  assert.match(told.stdout, /signed in to another account/);
+  assert.doesNotMatch(told.stdout, /rule changed/, 'nobody changed anything');
   assert.equal((await w.records()).length, 1);
   assert.equal((await again(w)).error?.code, 'stopped_by_user');
   w.edit(home);
@@ -2040,6 +2043,81 @@ test('another account: a record from before takes the account over at its first 
   assert.equal((await d.run('release', { routeId: 'coordinator' })).result?.removed, false);
   d.edit(state => { state.config = kept; });
   assert.equal((await d.run('release', { routeId: 'coordinator' })).result?.providerRemoved, true);
+});
+
+// The record of an earlier version: it names no account.
+const forgetAccount = async w => {
+  const file = join(w.home, 'routes', (await w.records())[0]), record = JSON.parse(await readFile(file, 'utf8'));
+  for (const pin of ['intent', 'receipt']) if (record[pin]) delete record[pin].account;
+  await writeFile(file, JSON.stringify(record));
+};
+test('another account: a status notes the account of a record from before, and nothing else', async t => {
+  const w = await world(t);
+  await w.ensure(at8443);
+  const before = await w.record();
+  await forgetAccount(w);
+  assert.equal((await w.run('status', {})).result.routes[0].state, 'usable');
+  assert.deepEqual(await w.record(), before);
+  // A look that can't tell notes nothing: another name, another rule, or no answer about the account.
+  for (const change of [state => { state.dnsName = secondName; }, state => { state.config = {}; }, state => { state.profilesDenied = true; }]) {
+    const o = await world(t);
+    await o.ensure(at8443);
+    await forgetAccount(o);
+    o.edit(change);
+    await o.run('status', {});
+    assert.equal((await o.record()).receipt.account, undefined);
+  }
+});
+
+test('another account: a record from before that is first looked at in the other account is neither closed nor forgotten', async t => {
+  // A saved profile without the name of its network may be the one of this address too, and so may one that can't be read.
+  for (const change of [() => {}, state => { state.networkUnknown = true; }, state => { state.profilesDenied = true; }]) {
+    const w = await world(t);
+    await w.ensure(at8443);
+    await forgetAccount(w);
+    const saved = await w.mint(at8443);
+    w.edit(away());
+    w.edit(change);
+    const listed = (await w.run('status', {})).result.routes[0];
+    assert.deepEqual([listed.state, listed.error?.code], ['unknown', 'provider_other_account'], JSON.stringify(listed));
+    const before = await w.record(), writes = w.writes().length;
+    for (const [operation, request] of [['ensure', w.request], ['ensure', { ...saved.query, approval: saved.approval, reconsent: true }], ['suspend', { routeId: 'coordinator' }]])
+      assert.equal((await w.run(operation, request)).error?.reason, 'other-account', operation);
+    assert.deepEqual(await w.record(), before);
+    assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).result?.cleanupDebt?.reason, 'other-account');
+    assert.equal(w.writes().length, writes);
+    assert.equal(await reasonOf(w), undefined);
+    w.edit(home);
+    w.edit(state => { state.networkUnknown = state.profilesDenied = false; });
+    assert.equal(isOpen(w), true);
+    assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).result?.providerRemoved, true);
+    assert.equal(isOpen(w), false);
+  }
+});
+
+test('another account: a record from before still tells a new computer name from another account', async t => {
+  for (const others of [state => { state.accounts = ['a1b2']; }, state => { state.accounts = ['a1b2', 'c3d4']; state.shelf = { c3d4: { dnsName: 'node.other.test', config: {} } }; }, state => { state.account = null; }]) {
+    const w = await world(t);
+    await w.ensure(at8443);
+    await forgetAccount(w);
+    w.edit(state => { others(state); state.dnsName = 'renamed.tailnet.test'; state.config = {}; });
+    assert.equal((await w.run('status', {})).result.routes[0].state, 'address_changed');
+    assert.equal((await w.run('release', { routeId: 'coordinator', keepIfEnded: true })).error?.reason, 'ended-outside');
+  }
+});
+
+test('another account: dismissing there says so, and does not say that somebody changed the address', async t => {
+  const dismiss = { routeId: 'coordinator', mode: 'dismiss' };
+  const w = await world(t);
+  await w.ensure(at8443);
+  w.edit(away());
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, false);
+  const before = await w.record(), told = await w.run('release', dismiss);
+  assert.deepEqual([told.error?.code, told.error?.reason], ['provider_unavailable', 'other-account'], JSON.stringify(told));
+  assert.equal(await reasonOf(w), undefined);
+  assert.deepEqual(await w.record(), before);
+  w.edit(home);
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.providerRemoved, true);
 });
 
 test('who closed it: dismissing the leftover of a public address asks before anything is forgotten', async t => {

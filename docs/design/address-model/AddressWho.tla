@@ -11,6 +11,7 @@
      note  the stop note: "ended" (outside, or in doubt) or "user" (gozar stop)
      yes   the approval that `forward` keeps for itself: "ok" or "ended"
      shut  the person's last word: closed
+     noted the record names its account. The record of an earlier version doesn't, until a good look notes it; seen: such a look has been
      got   this call has spent a new approval; half: this start finishes a pause that was cut off
    Between two steps a person can do something to the port, and a kill can end the call. ensureRoute looks twice, and between the two looks it
    can finish a pause that was cut off: each is a step of its own, for a person can close the address between any two of them. Calls don't
@@ -22,14 +23,16 @@ CONSTANTS App,        \* "direct": ensureRoute, suspendRoute, stopRoute. "forwar
           Outside,    \* how often somebody does something to the port
           Kills,
           Renames,    \* how often the computer gets another name, or its old one back
-          Switches    \* how often Tailscale is switched to another account, or back
-VARIABLES slot, mine, st, rcpt, note, yes, shut, goal, pc, left, kills, named, renames, here, switches, undone, hurt, lied, stuck, asked, got, half
-vars == <<slot, mine, st, rcpt, note, yes, shut, goal, pc, left, kills, named, renames, here, switches, undone, hurt, lied, stuck, asked, got, half>>
+          Switches,   \* how often Tailscale is switched to another account, or back
+          Old         \* did an earlier version make the route? "no", "yes", or "seen": yes, and nobody switches before a good look
+VARIABLES slot, mine, st, rcpt, note, yes, shut, goal, pc, left, kills, named, renames, here, switches, undone, hurt, lied, stuck, asked, got, half, noted, seen
+vars == <<slot, mine, st, rcpt, note, yes, shut, goal, pc, left, kills, named, renames, here, switches, undone, hurt, lied, stuck, asked, got, half, noted, seen>>
 Has(r) == Without # r
 Init == /\ slot = "none" /\ mine = FALSE /\ st = "none" /\ rcpt = FALSE /\ note = "none" /\ yes = "ended" /\ shut = TRUE
         /\ goal = "none" /\ pc = "idle" /\ left = Outside /\ kills = Kills /\ named = TRUE /\ renames = Renames
         /\ here = TRUE /\ switches = Switches
         /\ undone = FALSE /\ hurt = FALSE /\ lied = FALSE /\ stuck = FALSE /\ asked = FALSE /\ got = FALSE /\ half = FALSE
+        /\ noted = TRUE /\ seen = TRUE
 
 MayStand == st \in {"creating", "open", "suspending", "releasing"} \/ (st = "moved" /\ Has("rename"))
 Seen == IF here THEN slot ELSE "none"                                 \* without the rule "account" a look can't tell the accounts apart
@@ -64,7 +67,9 @@ Dismiss == App = "forward" /\ st = "releasing" /\ note # "user" /\ Begin("dismis
 Enter == (Start \/ Press \/ Pause \/ Stop \/ Leave \/ Dismiss) /\ UNCHANGED <<Ports, Rec, Env, Flags, Call>>
 
 (* Another account is signed in: the look says so, and the call ends there. Nothing is written but "releasing", and the route stays listed. *)
-Away == ~here /\ Has("account") /\ st # "none"
+(* A record that names no account: the computer has another name there, and Tailscale says whether an account that it still has could have ours *)
+Guess == Without \notin {"guess", "before"}
+Away == ~here /\ Has("account") /\ st # "none" /\ (noted \/ Guess)
 At(p) == pc = p /\ ~Away
 Looking == pc \in {"look", "half", "look2", "delete", "closing", "refused", "receipt", "removing", "keepdelete"} \/ (pc = "drop" /\ MayStand)
 SayAway == Away /\ Looking /\ End /\ st' = (IF pc = "drop" THEN "releasing" ELSE st) /\ UNCHANGED <<Ports, rcpt, note, yes, shut, Env, Flags, Call>>
@@ -226,11 +231,17 @@ Person == /\ here /\ left > 0 /\ left' = left - 1 /\ UNCHANGED <<Rec, note, yes,
      \/ slot = "none" /\ slot' \in {"ours", "alt"} /\ mine' = FALSE /\ shut' = (IF slot' = "ours" THEN FALSE ELSE shut)
 Kill == pc # "idle" /\ kills > 0 /\ kills' = kills - 1 /\ End /\ UNCHANGED <<Ports, Rec, note, yes, shut, left, named, renames, here, switches, Flags, Call>>
 Rename == st # "none" /\ renames > 0 /\ renames' = renames - 1 /\ named' = ~named /\ UNCHANGED <<Ports, Rec, note, yes, shut, goal, pc, left, kills, here, switches, Flags, Call>>
-Switch == st # "none" /\ switches > 0 /\ switches' = switches - 1 /\ here' = ~here /\ UNCHANGED <<Ports, Rec, note, yes, shut, goal, pc, left, kills, named, renames, Flags, Call>>
+Switch == st # "none" /\ (Old = "seen" => seen) /\ switches > 0 /\ switches' = switches - 1 /\ here' = ~here /\ UNCHANGED <<Ports, Rec, note, yes, shut, goal, pc, left, kills, named, renames, Flags, Call>>
 (* gozar allow: the person's own word, typed in a terminal. It takes the note away and looks at nothing. *)
 Allow == pc = "idle" /\ note # "none" /\ note' = "none" /\ shut' = FALSE /\ UNCHANGED <<Ports, Rec, yes, goal, pc, Env, Flags, Call>>
-Next == Enter \/ SayAway \/ Fresh \/ Look \/ Half \/ Look2 \/ Close \/ Closing \/ ClosedNow \/ PauseDelete \/ Paused \/ Intent \/ Put \/ Refused \/ Receipt \/ Clear \/ Remove \/ Removing
+Step == Enter \/ SayAway \/ Fresh \/ Look \/ Half \/ Look2 \/ Close \/ Closing \/ ClosedNow \/ PauseDelete \/ Paused \/ Intent \/ Put \/ Refused \/ Receipt \/ Clear \/ Remove \/ Removing
         \/ Removed \/ Drop \/ KeepDelete \/ EndYes \/ Dropped \/ DismissAsk \/ DismissYes \/ Dismissed \/ Person \/ Kill \/ Rename \/ Switch \/ Allow
+(* Every look at the status that finds our exact rule notes the account. The version before noted it only in ensureRoute, which forward
+   doesn't call for a route that stands *)
+Status == /\ here /\ named /\ slot = "ours" /\ rcpt /\ ~seen /\ seen' = TRUE /\ noted' = Has("before")
+          /\ UNCHANGED <<Ports, Rec, note, yes, shut, goal, pc, Env, Flags, Call>>
+Next == \/ Status
+        \/ Step /\ IF pc = "intent" /\ pc' = "put" THEN noted' = (Old = "no" \/ st # "none") /\ seen' = noted' ELSE UNCHANGED <<noted, seen>>
 Spec == Init /\ [][Next]_vars
 
 NotUndone == ~undone      \* what a person closed is not opened again without a new yes
