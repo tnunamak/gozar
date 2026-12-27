@@ -29,7 +29,7 @@ const stateAction = () => ({ id: 'fix-state-permissions', kind: 'instructions', 
   disclosure: { revision: 'gozar-local-1', text: 'Gozar changes nothing; you fix the directory yourself.', links: [] } });
 
 /** The debt of a removal that waits for the provider's other account. `forward` shows the same words to the person. */
-export const OTHER_ACCOUNT_REMOVAL = 'The earlier address is not removed yet: its service is signed in to another account on this computer, and the address works again as soon as you switch back. Switch back once; Gozar then finishes the removal. If that does not help, remove the accounts that you no longer use from the service.';
+export const OTHER_ACCOUNT_REMOVAL = 'The earlier address is not removed yet: its service is signed in to another account on this computer, and the address works again as soon as you switch back. Switch back once; Gozar then finishes the removal. If that does not help, remove every other account from the service. You can add them again afterwards, but addresses that were made with them end.';
 
 export function normalizeError(error) {
   if (frozen.has(error?.code)) {

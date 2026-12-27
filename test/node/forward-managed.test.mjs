@@ -2359,6 +2359,7 @@ test('another account: a stop there stays owed and tells the person how it ends'
   const owed = route.snapshot();
   assert.equal(owed.status, 'cleanup-unconfirmed');
   assert.match(owed.cleanup.next?.words ?? '', /signed in to another account/);
+  assert.match(owed.cleanup.next.words, /remove every other account .* addresses that were made with them end/, 'a way out for whoever uses both accounts');
   s.w.api.closeRoute = closeRoute;
   await route.stop();
   assert.deepEqual([route.snapshot().status, route.snapshot().cleanup.next], ['off', null]);

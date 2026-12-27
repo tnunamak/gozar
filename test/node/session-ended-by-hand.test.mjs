@@ -62,9 +62,10 @@ test('tailscale-private: a private address that somebody closed gives no reason,
 });
 
 /** The fixture host proves only addresses that it acknowledged; here the app is `forward`, which asks for each new one. */
-async function forwarded(t, { beforeCheck, inCheck } = {}) {
+async function forwarded(t, { beforeCheck, inCheck, inStart, before } = {}) {
   let looked = false;
-  const w = await providerWorld(t, 'tailscale-funnel', { hold: async () => { if (!looked) { looked = true; await inCheck?.(w); } }, acknowledge: async request => {
+  const w = await providerWorld(t, 'tailscale-funnel', { before: before && ((effect, input) => before(w, effect, input)),
+    hold: async () => { if (!looked) { looked = true; await inCheck?.(w); } }, acknowledge: async request => {
     if (w.events.filter(event => event.at === 'ack').length === 1) await beforeCheck?.(w);
     w.host.approvesChallengeAuthority = () => true;
     return { acknowledged: true, origin: request.origin, handle: { id: request.handle.id, generation: request.handle.generation }, attemptId: request.attemptId };
@@ -77,7 +78,8 @@ async function forwarded(t, { beforeCheck, inCheck } = {}) {
   assert.equal(asked.status, 'needs-you', JSON.stringify(asked.error));
   await route.answer(answerOf(asked.step));
   const opened = () => w.events.filter(event => event.at === 'allocate').length;
-  if (beforeCheck || inCheck) return { w, route, opened };
+  if (inStart) { await until(() => opened() === 1, 'its program runs'); await inStart(w); }
+  if (beforeCheck || inCheck || inStart || before) return { w, route, opened };
   await until(() => route.snapshot().status === 'on', 'the address is on');
   assert.equal(opened(), 1);
   return { w, route, opened };
@@ -100,8 +102,18 @@ test('forward opens the address again by itself after a crash of Tailscale', asy
   await until(() => opened() === 2 && route.snapshot().status === 'on', 'on again without a question');
 });
 
-// The end of the program can reach Gozar before the first check has failed, or a moment after it.
+// Gozar reads what the program says for two seconds, reads the address back, and then checks it. The end of the program can reach Gozar
+// before the check has failed, or a moment after it.
+const inReadBack = end => {
+  let done = false;
+  return { before: async (w, effect, input) => {
+    if (done || w.ownedNow() === 0 || input.longRunning || input.args?.[1] !== 'status') return;
+    done = true; await end(w); await wait(800);
+  } };
+};
 const EARLY = {
+  ...Object.fromEntries([200, 1000, 1700].map(ms => [`${ms} ms after its program started`, end => ({ inStart: async w => { await wait(ms); await end(w); } })])),
+  'while it is read back': inReadBack,
   'before its first check': end => ({ beforeCheck: async w => { await end(w); await wait(800); } }),
   'during its first check': end => ({ inCheck: end }),
 };

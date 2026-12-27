@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createServiceVerifier } from '@tnunamak/gozar';
@@ -167,7 +168,10 @@ export async function providerWorld(t, providerId, { acknowledge, hold, tailscal
       } },
       { kind: 'spawn', operation: 'read', handle: async ({ handle }) => {
         const entry = owned.get(handle);
-        return entry?.present() === true ? { present: true } : { present: false, exitCode: entry?.child.exitCode ?? null };
+        if (entry?.present() === true) return { present: true };
+        // The process can be gone a moment before Node knows its exit code; an answer without the code would say that a signal ended it.
+        if (entry && entry.child.exitCode === null && entry.child.signalCode === null) await once(entry.child, 'exit');
+        return { present: false, exitCode: entry?.child.exitCode ?? null };
       } },
       { kind: 'spawn', operation: 'close', handle: async ({ handle }) => { owned.get(handle)?.child.kill('SIGTERM'); return { closed: true }; } },
       publicFetch,
