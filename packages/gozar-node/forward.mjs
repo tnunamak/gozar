@@ -2324,8 +2324,9 @@ export class ManagedRun {
     if (this.closing || this.stopped) return;
     const controller = new AbortController();
     this.watcher = { controller, done: this.watchLoop(this.handle, controller) };
-    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew.
-    if (Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
+    // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew. A route taken back in
+    // doubt has no proof, and the watch may report nothing when only the doubt ends: look until a check says yes or no.
+    if (this.downSince || Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
     if (this.managed) this.monitor = this.monitorLoop(this.handle, controller);
   }
 
@@ -2410,14 +2411,16 @@ export class ManagedRun {
       // Offline (no usable interface, or the check failed on the network): down for the network, and the route
       // is neither counted unproven nor replaced; a returning interface wakes this loop to prove it again.
       if (this.offline()) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
-      let view = null, lost = false, network = false;
+      let view = null, lost = false, network = false, seen = null;
       try { view = await this.api.routeStatus({ home: this.home, handle }); }
       catch (error) { lost = normalizeError(error).code === 'route_not_found'; network = this.managed && networkFailure(error); }
       if (!live()) return;
       if (network) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
-      try { if (view && await this.observeView(view, 'snapshot') === 'lost') lost = true; }
+      try { if (view) seen = await this.observeView(view, 'snapshot'); }
       catch { /* the observation is retried by the next check */ }
+      if (seen === 'lost') lost = true;
       if (!live()) return;
+      if (seen === 'doubt') continue;
       if (!lost && this.proof) { this.unproven = 0; continue; }
       if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
       if (lost || ++this.unproven >= Math.min(REPROOF_FAILURES, this.retry.attempts)) { controller.abort(); return this.reestablish(); }
@@ -2466,7 +2469,8 @@ export class ManagedRun {
             (Number.isFinite(until) && until <= this.at()) ||
             (this.managed && !this.snapshot().address)) {
           await this.markDown('provider');
-          return 'ok';
+          // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
+          return offeredUntil(proofOf(view)) > this.at() ? 'doubt' : 'ok';
         }
       }
       const proof = proofOf(view);
