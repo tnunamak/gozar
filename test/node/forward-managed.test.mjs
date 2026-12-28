@@ -2183,6 +2183,21 @@ for (const code of ['route_conflict', 'setup_required', 'EACCES']) test(`while a
   assert.equal((await until(route, x => ['on', 'needs-you', 'off'].includes(x.status), 5000))?.status, 'on', JSON.stringify(route.snapshot()));
 });
 
+const fails = code => async () => { throw Object.assign(new Error('fixture fault'), { code }); };
+for (const [label, before] of [
+  ['what a failed opening left cannot be told', s => { refusesToOpen('provider_unavailable')(s); s.w.api.listRoutes = fails('ambiguous_route'); }],
+  ['a setup step of the earlier run cannot be read', async s => {
+    await rewrite(s.home, content => ({ ...content, run: { ...content.run, setup: { operationId: randomUUID(), provider: content.run.provider } } }));
+    s.w.api.readSetupOperation = fails('ambiguous_route'); }],
+  ['the removal gets no answer at first, and is then refused', s => { let asked = 0;
+    s.w.api.closeRoute = async () => fails(++asked < 3 ? 'provider_unavailable' : 'cleanup_debt')(); }],
+]) test(`after a restart, cleanup that only a person can end is told, not waited for: ${label}`, async t => {
+  const { s, route } = await restarted(t, before);
+  const told = await until(route, x => !!x.error, 4000);
+  assert.deepEqual([told?.status, told?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(route.snapshot()));
+  assert.ok(s.count('expose') <= 2 && s.w.routes.size <= 1, 'nothing opens beside it');
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {

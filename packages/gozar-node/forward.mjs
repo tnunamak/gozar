@@ -1099,7 +1099,7 @@ export class ManagedRun {
       }
       if (!SETUP_DONE.has(view?.state)) { this.checkAbandoned(); view = await this.api.cancelSetupOperation(reference); }
       return SETUP_DONE.has(view?.state) ? 'settled' : 'unconfirmed';
-    } catch { return 'unconfirmed'; }
+    } catch (error) { return canPass(normalizeError(error)) ? 'unconfirmed' : 'refused'; }
   }
 
   /**
@@ -1144,8 +1144,9 @@ export class ManagedRun {
   async releaseSetup({ retry = false } = {}) {
     const record = await this.readRecord();
     if (!record?.run.setup || STOPPING.has(record.run.phase)) return;
-    if (await this.settleSetup(record.run.setup) !== 'settled') {
-      if (retry) throw gozarError('provider_unavailable', 'A setup operation of this run is still unconfirmed');
+    const setup = await this.settleSetup(record.run.setup);
+    if (setup !== 'settled') {
+      if (retry && !(this.resumes && setup === 'refused')) throw gozarError('provider_unavailable', 'A setup operation of this run is still unconfirmed');
       throw await this.persistDebt('A setup operation of this run is still unconfirmed');
     }
     await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
@@ -1552,9 +1553,10 @@ export class ManagedRun {
 
   /** Steps 1-3 of startup: everything a previous manager may have left owing cleanup, settled exactly or retained. */
   async reconcile(record) {
-    let owed = false;
+    let owed = false, setup = null;
     if (record.run.setup && !(record.journal && !STOPPING.has(record.run.phase) && record.cleanup.certainty === 'settled')) {
-      if (await this.settleSetup(record.run.setup) === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
+      setup = await this.settleSetup(record.run.setup);
+      if (setup === 'settled') record = await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
       else owed = true;
     }
     if (record.run.operationId && !record.run.handle) {
@@ -1570,7 +1572,7 @@ export class ManagedRun {
       if (owed) throw await this.persistDebt('The previous managed run still has unconfirmed cleanup');
       return this.save(content => ({ ...content, cleanup: { certainty: 'settled', debt: null } }));
     }
-    if (owed) throw await this.removalError('A setup operation of the previous run is still unconfirmed');
+    if (owed) throw await this.removalError('A setup operation of the previous run is still unconfirmed', { refused: setup === 'refused' });
     return record;
   }
 
@@ -2111,7 +2113,7 @@ export class ManagedRun {
     else {
       // No handle came back, and that is not proof of no effects: ask the SDK's own journal.
       try { handle = await this.journaledRoute(operationId); }
-      catch { const debt = await this.removalError('The failed allocation left an unresolved operation'); debt.cause = error; throw debt; }
+      catch (fault) { const debt = await this.removalError('The failed allocation left an unresolved operation', { refused: !canPass(normalizeError(fault)) }); debt.cause = error; throw debt; }
       if (handle) await this.recordHandle(handle, undefined, undefined);
     }
     if (!handle) {
@@ -2701,7 +2703,7 @@ export class ManagedRun {
           this.checkFenced();
           const removed = await this.removeRoute(handle);
           if (!await this.removalOwed(removed, record)) break;
-          if (!this.managed && attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
+          if (this.managed ? this.resumes && removed.refused : attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
           if (!this.removing) this.removing = true;
           this.touch();
           await this.nap(this.backoff(Math.min(attempt, 30)));
