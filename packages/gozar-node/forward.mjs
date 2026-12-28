@@ -2625,13 +2625,12 @@ export class ManagedRun {
           await this.releaseSetup({ retry: this.managed });
           await this.settleLost();
         };
-        if (!this.managed) await settle();
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           try {
             // A fault while the lost route is removed is retried like one while its replacement is opened. A try that failed
             // after it opened a route leaves that one to settle in the same way.
-            if (this.managed) await settle();
+            await settle();
             const found = await this.establish();
             this.checkFenced();
             await this.adoptPublication(found);

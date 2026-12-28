@@ -2076,6 +2076,21 @@ test('after the computer restarts with the provider out of reach, an approved se
   assert.equal(s.w.routes.size, 1);
 });
 
+for (const [label, lostWrite] of ONE_LOST_WRITE) test(`await forward(): one failed write of ${label} after a lost address was replaced leaves no second route`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { validMs: 4000, options: { openState }, reconnect: { ...FAST, attempts: 4 } });
+  journalled(s);
+  const resource = await s.engine()({ app: 'faravan', port: s.port, onAction: async () => ({ approve: true }) });
+  t.after(() => resource.close().catch(() => {}));
+  s.w.url = 'https://two.fixture.example';
+  fault.when = next => s.count('expose') === 2 && fault.hits < 1 && lostWrite(next);
+  s.w.routes.clear();
+  assert.ok(await waitFor(() => s.count('expose') >= 3, 15000), 'opened again');
+  await sleep(300);
+  assert.equal(fault.hits, 1, 'the write failed');
+  assert.equal(s.w.routes.size, 1, 'the route whose write failed is removed');
+});
+
 const referenceOwed = request => { throw Object.assign(new Error('Resource removal is confirmed but configuration reference release is unconfirmed'),
   { code: 'cleanup_debt', route: { handle: request.handle, state: 'uncertain', cleanup: { state: 'unconfirmed', nextAction: { id: 'retry-reference-release' } } } }); };
 for (const [label, answer] of [
