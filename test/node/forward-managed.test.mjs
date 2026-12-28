@@ -2247,6 +2247,39 @@ test('while the network is missing the looks get rarer, and the address is back 
   assert.deepEqual([s.count('expose'), s.count('closeRoute')], [1, 0]);
 });
 
+/** A managed address of `s` that somebody approved and that is on. */
+async function turnedOn(t, s) {
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  return route;
+}
+
+test('while a lost address is replaced, a list of open addresses that cannot be read does not end the retrying', async t => {
+  const s = await scripted(t);
+  const route = await turnedOn(t, s);
+  const { expose, listRoutes } = s.w.api;
+  let unread = 0;
+  refusesToOpen('provider_unavailable')(s);
+  s.w.api.listRoutes = async () => { unread++; return fails('ambiguous_route')(); };
+  s.w.routes.clear();
+  await waitFor(() => unread >= 3, 12000);
+  assert.deepEqual([route.snapshot().status, route.snapshot().down?.retrying, route.snapshot().error], ['down', true, null]);
+  Object.assign(s.w.api, { expose, listRoutes });
+  assert.equal((await until(route, x => x.status === 'on', 5000))?.status, 'on', JSON.stringify(route.snapshot()));
+});
+
+for (const passing of [1, 2, 3]) test(`after a restart, a setup step that cannot be read is told also when that shows only later: after ${passing}`, async t => {
+  const { route } = await restarted(t, async s => {
+    await rewrite(s.home, content => ({ ...content, run: { ...content.run, setup: { operationId: randomUUID(), provider: content.run.provider } } }));
+    let asked = 0;
+    s.w.api.readSetupOperation = async () => fails(++asked <= passing ? 'provider_unavailable' : 'ambiguous_route')();
+  });
+  const told = await until(route, x => !!x.error || x.status === 'off', 4000);
+  assert.deepEqual([told?.status, told?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(route.snapshot()));
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {

@@ -820,10 +820,10 @@ export class ManagedRun {
   /**
    * What a removal without confirmation throws. Debt ends the run. But while Gozar brings back an address that the app had, a
    * removal that only got no answer (`refused` is not set) can still go through: the record keeps the exact route, and the next
-   * try removes it before it opens another one.
+   * try removes it before it opens another one. Once the address was on in this process, a refusal is tried again too.
    */
   async removalError(message, removed) {
-    return this.managed && (this.resumes || this.rebuilding) && !removed?.refused ? gozarError('provider_unavailable', message) : this.persistDebt(message);
+    return this.managed && (this.resumes ? !removed?.refused : this.rebuilding) ? gozarError('provider_unavailable', message) : this.persistDebt(message);
   }
 
   debtError(record, message) {
@@ -2676,7 +2676,7 @@ export class ManagedRun {
             const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (this.resumes && !canPass(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
             if (this.closing || exhausted) throw normalized;
             // A failed attempt settles its own setup operation before the next one, which asks again when this fails.
-            try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed) throw owed; }
+            try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed || owed.code === 'cleanup_debt') throw owed; }
             await this.nap(this.backoff(Math.min(attempt, 30)));
           }
         }
