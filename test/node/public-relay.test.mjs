@@ -224,6 +224,13 @@ test('a name server that never answers: what the other one shows is told before 
   assert.equal(probeReceipt.instanceMatched,true);
 });
 
+test('a slow name server still proves the address, although the other one does not know it',async t=>{
+  network(t,options=>options.hostname==='1.1.1.1'?{...dns(options),afterMs:4500}:{json:{nonce:'n'}});
+  const verifier=new PublicRelayVerifier({nameServer:names({'service.example':[],'example.com':['8.8.4.4']})});
+  const {probeReceipt}=await verifier.verify({...lostAddress,networkTimeoutMs:10000,authorization:{allowPublicRelay:true,expiresAtMs:Date.now()+60000}});
+  assert.equal(probeReceipt.instanceMatched,true);
+});
+
 test('a host that nothing leads to, just after the name server answered, is about the address',async t=>{
   network(t,options=>dns(options)??{fails:Object.assign(new Error('connect EHOSTUNREACH'),{code:'EHOSTUNREACH'})});
   const progress={},error=await new PublicRelayVerifier({nameServer:async()=>null}).verify({...lostAddress,progress}).then(()=>assert.fail('proven'),error=>error);
