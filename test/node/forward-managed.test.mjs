@@ -2280,6 +2280,37 @@ for (const passing of [1, 2, 3]) test(`after a restart, a setup step that cannot
   assert.deepEqual([told?.status, told?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(route.snapshot()));
 });
 
+test('a lasting address that somebody ended opens again after one answer', async t => {
+  const w = await durableWorld(t, 'fw-ended');
+  const openings = [];
+  const api = { ...w.api, ensureRoute: async request => {
+    try { const view = await w.api.ensureRoute(request); openings.push('open'); return view; }
+    catch (error) { openings.push(error.reason ?? error.code); throw error; }
+  } };
+  const start = () => createForward(api, { home: w.home, reconnect: FAST }).start({ app: 'faravan', port: w.port });
+  const first = start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you', 15000)).step));
+  const before = await until(first, x => x.status === 'on', 15000);
+  await first.release({ deadlineMs: 5000 });
+  // The app ended while it opened the address again, and somebody took the address away: only the opening can find that.
+  const path = join(w.home, 'registry', 'providers', w.id, 'store.json');
+  await writeFile(path, JSON.stringify({ ...await w.store(), entries: {} }));
+  await rewrite(w.home, content => ({ ...content, downSince: iso(Date.now()), run: { ...content.run, phase: 'starting', handle: null, operationId: null } }));
+  const second = start();
+  t.after(() => second.stop().catch(() => {}));
+  const asked = new Set();
+  second.on('snapshot', x => { if (x.step) asked.add(x.step.id); });
+  const step = (await until(second, x => x.status === 'needs-you', 15000))?.step;
+  assert.equal(step?.reason, 'approval-ended', JSON.stringify(second.snapshot()));
+  assert.deepEqual((await w.store()).entries, {}, 'nothing opens before the answer');
+  await second.answer(answerOf(step));
+  const after = await until(second, x => x.status === 'on' || x.status === 'off' || x.step && x.step.id !== step.id, 15000);
+  assert.equal(after?.status, 'on', JSON.stringify(second.snapshot()));
+  assert.equal(after.address.url, before.address.url);
+  assert.equal(asked.size, 1, 'asked once');
+  assert.deepEqual(openings, ['open', 'ended-outside', 'open'], 'the first try finds who ended it, and the one after the answer opens it');
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {
