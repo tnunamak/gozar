@@ -1122,6 +1122,19 @@ test('30. another program on the target still receives forwarded traffic, and st
     assert.ok(text.includes(field), `${field} missing from:\n${text}`);
 });
 
+test('30b. an app that is only slow is not called another program, and nobody is told to stop its route', async t => {
+  const w = await world(t);
+  await w.ensure();
+  const [answer] = w.app.listeners('request');
+  w.app.removeAllListeners('request');
+  w.app.on('request', (request, response) => setTimeout(() => answer(request, response), 3300));
+  const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
+  assert.equal(json.targetCheck, 'no answer in time');
+  assert.equal(json.warning, undefined);
+  assert.equal(json.nextAction, undefined);
+  assert.equal(json.state, 'usable');
+});
+
 test('31. the node DNS name changes while no Gozar call runs: status shows address_changed and never reports the new origin', async t => {
   const w = await world(t);
   await w.ensure();
