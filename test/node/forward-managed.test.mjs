@@ -2221,6 +2221,15 @@ test('a start that finds the saved state busy says so, and leaves the lasting ad
   assert.deepEqual((await s.state()).run.handle, handle);
 });
 
+test('an address that turns out to be ended by somebody only when it is opened again is asked for, not tried without end', async t => {
+  const { s, route } = await restarted(t, async s => {
+    await rewrite(s.home, content => ({ ...content, downSince: iso(Date.now()), run: { ...content.run, phase: 'starting', handle: null, operationId: null } }));
+    s.w.api.expose = async request => { s.w.calls.push(['expose', request]); throw Object.assign(new Error('ended'), { code: 'stopped_by_user', reason: 'ended-outside' }); };
+  });
+  const asked = await until(route, x => ['needs-you', 'on', 'off'].includes(x.status), 4000);
+  assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 2], JSON.stringify(route.snapshot()));
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {

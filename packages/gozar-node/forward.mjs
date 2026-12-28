@@ -2089,6 +2089,8 @@ export class ManagedRun {
         return null;
       }
       const removed = await this.retainFailedAllocation(normalized, operationId);
+      // Without a route to remove, only this error says it: the approval of the ended address ends here.
+      if (normalized.reason === 'ended-outside') await this.endApproval();
       // Somebody ended this address, before this start or during its first check. It is settled now, so ask again.
       if ([normalized.reason, removed?.reason].includes('ended-outside')) return null;
       throw normalized;
