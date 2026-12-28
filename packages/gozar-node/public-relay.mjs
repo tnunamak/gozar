@@ -155,9 +155,8 @@ export async function createPublicRelayTransport(origin,options = {}) {
 // still there, and nothing would ever end the waiting. So the name server that this computer uses is asked too, for evidence
 // only: what it says can show that the address is gone, never that the address is good.
 const secondLookAfterMs = 1500;
-// The evidence is told this long before the limit of the whole proof (5 s at least), so that it is not lost with it. Not sooner: until
-// then a slow resolver can still prove the address.
-const secondLookMarginMs = 1000;
+// Inside the shortest limit of a whole proof (5 s), so that the evidence is told and not lost with it.
+const secondLookWithinMs = 4000;
 // A name that always exists (RFC 2606). A name server without a network can deny every name; one that knows this one works.
 const knownName = 'example.com';
 
@@ -203,7 +202,7 @@ export class PublicRelayVerifier {
   async reach(origin, { challenge, signal, timeoutMs, progress }) {
     const over = new AbortController(), looking = new AbortController(), began = performance.now();
     const either = other => AbortSignal.any([other.signal, ...(signal ? [signal] : [])]);
-    const left = () => Math.max(0, timeoutMs - secondLookMarginMs - (performance.now() - began));
+    const left = () => Math.max(0, secondLookWithinMs - (performance.now() - began));
     const rest = ms => delay(ms, null, { signal: either(looking) });
     let look;
     const secondLook = () => look ??= evidenceOfLoss(origin, { challenge, nameServer: this.nameServer, signal: either(looking) }).catch(() => null);
