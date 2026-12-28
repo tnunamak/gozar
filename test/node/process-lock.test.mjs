@@ -348,18 +348,18 @@ test('a clock that is set back does not lengthen the wait of a caller', async t 
   const path = join(await scratch(t), 'set-back.lock');
   const real = Date.now; let back = 0;
   t.mock.method(Date, 'now', () => real() - back);
+  // One waits in the queue of this process, the other on the lock file of another process. Everything slow comes before
+  // the two waits begin, so that the clock is set back while both still wait.
   const release = await acquireProcessLock(path, { waitMs: 0 });
-  const joined = callersQueued(path);
-  // One waits in the queue of this process, the other on the lock file of another process.
-  const ends = wait => Promise.race([wait.then(() => 'gave lock', error => error.code), sleep(20_000).then(() => 'still waits')]);
-  const ownIdentity = await processIdentity(process.pid), identity = async pid => pid === process.pid ? ownIdentity : processIdentity(pid);
-  const queued = ends(acquireProcessLock(path, { waitMs: 200, identity }));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   t.after(() => child.kill('SIGKILL'));
   const other = join(await scratch(t), 'other.lock');
-  await writeFile(`${other}.owner`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: await processIdentity(child.pid) }), { mode: 0o600 });
-  const onFile = acquireProcessLock(other, { waitMs: 200 });
-  const both = Promise.all([queued, ends(onFile)]);
+  const known = new Map([[process.pid, await processIdentity(process.pid)], [child.pid, await processIdentity(child.pid)]]);
+  await writeFile(`${other}.owner`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: known.get(child.pid) }), { mode: 0o600 });
+  const ends = wait => Promise.race([wait.then(() => 'gave lock', error => error.code), sleep(20_000).then(() => 'still waits')]);
+  const options = { waitMs: 500, identity: async pid => known.get(pid) };
+  const joined = callersQueued(path);
+  const both = Promise.all([ends(acquireProcessLock(path, options)), ends(acquireProcessLock(other, options))]);
   await joined;
   back = 3_600_000;
   const outcome = await both;
