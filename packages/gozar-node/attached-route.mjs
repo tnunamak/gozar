@@ -1059,7 +1059,7 @@ export async function runAttachedController(directory, runtime = {}) {
     ...(session ? { session: { request: bootstrap.request, handle, directory, gate: () => gate, runtime, operationId: bootstrap.operationId ?? null, owner: bootstrap.owner ?? null,
       // An owned provider process that exits by itself ends the session through the same removal as an explicit close.
       // First the adapter may say that a person ended it: the route is withdrawn at once, and its removal waits for that answer.
-      onProviderLoss: async exit => { askWhoEnded(exit); providerGone(); await release(); if (lease.cleanup.state === 'confirmed') finish(); } } } : {}) });
+      onProviderLoss: async exit => { askWhoEnded(exit); providerGone(); await release(); finishRemoved(); } } } : {}) });
   // The effect is admitted for generation 1: a new route. Receipts carry the generation create returns.
   const context = bindConfiguration({ ...read, generation: 1, ...(admitted ?? {}) }, adapter.id);
 
@@ -1429,6 +1429,9 @@ export async function runAttachedController(directory, runtime = {}) {
       .then(byHand => { if (byHand === true) lease.reason = 'ended-outside'; }, () => {});
   }
 
+  // With the route removed and the host gone, only a later host can release the configuration reference, from the record: no retry here can.
+  function finishRemoved() { if (lease.cleanup.state === 'confirmed' || (resourceRemoval && resolverLost)) finish(); }
+
   function release() {
     proofAbort.abort();
     patience.reset();
@@ -1655,8 +1658,8 @@ export async function runAttachedController(directory, runtime = {}) {
     // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
     if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) {
       lastBeat = awake;
-      // With the route removed and the host gone, only a later host can release the configuration reference, from the record: no retry here can.
-      release().then(()=>{if(lease.cleanup.state==='confirmed'||(resourceRemoval&&resolverLost))finish();});
+      // What could not be saved is tried again at the next tick: the controller doesn't end before its record says what is owed.
+      release().then(finishRemoved, () => {});
       return;
     }
     if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) { void abandonOwnerless(); return; }

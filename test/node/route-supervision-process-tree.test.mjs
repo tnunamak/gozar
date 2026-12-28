@@ -4,7 +4,7 @@
 // Liveness is PID plus start identity (process-identity.mjs; a zombie or a reused PID reads as gone). Linux and macOS.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -30,6 +30,7 @@ const HELPER = "const c=require('node:child_process').spawn(process.execPath,['-
 // mode 'ok' starts the route. Mode 'failed-start' uses a provider whose helper exits non-zero right after it is spawned
 // (a relay refusing the account) while another helper is still running; the first proof then fails and removal succeeds.
 // Mode 'no-lease' opens a session of LIFETIME_MS without an owner lease, from a program that serves its controller the saved settings.
+// Mode 'long-life' is the same with a lifetime that no test waits for.
 async function world(t, mode = 'ok') {
   let dispose;
   const home = await scratch({ after: hook => { dispose = hook; } });
@@ -40,11 +41,13 @@ import { adoptFixtureIdentity, stubAdapter } from ${url('test/node/route-schema-
 export default async function () {
   const directory = process.argv[3];
   const mode = ${JSON.stringify(mode)};
-  if (mode !== 'no-lease') adoptFixtureIdentity(directory, 'fixture-host-boot');
+  let providerLoss = null;
+  if (!['no-lease', 'long-life'].includes(mode)) adoptFixtureIdentity(directory, 'fixture-host-boot');
   const adapter = stubAdapter('stub-b'), create = adapter.create.bind(adapter), remove = adapter.remove.bind(adapter);
   adapter.create = async (ctx, plan) => {
     const helper = spawn(process.execPath, ['-e', ${JSON.stringify(HELPER)}], { stdio: ['ignore', 'pipe', 'ignore'] });
     const grandchild = await new Promise(resolve => helper.stdout.once('data', data => resolve(Number(String(data)))));
+    helper.once('exit', () => { if (mode === 'long-life') void providerLoss({}); });
     writeFileSync(directory + '/helpers.json', JSON.stringify({ helper: helper.pid, grandchild }));
     if (mode === 'failed-start') {
       const refused = spawn(process.execPath, ['-e', 'process.exit(3)'], { stdio: 'ignore' });
@@ -56,7 +59,7 @@ export default async function () {
   if (mode === 'failed-start') adapter.verify = async () => ({ status: 'unverified', checkedAt: new Date().toISOString() });
   // Removal leaves the helpers running: only the controller's exit path may end them.
   adapter.remove = async (...args) => { writeFileSync(directory + '/removed', 'yes', { flag: 'a' }); return remove(...args); };
-  return { adapters: [adapter], effectContext: () => ({}), validation: 'none',
+  return { adapters: [adapter], effectContext: ({ session }) => { providerLoss = session?.onProviderLoss; return {}; }, validation: 'none',
     readContext: { now: () => Date.now(), configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) } };
 }
 `);
@@ -64,12 +67,12 @@ export default async function () {
 import { query, stubAdapter, tokenStubs } from ${url('test/node/route-schema-check.mjs')};
 const [home, module] = process.argv.slice(2), tokens = tokenStubs();
 const q = query({ home, target: '127.0.0.1:${PORT}', usage: { kind: 'session', lifetimeMs: 600_000 } });
-const hosted = {}, approved = {}, held = ${mode === 'no-lease'};
+const hosted = {}, approved = {}, held = ${['no-lease', 'long-life'].includes(mode)};
 if (held) {
   const { createEmbeddingServices } = await import(${url('packages/gozar-node/embedding-services.mjs')}), { registryIdentity } = await import(${url('packages/gozar-node/registry-identity.mjs')});
   const { routeConsentReview } = await import(${url('packages/gozar-node/consent-facts.mjs')}), { completeProperties, checksFor } = await import(${url('packages/gozar-node/route-view.mjs')});
   const { catalogFactsFor } = await import(${url('packages/gozar-node/catalog-facts.mjs')}), { ownershipFor } = await import(${url('packages/gozar-node/adapter-runtime.mjs')});
-  q.usage.lifetimeMs = ${LIFETIME_MS};
+  q.usage.lifetimeMs = ${mode === 'long-life' ? 600_000 : LIFETIME_MS};
   hosted.registryId = await registryIdentity();
   hosted.embeddingServices = createEmbeddingServices({ registryId: hosted.registryId, identity: { instanceId: 'fixture-instance', bootId: 'fixture-host-boot' } });
   // What the catalog would have shown the person: the approval is bound to its digest.
@@ -151,6 +154,32 @@ test('a session without a lease whose program was killed: after its lifetime the
   await finishCleanupController({ home, handle: w.reply.handle, owner });
   const settled = await read();
   assert.deepEqual([settled.lastView.cleanup.state, settled.resourceRemoval], ['confirmed', null]);
+});
+
+test('a session without a lease whose program was killed: when its provider ends too, the controller does not wait for the end of the lifetime', async t => {
+  const w = await world(t, 'long-life');
+  w.owner.kill('SIGKILL');
+  await sleep(1_000);
+  assert.ok(await alive(w.controller), 'without a lease the route keeps its lifetime');
+  process.kill(w.children[0].pid, 'SIGKILL');
+  await everythingGone(t, w, 15_000);
+  const owed = JSON.parse(await readFile(join(w.directory, 'state.json'), 'utf8'));
+  assert.deepEqual([owed.lastView.cleanup.state, owed.resourceRemoval?.handle], ['unconfirmed', w.reply.handle], 'what is still owed is in the record');
+});
+
+test('a session without a lease whose program was killed: a full disk at the end of its lifetime does not lose what is owed', async t => {
+  const w = await world(t, 'no-lease');
+  t.after(() => chmod(w.directory, 0o700).catch(() => {}));
+  await writeFile(join(w.directory, 'removed'), '');
+  await chmod(w.directory, 0o500);  // nothing can be saved, as on a full disk
+  w.owner.kill('SIGKILL');
+  assert.ok(await within(LIFETIME_MS + 6_000, async () => await readFile(join(w.directory, 'removed'), 'utf8') === 'yes'), 'removed at the end of its lifetime');
+  await sleep(2_500);
+  assert.ok(await alive(w.controller), 'the controller stays until it has saved what is owed');
+  await chmod(w.directory, 0o700);
+  await everythingGone(t, w, 10_000);
+  const owed = JSON.parse(await readFile(join(w.directory, 'state.json'), 'utf8'));
+  assert.deepEqual([owed.lastView.cleanup.state, owed.resourceRemoval?.handle], ['unconfirmed', w.reply.handle]);
 });
 
 test('the controller is SIGTERMed: it removes the route, exits, and its helpers exit with it', async t => {
