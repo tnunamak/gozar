@@ -27,7 +27,7 @@ export async function until(read, what, { limitMs = 60_000 } = {}) {
   for (const end = performance.now() + limitMs;;) {
     const value = await read();
     if (value) return value;
-    if (performance.now() >= end) throw new Error(`Waited ${limitMs} ms in vain for ${what}`);
+    if (performance.now() >= end) throw new Error(`Waited ${limitMs} ms in vain for ${typeof what === 'function' ? what() : what}`);
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }

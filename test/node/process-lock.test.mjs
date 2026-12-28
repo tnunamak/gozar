@@ -76,7 +76,8 @@ test('two concurrent holders never overlap', async t => {
   assert.equal(finished, 12);
   assert.equal(peak, 1);
   // A holder removes its candidate file without making the caller wait for it.
-  await until(async () => !(await readdir(join(path, '..'))).some(name => name.startsWith('a.lock.')), 'the last lock and claim files to go');
+  let left;
+  await until(async () => (left = (await readdir(join(path, '..'))).filter(name => name.startsWith('a.lock.'))).length === 0, () => `the last lock and claim files to go: ${left}`);
 });
 
 test('a holder killed with SIGKILL loses the lock to the next caller', async t => {
@@ -356,7 +357,10 @@ test('a clock that is set back does not lengthen the wait of a caller', async t 
   const other = join(await scratch(t), 'other.lock');
   const known = new Map([[process.pid, await processIdentity(process.pid)], [child.pid, await processIdentity(child.pid)]]);
   await writeFile(`${other}.owner`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: known.get(child.pid) }), { mode: 0o600 });
-  const ends = wait => Promise.race([wait.then(() => 'gave lock', error => error.code), sleep(20_000).then(() => 'still waits')]);
+  const ends = wait => new Promise(done => {
+    const limit = setTimeout(done, 20_000, 'still waits');
+    wait.then(() => 'gave lock', error => error.code).then(answer => { clearTimeout(limit); done(answer); });
+  });
   const options = { waitMs: 500, identity: async pid => known.get(pid) };
   const joined = callersQueued(path);
   const both = Promise.all([ends(acquireProcessLock(path, options)), ends(acquireProcessLock(other, options))]);
