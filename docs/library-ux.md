@@ -235,7 +235,10 @@ the computer wakes from sleep, or its clock jumps, the proof taken before is dro
 proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
 is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
 or while every check fails on the network, the route is `down` with `down.cause: 'network'`; Gozar
-removes and opens nothing then, and proves the route again when the network is back. After the computer
+removes and opens nothing then, and proves the route again when the network is back. A check fails on the
+network when this computer has no path out or cannot reach the name server. A name server that answers was
+reached, so a name it does not know still counts against the route. Calls of the route API that fail for
+this cause carry `reason: 'network'` on the error. After the computer
 restarts, a session route from before the restart ended with it: the next start does not wait for it or
 take it back. It asks the library to remove it, which finishes the removal from the saved record, and opens
 a new route as soon as that removal is confirmed. When the library still reports cleanup it could not

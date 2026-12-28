@@ -344,8 +344,9 @@ export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; mess
 /** What JS callers catch: `.code` and `.nextAction` carry the same data as the CLI GozarError envelope. */
 export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;
   /** With `stopped_by_user`: 'ended-outside' when somebody ended or changed the address outside Gozar; absent for a stop by the user.
-   * With `provider_unavailable`: 'other-account' when the provider is signed in to another account than the one the address was made with. */
-  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside'|'other-account';migration?:import('./embedding-contract.js').ConfigurationMigration }
+   * With `provider_unavailable`: 'other-account' when the provider is signed in to another account than the one the address was made with.
+   * 'network' when the call failed because this computer has no network path: it says nothing about the route. */
+  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside'|'other-account'|'network';migration?:import('./embedding-contract.js').ConfigurationMigration }
 
 // --- Results and records ------------------------------------------------------------------------
 

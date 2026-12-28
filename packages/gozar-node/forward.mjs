@@ -66,7 +66,7 @@ import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_LAST_RESORT, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
-import { proofAdvice } from './proof-failure.mjs';
+import { networkFailure, networkMissing, proofAdvice } from './proof-failure.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
 async function systemBoot() {
@@ -133,9 +133,6 @@ const STOPPING = new Set(['stopping', 'stopped']);
 const keepStop = (phase, next) => STOPPING.has(phase) ? phase : next;
 /** A run stopped with every removal confirmed and no setup operation left: it owes nothing. */
 const settledStop = content => content.run.phase === 'stopped' && content.cleanup.certainty === 'settled' && !content.run.setup;
-// Errors that say this computer has no network path, not that a route or its controller is gone.
-const NETWORK_ERRORS = new Set(['ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EAI_AGAIN']);
-const networkFailure = error => [error, error?.cause, error?.cause?.cause].some(item => NETWORK_ERRORS.has(item?.code) || NETWORK_ERRORS.has(item?.errno));
 const handleKey = handle => JSON.stringify([handle.kind, handle.id]);
 
 function deferred() {
@@ -1160,7 +1157,7 @@ export class ManagedRun {
       if (this.resumes && !this.closing && !this.stopped && normalizeError(error).code !== 'stopped_by_user') {
         // The app had this address and still wants it: a start that can't bring it back yet is an outage, not an end.
         const waiting = this.turn;
-        if (networkFailure(error)) this.causeHint = 'network';
+        if (networkFailure(error) || networkMissing(error.route?.verification?.failure)) this.causeHint = 'network';
         const rebuilt = this.reestablish();
         this.turn.promise.then(waiting.resolve, waiting.reject);
         return rebuilt;
@@ -2461,18 +2458,21 @@ export class ManagedRun {
     const { signal } = controller;
     let failures = 0;
     while (!signal.aborted && !this.closing) {
+      let network = false;
       try {
         for await (const event of this.api.watchRoutes({ home: this.home, handle, signal })) {
           if (signal.aborted || this.closing) return;
           failures = 0;
           if (await this.observeView(event.route, event.type) === 'lost') { controller.abort(); return this.reestablish(); }
         }
-      } catch { /* a broken watch is not an observation: it is withdrawn and restarted below */ }
+      } catch (error) { network = this.managed && networkFailure(error); /* a broken watch is not an observation: it is withdrawn and restarted below */ }
       if (signal.aborted || this.closing) return;
       // The stream ended or broke without a verdict. Nothing proves the route is still published, so the
       // url is withdrawn; the watch restarts a bounded number of times, then the route counts as lost.
-      try { await this.markDown(); } catch { /* the outage observation is retried by the next observation */ }
-      if (++failures > this.retry.attempts) { controller.abort(); return this.reestablish(); }
+      // A watch that broke because the network is missing says nothing about the route, so it is not counted.
+      try { await this.markDown(network ? 'network' : 'unknown'); } catch { /* the outage observation is retried by the next observation */ }
+      if (network) failures = 1;
+      else if (++failures > this.retry.attempts) { controller.abort(); return this.reestablish(); }
       try { await this.nap(this.backoff(failures - 1)); } catch { return; }
     }
   }
@@ -2511,7 +2511,10 @@ export class ManagedRun {
     } else {
       // The route is still held but its address failed the check through it: the provider side dropped it.
       this.setProof(null);
-      await this.markDown(view?.state === 'unverified' ? 'provider' : 'unknown');
+      // Unless the check never got out of this computer: that says nothing about the address, so it never counts against the route.
+      const network = this.managed && networkMissing(view?.verification?.failure);
+      await this.markDown(network ? 'network' : view?.state === 'unverified' ? 'provider' : 'unknown');
+      if (network) return 'doubt';
       // In another account nothing is known about the route. It stands, and it is back with its account.
       if (this.waitWords) return 'doubt';
     }

@@ -22,6 +22,7 @@ import { acquireProcessLock } from '../../packages/gozar-node/process-lock.mjs';
 import { createForward, exposureOf, ManagedRun, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
 import { createGozar } from '../../packages/gozar-node/api.mjs';
 import { consentReview } from '../../packages/gozar-node/consent-facts.mjs';
+import { verification } from '../../packages/gozar-node/service-state.mjs';
 import { steppedRegistry, candidate, setupAction, routeView } from './forward-managed-fixture.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -1966,6 +1967,64 @@ test('offline: with no usable network the route is down for the network, nothing
   assert.deepEqual([s.count('expose'), s.count('closeRoute')], [exposes, closes]);
   s.w.statusScript = null;
   assert.ok(await until(route, x => x.status === 'on', 3000), 'on again once the checks pass');
+});
+
+/** A lasting route over the real route API and the real challenge check, whose requests meet a network that a test can take away. */
+async function challengedWorld(t, { id }) {
+  const home = await scratch(t);
+  const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry') });
+  t.after(registry.cleanup);
+  const port = await loopbackApp(t);
+  const w = { home, port, missing: null, throws: null, checks: 0, removed: 0 };
+  const engine = createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }), verify: async request => {
+    w.checks++;
+    if (w.throws) throw w.throws();
+    if (w.missing) return verification({ ...request, verifyCmd: null }, { fetch: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: w.missing } }); } });
+    return { method: 'challenge', status: 'verified', error: null, scope: 'controller-origin', checkedAt: new Date().toISOString() };
+  } });
+  let interfaces = 0;
+  w.api = { ...engine, closeRoute: request => { w.removed++; return engine.closeRoute(request); } };
+  // An interface that is up without a way out (a VPN, a container bridge), whose address can change: the route is checked at once.
+  w.moved = () => { interfaces++; };
+  w.forward = createForward(w.api, { home, reconnect: FAST, pollMs: 20,
+    networkInterfaces: () => ({ bridge0: [{ address: `172.17.0.${interfaces + 1}`, family: 'IPv4', internal: false }] }) });
+  return w;
+}
+
+for (const [label, take] of [
+  ['the check says that the name server is out of reach', w => { w.missing = 'EAI_AGAIN'; }],
+  ['the check says that there is no way to the network', w => { w.missing = 'ENETUNREACH'; }],
+  ['the check itself fails on the network', w => { w.throws = () => Object.assign(new Error('connect ENETUNREACH 192.0.2.1:443'), { code: 'ENETUNREACH' }); }],
+]) test(`a missing network is not a lost address, through the real route API: ${label}`, async t => {
+  const w = await challengedWorld(t, { id: 'fw-no-way-out' });
+  const route = w.forward.start({ app: 'faravan', port: w.port });
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 15000)).step));
+  const on = await until(route, x => x.status === 'on', 15000);
+  assert.ok(on);
+  take(w);
+  w.moved();
+  const down = await until(route, x => x.status === 'down', 25000);
+  assert.equal(down?.down.cause, 'network');
+  const checks = w.checks;
+  assert.ok(await waitFor(() => w.checks >= checks + 6 || w.removed, 15000), 'checked again and again');
+  assert.equal(w.removed, 0, 'the address is not removed');
+  assert.deepEqual([route.snapshot().status, route.snapshot().down.retrying], ['down', true]);
+  w.missing = w.throws = null;
+  const back = await until(route, x => x.status === 'on', 15000);
+  assert.equal(back?.address.url, on.address.url, 'the same address, proven again');
+  assert.equal(w.removed, 0);
+});
+
+test('an address that answers wrongly while the network is there still counts as lost', async t => {
+  const w = await challengedWorld(t, { id: 'fw-refused' });
+  const route = w.forward.start({ app: 'faravan', port: w.port });
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 15000)).step));
+  await until(route, x => x.status === 'on', 15000);
+  w.missing = 'ENOTFOUND';  // the name server answered: it does not know the name
+  w.moved();
+  assert.ok(await waitFor(() => w.removed, 25000), 'removed and replaced');
 });
 
 // --- A route left on across an upgrade of the library in the same boot -------------------------------------------
