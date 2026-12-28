@@ -66,7 +66,8 @@ import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_LAST_RESORT, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
-import { networkFailure, networkMissing, proofAdvice } from './proof-failure.mjs';
+import { networkFailure, networkMissing } from './faults.mjs';
+import { proofAdvice } from './proof-failure.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
 async function systemBoot() {

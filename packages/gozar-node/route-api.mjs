@@ -17,7 +17,7 @@ import { peekConsentGrant } from './consent-token.mjs';
 import { projectExternal } from './route-view.mjs';
 import { resolveClientAddress } from './ingress.mjs';
 import { gozarError, normalizeError } from './error-normalizer.mjs';
-import { networkFailure } from './proof-failure.mjs';
+import { networkFailure } from './faults.mjs';
 import { registryIdentity } from './registry-identity.mjs';
 import { createEmbeddingServices, publicMigrationDetails } from './embedding-services.mjs';
 import { bundledLineage } from './registry-lineage.mjs';

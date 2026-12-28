@@ -36,17 +36,6 @@ export function failedProof(error, { progress = {}, elapsedMs, limit = null }) {
     limit: limitOf(limit ?? error?.proof?.limit ?? error?.limit) };
 }
 
-// Errors that say this computer has no network path, not that a route or its controller is gone.
-const NETWORK_ERRORS = new Set(['ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EAI_AGAIN']);
-/** Was this thrown because this computer has no network path? `reason` is what the route API keeps of it. */
-export const networkFailure = error => error?.reason === 'network' ||
-  [error, error?.cause, error?.cause?.cause].some(item => NETWORK_ERRORS.has(item?.code) || NETWORK_ERRORS.has(item?.errno));
-// No connection to the name server, which comes before anything about the address is known. A name server that answers was
-// reached, whatever it said.
-const NOT_REACHED = new Set([...NETWORK_ERRORS, 'TIMEOUT', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'EADDRNOTAVAIL', 'UND_ERR_CONNECT_TIMEOUT']);
-/** Did this check fail before it could say anything about the address, because this computer has no network path? */
-export const networkMissing = failure => failure?.step === 'name-server' ? NOT_REACHED.has(failure.reason) : ['ENETUNREACH', 'ENETDOWN'].includes(failure?.reason);
-
 const MOUNT = 'For HTTP targets, mount createServiceVerifier() before application routes and check the HTTPS path.';
 const NETWORK = 'No answer came through the address. Check the network and that the app still runs, then start again.';
 /** What the person can do about an address that did not pass its first check. Without a known reason: the usual cause. */

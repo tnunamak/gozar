@@ -2151,6 +2151,8 @@ async function challengedWorld(t, { id }) {
 for (const [label, take] of [
   ['the check says that the name server is out of reach', w => { w.missing = 'EAI_AGAIN'; }],
   ['the check says that there is no way to the network', w => { w.missing = 'ENETUNREACH'; }],
+  ['the check says that nothing leads to the host', w => { w.missing = 'EHOSTUNREACH'; }],
+  ['the check says that this computer has no address now', w => { w.missing = 'EADDRNOTAVAIL'; }],
   ['the check itself fails on the network', w => { w.throws = () => Object.assign(new Error('connect ENETUNREACH 192.0.2.1:443'), { code: 'ENETUNREACH' }); }],
 ]) test(`a missing network is not a lost address, through the real route API: ${label}`, async t => {
   const w = await challengedWorld(t, { id: 'fw-no-way-out' });
