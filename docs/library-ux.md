@@ -347,14 +347,18 @@ Who holds the route after `release()` depends on its kind:
 
 - A session route that reaches the app through Gozar's gate is tied to the app by a lease. Its
   controller keeps the route for a grace period of about 20 seconds of awake time after the app's
-  last beat, then removes it by itself, unless the next `forward.start` takes the lease back first.
+  last beat, then removes it by itself, unless `forward.start` takes the lease back first. Only the program
+  run that opened the route can do that, with the same route API: after `release()`, for example. When the program
+  itself restarts, its session route is removed and another one opened under the same approval, so the address may change
+  (`change`). [Why, and what taking it back would need](design/session-route-after-restart.md).
 - A lasting route, and an address the person runs themselves, stay until `stop()` or
   `settle({ app, intent: 'off' })`.
 
 Until a process manages the app again, `exposure` is `'unknown'`, because the saved record still
-names the route. The next `forward.start` takes the route back when it still qualifies, or confirms
-that it was removed; a removal it cannot confirm is shown as cleanup owed (`cleanup-unconfirmed`), and
-nothing new opens beside it. `settle({ app, intent: 'off' })` removes the route without starting it.
+names the route. The next `forward.start` takes the route back when it still qualifies (a session route only
+within the same program run, as above), or removes it and confirms that before it opens another; a
+removal it cannot confirm is shown as cleanup owed (`cleanup-unconfirmed`), and nothing new opens beside it.
+`settle({ app, intent: 'off' })` removes the route without starting it.
 
 `owner` makes the route use the provider settings and credentials the app saved under that
 owner (through the configuration calls), so the host does not admit a second owner for `forward`.
