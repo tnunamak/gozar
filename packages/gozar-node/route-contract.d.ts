@@ -281,7 +281,7 @@ export interface ProofFailure {
   step: 'name-server' | 'connect' | 'tls' | 'request' | 'answer' | 'check';
   /** Which request of the proof was out; `null` before the first and for a step that is no request. */
   request: 'identity' | 'stream' | 'application' | null;
-  /** A system error code or Gozar's own word for it, such as `ECONNREFUSED`, `TIMEOUT`, `HTTP_502` or `DNS_NO_ADDRESS`. Not a `GozarErrorCode`. */
+  /** A system error code or Gozar's own word for it, such as `ECONNREFUSED`, `TIMEOUT`, `HTTP_502`, `DNS_NO_ADDRESS` or `HOST_UNREACHABLE` (the name server answered, but nothing leads to the host). Not a `GozarErrorCode`. */
   reason: string;
   elapsedMs: number;
   /** The time limit that ended it: one request's, the probe's, or the whole proof's. */

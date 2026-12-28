@@ -1,9 +1,12 @@
+import { Resolver } from 'node:dns/promises';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { Readable, Transform } from 'node:stream';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { safeOrigin } from './catalog.mjs';
-import { proofError } from './proof-failure.mjs';
+import { networkMissing } from './faults.mjs';
+import { failedProof, proofError } from './proof-failure.mjs';
 
 const resolver = 'https://1.1.1.1/dns-query';
 const ipv4Denied = new BlockList();
@@ -148,6 +151,43 @@ export async function createPublicRelayTransport(origin,options = {}) {
   return { ...resolution, networkPath:'public-relay', tlsServername:resolution.hostname, request, evidence:request.evidence };
 }
 
+// The pinned resolver can be out of reach on a network that works (a company may block it). Then nothing says whether the address is
+// still there, and nothing would ever end the waiting. So the name server that this computer uses is asked too, for evidence
+// only: what it says can show that the address is gone, never that the address is good.
+const secondLookAfterMs = 1500;
+// Inside the shortest limit of a whole proof (5 s), so that the evidence is told and not lost with it.
+const secondLookWithinMs = 4000;
+// A name that always exists (RFC 2606). A name server without a network can deny every name; one that knows this one works.
+const knownName = 'example.com';
+
+/** The addresses that this computer's own name server gives for a name: none when it says there are none, null when it does not answer. */
+async function systemNameServer(hostname, { signal } = {}) {
+  const server = new Resolver({ timeout: 1000, tries: 1 }), cancel = () => server.cancel();
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const answers = await Promise.allSettled([server.resolve4(hostname), server.resolve6(hostname)]);
+    const addresses = answers.flatMap(answer => answer.value ?? []);
+    return addresses.length || answers.every(answer => ['ENOTFOUND', 'ENODATA'].includes(answer.reason?.code)) ? addresses : null;
+  } finally { signal?.removeEventListener('abort', cancel); }
+}
+
+/** The proof error that shows that the address does not lead to this app any more, or null: then nothing is known. */
+async function evidenceOfLoss(origin, { challenge, nameServer, signal }) {
+  const addresses = await nameServer(new URL(origin).hostname, { signal });
+  if (!addresses) return null;
+  if (!addresses.length) return (await nameServer(knownName, { signal }))?.length ? proofError('DNS_NO_ADDRESS', 'The name server of this computer does not know the address') : null;
+  const resolvedIp = addresses.find(isPublicIp);
+  if (!resolvedIp) return null;
+  try {
+    const answer = await createPinnedPublicRequest({ origin, resolvedIp, signal, timeoutMs: 2000 })(origin + challenge.identityPath);
+    if (answer.status !== 200) { closeBody(answer); return proofError(`HTTP_${answer.status}`, `Public endpoint returned HTTP ${answer.status}`); }
+    return (await json(answer, 'Public endpoint returned invalid JSON')).nonce === challenge.nonce ? null : proofError('WRONG_INSTANCE', 'Public route points to a different instance');
+  } catch (error) {
+    // Only an answer under the certificate of the address is evidence. No answer, or another certificate, can be the network.
+    return error.proofReason && !['TIMEOUT', 'PEER_MISMATCH'].includes(error.proofReason) ? error : null;
+  }
+}
+
 // An answer nobody will read must not hold its connection until the time limit.
 const closeBody = response => { response.body?.cancel?.()?.catch(() => {}); };
 
@@ -157,12 +197,34 @@ async function json(response, invalid) {
 }
 
 export class PublicRelayVerifier {
-  constructor({ protocolProbe, now = () => Math.floor(performance.timeOrigin + performance.now()) } = {}) { this.vantages = ['public']; this.protocolProbe = protocolProbe; this.now = now; }
+  constructor({ protocolProbe, nameServer = systemNameServer, now = () => Math.floor(performance.timeOrigin + performance.now()) } = {}) { this.vantages = ['public']; this.protocolProbe = protocolProbe; this.nameServer = nameServer; this.now = now; }
+  /** Resolve the address through the pinned resolver. While that is out of reach, look for evidence that the address is gone. */
+  async reach(origin, { challenge, signal, timeoutMs, progress }) {
+    const over = new AbortController(), looking = new AbortController(), began = performance.now();
+    const either = other => AbortSignal.any([other.signal, ...(signal ? [signal] : [])]);
+    const left = () => Math.max(0, secondLookWithinMs - (performance.now() - began));
+    const rest = ms => delay(ms, null, { signal: either(looking) });
+    let look;
+    const secondLook = () => look ??= evidenceOfLoss(origin, { challenge, nameServer: this.nameServer, signal: either(looking) }).catch(() => null);
+    const tell = error => { if (error.proofReason !== 'DNS_NO_ADDRESS') Object.assign(progress, { step: 'answer', request: 'identity' }); return error; };
+    const pinned = createPublicRelayTransport(origin, { signal: either(over), timeoutMs, progress });
+    // Still no answer after some time: look, and tell what was found just before the proof would end.
+    const late = rest(secondLookAfterMs).then(secondLook).then(async lost => { if (!lost) return pinned; await rest(left()); throw tell(lost); });
+    late.catch(() => {});
+    try { return await Promise.race([pinned, late]); }
+    catch (error) {
+      over.abort();
+      if (signal?.aborted || !networkMissing({ step: 'name-server', reason: failedProof(error, { elapsedMs: 0 }).reason })) throw error;
+      const lost = await Promise.race([secondLook(), rest(left()).catch(() => null)]);
+      throw lost ? tell(lost) : error;
+    } finally { looking.abort(); }
+  }
   async verify({ origin, vantage, authorization, challenge, requirements, signal, networkTimeoutMs = 10000, progress = {} }) {
     if (vantage !== 'public' || authorization.allowPublicRelay !== true) throw new Error('Public relay authority is not enabled');
     Object.assign(progress, { step: 'name-server', request: null });
-    const transport = await createPublicRelayTransport(origin,{ signal, timeoutMs:networkTimeoutMs, progress });
-    const request = transport.request;
+    const transport = await this.reach(origin, { challenge, signal, timeoutMs: networkTimeoutMs, progress });
+    // The resolver answered a moment ago, so the network works: a host that nothing leads to is about the address.
+    const request = (...args) => transport.request(...args).catch(error => { throw error.code === 'EHOSTUNREACH' ? proofError('HOST_UNREACHABLE', 'Nothing leads to the host of the address') : error; });
     Object.assign(progress, { step: 'connect', request: 'identity' });
     const answer = await request(origin+challenge.identityPath);
     if (answer.status !== 200) { closeBody(answer); throw proofError(`HTTP_${answer.status}`, `Public endpoint returned HTTP ${answer.status}`); }
@@ -193,7 +255,7 @@ export class PublicRelayVerifier {
     if (requirements.streamableHttp || requirements.oauthDcr) {
       Object.assign(progress, { step: 'connect', request: 'application' });
       if (!this.protocolProbe) throw new Error('Requested application protocol checks need a trusted probe profile');
-      protocols = await this.protocolProbe({ origin, request, requirements, signal });
+      protocols = await this.protocolProbe({ origin, request: transport.request, requirements, signal });
       if ((requirements.streamableHttp && protocols.streamableHttp !== true) || (requirements.oauthDcr && protocols.oauthDcr !== true)) throw new Error('Requested application protocol verification failed');
     }
     const observedAtMs=this.now();

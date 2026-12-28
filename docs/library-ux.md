@@ -250,7 +250,10 @@ is proven again at once too (`down.cause: 'network'` if that check fails). With 
 or while every check fails on the network, the route is `down` with `down.cause: 'network'`; Gozar
 removes and opens nothing then, and proves the route again when the network is back. A check fails on the
 network when this computer has no path out or cannot reach the name server. A name server that answers was
-reached, so a name it does not know still counts against the route.
+reached, so a name it does not know still counts against the route. The name server that a public check asks is a fixed one (`1.1.1.1`). When that one is out of reach, Gozar also asks the
+name server of this computer for the address, and for `example.com` to see whether it works. This second look never
+proves the route. It counts against the route only when it shows that the network works and the address is gone: the
+name does not exist, or something other than the app answers there with a valid certificate.
 Calls of the route API that fail for this cause carry `reason: 'network'` on the error. After the computer
 restarts, a session route from before the restart ended with it: the next start does not wait for it or
 take it back. It asks the library to remove it, which finishes the removal from the saved record, and opens

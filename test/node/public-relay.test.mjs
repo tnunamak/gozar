@@ -4,6 +4,9 @@ import https from 'node:https';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { isPublicIp,resolvePublicOrigin,createPinnedPublicRequest,PublicRelayVerifier } from '../../packages/gozar-node/public-relay.mjs';
+import { failedProof } from '../../packages/gozar-node/proof-failure.mjs';
+import { inconclusive } from '../../packages/gozar-node/proof-patience.mjs';
+import { networkMissing } from '../../packages/gozar-node/faults.mjs';
 
 function network(t,handler) {
   const calls=[];
@@ -16,6 +19,7 @@ function network(t,handler) {
       queueMicrotask(async()=>{
         const answer=handler(options,body);
         if(answer===null)return;
+        if(answer.fails){request.destroy(answer.fails);return;}
         if(answer.afterMs)await new Promise(resolve=>setTimeout(resolve,answer.afterMs));
         const stream=answer.chunks ?? [Buffer.from(JSON.stringify(answer.json ?? {}))];
         response=Readable.from(stream,{objectMode:false});
@@ -157,7 +161,7 @@ test('a caller who gives up after an unusable answer reads that, and nothing goe
 test('an answer that ends the proof early is closed, not left to its time limit',async t=>{
   for(const [badPath,requirements] of [['/id',{}],['/stream',{sse:true}]]){
     const calls=network(t,options=>dns(options) ?? (options.path===badPath ? {status:500} : {json:{nonce:'n'}}));
-    await assert.rejects(new PublicRelayVerifier().verify({origin:'https://service.example',vantage:'public',authorization:{allowPublicRelay:true},
+    await assert.rejects(new PublicRelayVerifier({nameServer:async()=>null}).verify({origin:'https://service.example',vantage:'public',authorization:{allowPublicRelay:true},
       challenge:{identityPath:'/id',streamPath:'/stream',nonce:'n'},requirements}),{proofReason:'HTTP_500'});
     const {response}=calls.find(call=>call.options.path===badPath);
     if(!response.destroyed)await new Promise(resolve=>response.once('close',resolve));
@@ -175,7 +179,7 @@ test('default verifier binds public-relay receipt to issued permission, gate non
     async function* chunks(){for(let sequence=0;sequence<3;sequence++){if(sequence)await new Promise(resolve=>setTimeout(resolve,400));yield Buffer.from(`data: ${JSON.stringify({nonce,sequence})}\n\n`);}}
     return {headers:{'content-type':'text/event-stream',server:'public-relay-fixture'},chunks:chunks()};
   });
-  const verifier=new PublicRelayVerifier();
+  const verifier=new PublicRelayVerifier({nameServer:async()=>null});
   const context={origin:'https://service.example',vantage:'public',authorization:{nonceRef:'one',verifierRef:'verify',expiresAtMs:Date.now()+10000,allowPublicRelay:true},
     challenge:{identityPath:'/owned/identity',streamPath:'/owned/stream',nonce},requirements:{sse:true},signal:AbortSignal.timeout(3000)};
   const result=await verifier.verify(context);
@@ -186,13 +190,54 @@ test('default verifier binds public-relay receipt to issued permission, gate non
   await assert.rejects(verifier.verify({...context,authorization:{...context.authorization,allowPublicRelay:false}}),/authority/);
 });
 
+// The resolver that the proof asks is blocked; the name server of this computer still answers.
+const lostAddress={origin:'https://service.example',vantage:'public',authorization:{allowPublicRelay:true},challenge:{identityPath:'/identity',streamPath:'/stream',nonce:'n'},requirements:{}};
+const refused={fails:Object.assign(new Error('connect ECONNREFUSED 1.1.1.1:443'),{code:'ECONNREFUSED'})};
+const names=known=>async name=>known[name]===undefined?null:known[name];
+for(const [label,known,answer,reason,counts] of [
+  ['the other name server says that the address does not exist',{'service.example':[],'example.com':['8.8.4.4']},null,'DNS_NO_ADDRESS',true],
+  ['the relay answers for itself',{'service.example':['8.8.8.8']},{status:502},'HTTP_502',true],
+  ['another app answers',{'service.example':['8.8.8.8']},{json:{nonce:'other'}},'WRONG_INSTANCE',true],
+  ['this app answers: not proven, and not gone',{'service.example':['8.8.8.8']},{json:{nonce:'n'}},'ECONNREFUSED',false],
+  ['the other name server denies every name',{'service.example':[],'example.com':[]},null,'ECONNREFUSED',false],
+  ['the other name server does not answer',{},null,'ECONNREFUSED',false],
+  ['the other name server leads into a private network',{'service.example':['10.0.0.1']},null,'ECONNREFUSED',false],
+  ['a certificate is not accepted, as on a sign-in page of a network',{'service.example':['8.8.8.8']},{fails:Object.assign(new Error('self-signed'),{code:'DEPTH_ZERO_SELF_SIGNED_CERT'})},'ECONNREFUSED',false],
+])test(`a blocked name server: ${label}`,async t=>{
+  network(t,options=>options.hostname==='1.1.1.1'?refused:answer);
+  const progress={};
+  const error=await new PublicRelayVerifier({nameServer:names(known)}).verify({...lostAddress,progress}).then(()=>assert.fail('proven'),error=>error);
+  const failure=failedProof(error,{progress,elapsedMs:1});
+  assert.equal(failure.reason,reason);
+  assert.equal(networkMissing(failure),!counts,JSON.stringify(failure));
+});
+
+test('a name server that never answers: what the other one shows is told before the proof ends, and a late proof is still a proof',async t=>{
+  network(t,options=>options.hostname==='1.1.1.1'?null:{status:502});
+  const verifier=new PublicRelayVerifier({nameServer:names({'service.example':['8.8.8.8']})});
+  const began=Date.now();
+  await assert.rejects(verifier.verify({...lostAddress,networkTimeoutMs:5000}),{proofReason:'HTTP_502'});
+  assert.ok(Date.now()-began<4800,'inside the time limit of a proof');
+  t.mock.restoreAll();
+  network(t,options=>options.hostname==='1.1.1.1'?{...dns(options),afterMs:2000}:{json:{nonce:'n'}});
+  const {probeReceipt}=await new PublicRelayVerifier({nameServer:names({'service.example':[],'example.com':['8.8.4.4']})}).verify({...lostAddress,authorization:{allowPublicRelay:true,expiresAtMs:Date.now()+60000}});
+  assert.equal(probeReceipt.instanceMatched,true);
+});
+
+test('a host that nothing leads to, just after the name server answered, is about the address',async t=>{
+  network(t,options=>dns(options)??{fails:Object.assign(new Error('connect EHOSTUNREACH'),{code:'EHOSTUNREACH'})});
+  const progress={},error=await new PublicRelayVerifier({nameServer:async()=>null}).verify({...lostAddress,progress}).then(()=>assert.fail('proven'),error=>error);
+  const failure=failedProof(error,{progress,elapsedMs:1});
+  assert.deepEqual([failure.reason,networkMissing(failure),inconclusive(failure)],['HOST_UNREACHABLE',false,true]);
+});
+
 test('driver cannot enable public-relay authority by changing the completion or current host after issue',async t=>{
   const {fixture}=await import('./helpers.mjs');
   const {prepareHost}=await import('../../packages/gozar-node/host.mjs');
   const {createGate}=await import('../../packages/gozar-node/gate.mjs');
   const {driver}=await fixture(t,{});
   const gate=await createGate(1);t.after(()=>gate.close());driver.targetPort=gate.port;driver.origin='https://service.example';
-  const verifier=new PublicRelayVerifier();
+  const verifier=new PublicRelayVerifier({nameServer:async()=>null});
   await prepareHost(driver,{bindings:{}},{gate,probeExecutor:verifier});
   const original={...driver.host.probe,allowPublicRelay:false};
   verifier.verify=async()=>{
