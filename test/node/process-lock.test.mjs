@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile, readdir, readFile, open, unlink } from 'node:fs/promises';
@@ -122,8 +123,10 @@ test('the lock names every file that it makes, also while it takes over from a d
   const { child, exited } = await startHolder(t, path);
   child.kill('SIGKILL');
   await exited;
+  // A holder killed right after it took the lock also leaves its candidate file, which the takeover then opens to clear it.
+  await writeFile(`${path}.cand-${randomUUID()}`, await readFile(`${path}.owner`), { mode: 0o600 });
   await (await acquireProcessLock(path, { files }))();
-  assert.deepEqual([...made].map(name => /^names\.lock\.([a-z]+)/.exec(name)?.[1]).sort(), ['break', 'cand', 'owner'], 'each kind of file was made');
+  assert.deepEqual([...new Set([...made].map(name => /^names\.lock\.([a-z]+)/.exec(name)?.[1]))].sort(), ['break', 'cand', 'owner'], 'each kind of file was made');
   for (const name of [...made, 'names.lock']) assert.ok(isProcessLockName(path, name), name);
   for (const name of ['names.lock2', 'xnames.lock', 'names.lock.owner2', 'names.lock.cand-', 'names.lock.break-1', 'other.lock.owner', 'names'])
     assert.ok(!isProcessLockName(path, name), name);
