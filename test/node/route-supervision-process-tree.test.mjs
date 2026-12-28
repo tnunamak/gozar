@@ -8,11 +8,13 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { HELPER_EXIT_BOUND_MS } from '../../packages/gozar-node/attached-route.mjs';
+import { finishCleanupController, HELPER_EXIT_BOUND_MS } from '../../packages/gozar-node/attached-route.mjs';
+import { createEmbeddingServices } from '../../packages/gozar-node/embedding-services.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
+import { registryIdentity } from '../../packages/gozar-node/registry-identity.mjs';
 import { scratch } from './route-schema-check.mjs';
 
-const LEASE_MS = 1_500, HEARTBEAT_MS = 200, PORT = 18792;
+const LIFETIME_MS = 6_000, LEASE_MS = 1_500, HEARTBEAT_MS = 200, PORT = 18792;
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const url = path => JSON.stringify(pathToFileURL(join(root, path)).href);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -27,6 +29,7 @@ const HELPER = "const c=require('node:child_process').spawn(process.execPath,['-
 
 // mode 'ok' starts the route. Mode 'failed-start' uses a provider whose helper exits non-zero right after it is spawned
 // (a relay refusing the account) while another helper is still running; the first proof then fails and removal succeeds.
+// Mode 'no-lease' opens a session of LIFETIME_MS without an owner lease, from a program that serves its controller the saved settings.
 async function world(t, mode = 'ok') {
   let dispose;
   const home = await scratch({ after: hook => { dispose = hook; } });
@@ -36,14 +39,14 @@ import { spawn } from 'node:child_process';
 import { adoptFixtureIdentity, stubAdapter } from ${url('test/node/route-schema-check.mjs')};
 export default async function () {
   const directory = process.argv[3];
-  adoptFixtureIdentity(directory, 'fixture-host-boot');
-  const adapter = stubAdapter('stub-b'), create = adapter.create.bind(adapter), remove = adapter.remove.bind(adapter);
   const mode = ${JSON.stringify(mode)};
+  if (mode !== 'no-lease') adoptFixtureIdentity(directory, 'fixture-host-boot');
+  const adapter = stubAdapter('stub-b'), create = adapter.create.bind(adapter), remove = adapter.remove.bind(adapter);
   adapter.create = async (ctx, plan) => {
     const helper = spawn(process.execPath, ['-e', ${JSON.stringify(HELPER)}], { stdio: ['ignore', 'pipe', 'ignore'] });
     const grandchild = await new Promise(resolve => helper.stdout.once('data', data => resolve(Number(String(data)))));
     writeFileSync(directory + '/helpers.json', JSON.stringify({ helper: helper.pid, grandchild }));
-    if (mode !== 'ok') {
+    if (mode === 'failed-start') {
       const refused = spawn(process.execPath, ['-e', 'process.exit(3)'], { stdio: 'ignore' });
       const code = await new Promise(resolve => refused.once('exit', resolve));
       writeFileSync(directory + '/refused-exit', String(code));
@@ -52,7 +55,7 @@ export default async function () {
   };
   if (mode === 'failed-start') adapter.verify = async () => ({ status: 'unverified', checkedAt: new Date().toISOString() });
   // Removal leaves the helpers running: only the controller's exit path may end them.
-  adapter.remove = async (...args) => { writeFileSync(directory + '/removed', 'yes'); return remove(...args); };
+  adapter.remove = async (...args) => { writeFileSync(directory + '/removed', 'yes', { flag: 'a' }); return remove(...args); };
   return { adapters: [adapter], effectContext: () => ({}), validation: 'none',
     readContext: { now: () => Date.now(), configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) } };
 }
@@ -61,9 +64,25 @@ export default async function () {
 import { query, stubAdapter, tokenStubs } from ${url('test/node/route-schema-check.mjs')};
 const [home, module] = process.argv.slice(2), tokens = tokenStubs();
 const q = query({ home, target: '127.0.0.1:${PORT}', usage: { kind: 'session', lifetimeMs: 600_000 } });
-const { token } = await tokens.issue({ home, binding: tokens.consentBinding(q, home, 'disc-stub-b'), grant: { adapterId: 'stub-b', planDigest: 'plan-stub-b-' + q.target, observedResource: 'res-stub-b' } });
-const route = await openSessionRoute({ ...q, ownerLease: true, wait: 'verified', approval: { candidateToken: token, disclosureRevision: 'disc-stub-b' } },
-  { adapters: [stubAdapter('stub-b')], redeem: tokens.redeem, consentBinding: tokens.consentBinding, platform: process.platform, controllerModule: module,
+const hosted = {}, approved = {}, held = ${mode === 'no-lease'};
+if (held) {
+  const { createEmbeddingServices } = await import(${url('packages/gozar-node/embedding-services.mjs')}), { registryIdentity } = await import(${url('packages/gozar-node/registry-identity.mjs')});
+  const { routeConsentReview } = await import(${url('packages/gozar-node/consent-facts.mjs')}), { completeProperties, checksFor } = await import(${url('packages/gozar-node/route-view.mjs')});
+  const { catalogFactsFor } = await import(${url('packages/gozar-node/catalog-facts.mjs')}), { ownershipFor } = await import(${url('packages/gozar-node/adapter-runtime.mjs')});
+  q.usage.lifetimeMs = ${LIFETIME_MS};
+  hosted.registryId = await registryIdentity();
+  hosted.embeddingServices = createEmbeddingServices({ registryId: hosted.registryId, identity: { instanceId: 'fixture-instance', bootId: 'fixture-host-boot' } });
+  // What the catalog would have shown the person: the approval is bound to its digest.
+  const adapter = stubAdapter('stub-b'), configuration = await hosted.embeddingServices.readConfiguration({ home, owner: q.owner, providerId: adapter.id }), detected = await adapter.detect();
+  const declared = completeProperties(adapter.properties(), adapter.definition, 'session');
+  approved.consentFactsDigest = routeConsentReview({ registryId: hosted.registryId, adapter, providerId: adapter.id, usage: q.usage, configuration, target: q.target, origin: q.origin, ownership: ownershipFor(adapter.definition),
+    properties: { ...declared, proof: { ...declared.proof, checks: checksFor(declared.proof.checks, { sse: false }) } }, disclosure: { ...adapter.definition.disclosure, revision: 'disc-stub-b' },
+    facts: catalogFactsFor({ adapter, facts: detected.facts }) }).consentFactsDigest;
+  approved.configurationRevision = configuration.revision;
+}
+const { token } = await tokens.issue({ home, binding: tokens.consentBinding(q, home, 'disc-stub-b'), grant: { ...approved, adapterId: 'stub-b', planDigest: 'plan-stub-b-' + q.target, observedResource: 'res-stub-b' } });
+const route = await openSessionRoute({ ...q, ...(held ? {} : { ownerLease: true }), wait: 'verified', approval: { ...(held ? { kind: 'route', consentFactsDigest: approved.consentFactsDigest } : {}), candidateToken: token, disclosureRevision: 'disc-stub-b' } },
+  { ...hosted, adapters: [stubAdapter('stub-b')], redeem: tokens.redeem, consentBinding: tokens.consentBinding, platform: process.platform, controllerModule: module,
     readContext: { now: () => Date.now(), configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) },
     leaseExpiryMs: ${LEASE_MS}, heartbeatMs: ${HEARTBEAT_MS}, startTimeoutMs: 30_000 })
   .catch(error => ({ state: 'failed', code: error.code, cleanup: error.route?.cleanup?.state ?? null }));
@@ -83,13 +102,13 @@ setInterval(() => {}, 1_000);
     ownerProcess.stdout.on('data', chunk => { text += chunk; if (text.includes('\n')) resolve(JSON.parse(text.split('\n')[0])); });
     ownerProcess.once('exit', code => reject(new Error(`owner exited early (${code})`)));
   });
-  assert.equal(reply.state, mode === 'ok' ? 'usable' : 'failed', JSON.stringify(reply));
+  assert.equal(reply.state, mode === 'failed-start' ? 'failed' : 'usable', JSON.stringify(reply));
   const control = JSON.parse(await readFile(join(directory, 'control.json'), 'utf8'));
   const helpers = JSON.parse(await readFile(join(directory, 'helpers.json'), 'utf8'));
   const record = async pid => { const entry = { pid, identity: await processIdentity(pid) }; tracked.push(entry); return entry; };
   const controller = await record(control.pid);
   const children = [await record(helpers.helper), await record(helpers.grandchild)];
-  if (mode === 'ok') {
+  if (mode !== 'failed-start') {
     for (const entry of [controller, ...children]) assert.ok(await alive(entry), `process ${entry.pid} runs while the owner holds the lease`);
     assert.ok(new RegExp(`gozar-helper-lifeline ${controller.pid}\\b`).test(await listing()), 'the controller started its lifeline');
   } else assert.equal(await readFile(join(directory, 'refused-exit'), 'utf8'), '3', 'the refused helper exited non-zero right after spawn');
@@ -113,6 +132,25 @@ test('the owner is SIGKILLed: the controller removes the route after the lease a
   await everythingGone(t, w, LEASE_MS + 10_000);
   assert.equal(await readFile(join(w.directory, 'removed'), 'utf8'), 'yes', 'the route was removed, not merely abandoned');
   t.diagnostic(`owner kill to all gone: ${Date.now() - killed} ms`);
+});
+
+test('a session without a lease whose program was killed: after its lifetime the controller removes the route, records once what is owed, and exits', async t => {
+  const w = await world(t, 'no-lease');
+  w.owner.kill('SIGKILL');
+  await sleep(1_000);
+  assert.ok(await alive(w.controller), 'without a lease the route keeps its lifetime');
+  await everythingGone(t, w, LIFETIME_MS + 6_000);
+  assert.equal(await readFile(join(w.directory, 'removed'), 'utf8'), 'yes', 'the route was removed, once');
+  const read = async () => JSON.parse(await readFile(join(w.directory, 'state.json'), 'utf8')), owed = await read();
+  assert.deepEqual([owed.lastView.published, owed.lastView.cleanup.state, owed.resourceRemoval?.handle], [null, 'unconfirmed', w.reply.handle],
+    'the saved settings still count as used by this route, and the record says so');
+  // A later program frees them and closes the record; it needs no controller for that.
+  const registryId = await registryIdentity(), home = join(w.directory, '..'), owner = 'example-app';
+  await createEmbeddingServices({ registryId, identity: { instanceId: 'fixture-instance', bootId: 'next-host-boot' } })
+    .releaseConfigurationUse({ home, owner, providerId: 'stub-b', handle: w.reply.handle });
+  await finishCleanupController({ home, handle: w.reply.handle, owner });
+  const settled = await read();
+  assert.deepEqual([settled.lastView.cleanup.state, settled.resourceRemoval], ['confirmed', null]);
 });
 
 test('the controller is SIGTERMed: it removes the route, exits, and its helpers exit with it', async t => {

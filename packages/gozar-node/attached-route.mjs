@@ -1653,7 +1653,12 @@ export async function runAttachedController(directory, runtime = {}) {
     const awake = observeClock();
     if (ownerLost) return;
     // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
-    if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
+    if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) {
+      lastBeat = awake;
+      // With the route removed and the host gone, only a later host can release the configuration reference, from the record: no retry here can.
+      release().then(()=>{if(lease.cleanup.state==='confirmed'||(resourceRemoval&&resolverLost))finish();});
+      return;
+    }
     if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) { void abandonOwnerless(); return; }
     const next = patience.tick(awake, Boolean(verification));
     if (next === 'check') void verify().catch(() => {});
