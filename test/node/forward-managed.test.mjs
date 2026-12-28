@@ -1434,6 +1434,24 @@ test('an address the relay drops whose removal cannot be confirmed blocks a new 
   await route.stop();
 });
 
+test('a real removal that is confirmed but could not be saved is confirmed again, and then the route comes back', async t => {
+  const w = await sessionWorld(t);
+  const { fault, openState } = faultyState();
+  const route = createForward(w.api, { home: w.home, openState }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  const asked = await until(route, x => x.status === 'needs-you', 30000);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  const { handle } = (await openForwardState({ home: w.home, app: 'faravan' }).read()).run;
+  fault.when = next => next.run.id && !next.run.handle && fault.hits < 2;
+  w.dropped.add(new URL(on.address.url).origin);
+  const back = await until(route, x => x.status === 'on' && x.address.url !== on.address.url, 60000);
+  assert.ok(back, `back on a new address: ${JSON.stringify(route.snapshot())}`);
+  assert.equal(fault.hits, 2);
+  assert.notDeepEqual((await openForwardState({ home: w.home, app: 'faravan' }).read()).run.handle, handle);
+  await route.stop();
+});
+
 // --- Staying up ----------------------------------------------------------------------------------------------
 
 test('a lost route the app still wants is retried until it is back: down stays retrying from the same moment', async t => {
@@ -1461,6 +1479,66 @@ test('a lost route the app still wants is retried until it is back: down stays r
   const back = await until(route, x => x.status === 'on', 15000);
   assert.ok(back, 'back once the provider answers');
   assert.equal(refusals, 8);
+});
+
+/** A state store whose commits fail like a full disk while `fault.when` says so. */
+function faultyState() {
+  const fault = { when: () => false, hits: 0 };
+  const openState = scope => { const real = openForwardState(scope); return { ...real,
+    commit: async (next, options) => {
+      if (fault.when(next)) { fault.hits++; throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }
+      return real.commit(next, options);
+    } }; };
+  return { fault, openState };
+}
+
+for (const [label, breakIt] of [
+  ['the library fails in the removal', (s, state) => {
+    const close = s.w.api.closeRoute;
+    s.w.api.closeRoute = async request => { if (!state.broken) return close(request); state.hits++; throw Object.assign(new Error('fixture fault'), { code: 'internal_error' }); };
+  }],
+  ['the state cannot be saved', (s, state) => { state.fault.when = () => { if (state.broken) state.hits++; return state.broken; }; }],
+]) test(`a fault while a lost address is removed does not end the retrying: ${label}`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  const halted = [];
+  route.on('halted', event => halted.push(event));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const state = { broken: true, hits: 0, fault };
+  breakIt(s, state);
+  const [lost] = s.w.routes.keys();
+  s.w.statusScript = async request => { if (request.handle.id === lost) throw Object.assign(new Error('gone'), { code: 'route_not_found' }); return null; };
+  await until(route, x => x.status === 'down');
+  await waitFor(() => state.hits >= FAST.attempts + 2 || halted.length, 5000);
+  const during = route.snapshot();
+  assert.deepEqual([halted.map(x => x.code), during.status, during.intent, during.down?.retrying], [[], 'down', 'on', true], 'it goes on trying');
+  assert.equal(s.count('expose'), 1, 'nothing opens before the lost route is settled');
+  state.broken = false;
+  assert.ok(await until(route, x => x.status === 'on', 5000), `on again once the fault is over: ${JSON.stringify(route.snapshot())}`);
+  assert.deepEqual([s.count('expose'), s.w.routes.size, s.w.routes.has(lost)], [2, 1, false], 'the lost route is gone and one new one is open');
+});
+
+test('a lost address that somebody ended is not opened again without asking, also when that could not be saved at first', async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const [lost] = s.w.routes.keys();
+  // The library says once who ended it, with the removal; a repeated removal has only the confirmed cleanup to report.
+  let told = false;
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); s.w.routes.delete(request.handle.id);
+    const reason = told ? {} : { reason: 'ended-outside' }; told = true; return { cleanup: { state: 'confirmed' }, handle: request.handle, ...reason }; };
+  fault.when = next => told && !!next.approval?.endedAt && fault.hits < 3;
+  s.w.routes.delete(lost);
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'on' && s.count('expose') > 1, 15000);
+  assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 1], JSON.stringify(route.snapshot()));
+  assert.equal(fault.hits, 3);
 });
 
 test('after the computer sleeps the earlier proof is dropped and the route is proven again at once', async t => {

@@ -726,6 +726,7 @@ export class ManagedRun {
     this.failure = null;         // the typed error that ended a start: { code, message }
     this.released = false;       // release(): the app shut down, the intent and the route stay
     this.rebuilding = false;     // one re-establishment at a time, whoever noticed the loss
+    this.endedOutside = false;   // the library said that somebody ended the route being removed, and that is not saved yet
     this.targetGone = null;      // since when nothing listens on the app's own port, while the route itself stands
     this.resumes = false;        // this start brings back an approved address that an earlier run had
     this.unproven = 0;           // consecutive fresh checks that did not prove the current route
@@ -1029,7 +1030,9 @@ export class ManagedRun {
       try {
         if (handle.kind !== 'durable') {
           const removed = await remove();
-          if (removed?.reason === 'ended-outside') await this.endApproval();
+          // The library may say this only once: when saving it fails, the retry of this removal still has to.
+          if (removed?.reason === 'ended-outside') this.endedOutside = true;
+          if (this.endedOutside) { await this.endApproval(); this.endedOutside = false; }
           return removed;
         }
         try { return await remove({ keepIfEnded: true }); }
@@ -1126,11 +1129,14 @@ export class ManagedRun {
     this.touch();
   }
 
-  /** A setup operation left behind by a failed step is settled (cancelled), not forgotten. */
-  async releaseSetup() {
+  /** A setup operation left behind by a failed step is settled (cancelled), not forgotten. With `retry` the caller asks again. */
+  async releaseSetup({ retry = false } = {}) {
     const record = await this.readRecord();
     if (!record?.run.setup || STOPPING.has(record.run.phase)) return;
-    if (await this.settleSetup(record.run.setup) !== 'settled') throw await this.persistDebt('A setup operation of this run is still unconfirmed');
+    if (await this.settleSetup(record.run.setup) !== 'settled') {
+      if (retry) throw gozarError('provider_unavailable', 'A setup operation of this run is still unconfirmed');
+      throw await this.persistDebt('A setup operation of this run is still unconfirmed');
+    }
     await this.save(content => ({ ...content, run: { ...content.run, setup: null }, journal: null }));
     this.operation = null;
   }
@@ -2600,15 +2606,22 @@ export class ManagedRun {
     this.turn = this.newTurn();
     this.coroutine = (async () => {
       try {
-        await this.markDown();
-        if (this.managed) await this.waitOnline();
-        this.forgetMark();
-        await this.endRouteLease();
-        await this.releaseSetup();
-        await this.settleLost();
+        let settled = false;
+        const settle = async () => {
+          await this.markDown();
+          if (this.managed) await this.waitOnline();
+          this.forgetMark();
+          await this.endRouteLease();
+          await this.releaseSetup({ retry: this.managed });
+          await this.settleLost();
+          settled = true;
+        };
+        if (!this.managed) await settle();
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           try {
+            // A fault while the lost route is removed is retried like one while its replacement is opened.
+            if (this.managed) await (settled ? this.releaseSetup({ retry: true }) : settle());
             const found = await this.establish();
             this.checkFenced();
             await this.adoptPublication(found);
@@ -2620,7 +2633,8 @@ export class ManagedRun {
             // A managed route the app still wants is retried until it is back; only the person's own stop ends it.
             const exhausted = this.managed ? normalized.code === 'stopped_by_user' : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
             if (this.closing || exhausted) throw normalized;
-            await this.releaseSetup();  // a failed attempt settles its own setup operation before the next one
+            // A failed attempt settles its own setup operation before the next one, which asks again when this fails.
+            try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed) throw owed; }
             await this.nap(this.backoff(Math.min(attempt, 30)));
           }
         }
