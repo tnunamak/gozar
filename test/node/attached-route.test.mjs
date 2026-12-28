@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFile, readdir, writeFile, access, appendFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile, access, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -299,4 +299,60 @@ for (const kind of ['attached', 'session']) test(`stale executable registry refu
     const closed = await fresh.closeRoute({ home, owner: q.owner, handle: view.handle, mode: 'remove' });
     assert.equal(closed.cleanup.state, 'confirmed');
   }
+});
+
+
+test('status of a removed route with a reference still open says so, not that the controller stopped early', async t => {
+  const home = await attachedScratch(t);
+  const seed = async (id, resourceRemoval) => {
+    const handle = { kind: 'attached', id, generation: 1 }, directory = join(home, 'attached', id);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const lastView = { handle, state: 'uncertain', verification: { status: 'unverified', checks: [] },
+      cleanup: { state: 'unconfirmed', message: 'Resource removed; exact configuration reference release remains unconfirmed' } };
+    await writeFile(join(directory, 'state.json'), JSON.stringify({ handle, phase: 'uncertain', lastView, resourceRemoval }), { mode: 0o600 });
+    return handle;
+  };
+  const removedHandle = { kind: 'attached', id: 'att_0123456789abcdef', generation: 1 };
+  const removed = await seed(removedHandle.id, { schemaVersion: 1, registryId: 'fixture', owner: 'fixture-owner', providerId: 'stub-a', handle: removedHandle });
+  const view = await attachedStatus({ home, handle: removed });
+  assert.equal(view.state, 'uncertain');
+  assert.equal(view.cleanup.message, 'Resource removed; exact configuration reference release remains unconfirmed');
+  const stopped = await seed('att_0123456789abcde0', null);
+  assert.equal((await attachedStatus({ home, handle: stopped })).cleanup.message, 'The route controller stopped before it removed the route');
+});
+
+test('the controller inherits TMPDIR when it is set, and no other extra environment', async t => {
+  const home = await attachedScratch(t), tokens = tokenStubs(), dir = await scratch(t);
+  const envFile = join(dir, 'controller-env.json'), module = join(dir, 'env-controller.mjs');
+  await writeFile(module, `import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { stubAdapter } from ${JSON.stringify(helperUrl)};
+export default async function () {
+  writeFileSync(${JSON.stringify(envFile)}, JSON.stringify({ tmpdir: process.env.TMPDIR ?? null, sentinel: process.env.GOZAR_TMPDIR_TEST_SENTINEL ?? null }));
+  const file = process.argv[3] + '/bootstrap.json', bootstrap = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...bootstrap, identity: { instanceId: 'fixture-instance', bootId: randomUUID() } }));
+  return { adapters: [stubAdapter('stub-a')], effectContext: () => ({}), validation: 'none',
+    readContext: { now: () => Date.now(), configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) } };
+}
+`);
+  const beforeTmpdir = process.env.TMPDIR, beforeSentinel = process.env.GOZAR_TMPDIR_TEST_SENTINEL;
+  process.env.TMPDIR = dir; process.env.GOZAR_TMPDIR_TEST_SENTINEL = 'must-not-pass';
+  t.after(() => {
+    if (beforeTmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = beforeTmpdir;
+    if (beforeSentinel === undefined) delete process.env.GOZAR_TMPDIR_TEST_SENTINEL; else process.env.GOZAR_TMPDIR_TEST_SENTINEL = beforeSentinel;
+  });
+  const view = await openAttachedRoute(await approvedRequest(tokens, home), depsFor(tokens, module));
+  try {
+    assert.deepEqual(JSON.parse(await readFile(envFile, 'utf8')), { tmpdir: dir, sentinel: null });
+  } finally { await closeAttachedRoute({ home, handle: view.handle }); }
+});
+
+test('an unsupported platform message names no old version', async t => {
+  const home = await attachedScratch(t), controller = await controllerFixture(t), tokens = tokenStubs();
+  const attached = await approvedRequest(tokens, home);
+  await assert.rejects(openAttachedRoute(attached, depsFor(tokens, controller.module, { platform: 'win32' })),
+    error => error.code === 'unsupported' && error.message === 'Gozar does not support routes on this platform');
+  const session = { ...query({ home }), wait: 'verified', approval: { candidateToken: 'fixture', disclosureRevision: 'fixture' } };
+  await assert.rejects(openSessionRoute(session, { adapters: [], platform: 'win32' }),
+    error => error.code === 'unsupported' && error.message === 'Gozar does not support routes on this platform');
 });

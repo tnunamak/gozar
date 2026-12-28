@@ -1,24 +1,34 @@
 // The shared session runtime claims custody of the host's configuration reference (a registered use) before the controller exists, so the cuts
 // between that registration and the controller's first act must never leave a reference nobody can release. The attached path publishes a
-// complete recovery pair before it registers (route-allocation-recovery); a session keeps its own directory and registers inside the broker
-// setup, so its cuts get their own proof here, on every provider family: a failure after the registration releases the exact registered handle
+// complete recovery pair before it registers (route-allocation-recovery); a session writes its bootstrap before it registers, so its cuts
+// get their own proof here, on every provider family: a failure after the registration releases the exact registered handle
 // once and starts no provider effect, and a refused release stays exact, retryable debt that a later close settles.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createEmbeddingServices } from '../../packages/gozar-node/embedding-services.mjs';
 import { registryIdentity } from '../../packages/gozar-node/registry-identity.mjs';
 import { providerWorld } from './session-provider-fixtures.mjs';
 
-async function cutWorld(t, providerId, { stage, failRelease = false, failAfterRegister = false }) {
+async function cutWorld(t, providerId, { stage, failRelease = false, failAfterRegister = false, failRegister = false }) {
   const real = createEmbeddingServices({ registryId: await registryIdentity({}) });
-  const uses = { registered: [], released: [], failRelease };
+  const uses = { registered: [], released: [], failRelease, bootstrapAtRegister: null };
+  let world;
   const embeddingServices = { ...real,
     registerConfigurationUse: async request => {
-      uses.registered.push(structuredClone(request.handle)); await real.registerConfigurationUse(request);
+      uses.registered.push(structuredClone(request.handle));
+      if (world) {
+        const bootstrap = await readFile(join(world.home, `port-${world.target.split(':')[1]}`, 'bootstrap.json'), 'utf8').then(JSON.parse, () => null);
+        uses.bootstrapAtRegister = bootstrap?.handle?.id === request.handle.id;
+      }
+      if (failRegister) throw new Error('registration refused');
+      await real.registerConfigurationUse(request);
       if (failAfterRegister) throw new Error('registration failed after it committed');
     },
     releaseConfigurationUse: async request => { uses.released.push(structuredClone(request.handle)); if (uses.failRelease) throw new Error('release refused'); return real.releaseConfigurationUse(request); } };
   const w = await providerWorld(t, providerId, { routeDeps: { embeddingServices, expose: { publicationCut: async at => { if (stage && at === stage) throw Object.assign(new Error(`injected failure at ${at}`), { code: 'provider_unavailable' }); } } } });
+  world = w;
   return { w, uses };
 }
 
@@ -58,4 +68,14 @@ test('a registration that commits and then fails releases the exact use once, wh
   assert.deepEqual(uses.released, uses.registered, 'the exact registered handle is released');
   assert.equal(failure.route?.cleanup?.state, 'confirmed');
   assert.equal(w.events.filter(event => event.at === 'allocate').length, 0);
+});
+
+test('the session bootstrap is written before its configuration use is registered, and a refused registration is cleaned up', async t => {
+  const { w, uses } = await cutWorld(t, 'localhost-run', { failRegister: true });
+  const failure = await w.expose(await w.approvedRequest()).then(() => null, error => error);
+  assert.ok(failure, 'expose must fail');
+  assert.equal(uses.bootstrapAtRegister, true, 'the bootstrap naming the route exists before the use is registered');
+  assert.deepEqual(uses.released, uses.registered, 'the refused registration still releases the exact handle once');
+  assert.equal(failure.route?.cleanup?.state, 'confirmed');
+  assert.equal(w.events.filter(event => event.at === 'allocate').length, 0, 'no provider effect');
 });

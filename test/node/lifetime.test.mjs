@@ -21,11 +21,13 @@ test('a session keeps its host deadline beyond the 15-minute default, and its pr
 
 test('lifetime boundaries are enforced by the session request, the CLI parser and the gate', async t => {
   const home = await scratch(t);
-  for (const value of [0, -1, 1.5, 2_147_483_648, '12', null]) {
+  for (const value of [0, -1, 1.5, 2_147_483_648, '12']) {
     await assert.rejects(createGate(1, { lifetimeMs: value }), /lifetimeMs/);
     // A refused lifetime reaches no provider effect and starts no controller.
     assert.equal(await codeOf(openSessionRoute(query({ home, usage: { kind: 'session', lifetimeMs: value } }), { adapters: [], platform: 'linux' })), 'invalid_input', String(value));
   }
+  // null is no end time for a gate, never a session lifetime a person can give.
+  assert.equal(await codeOf(openSessionRoute(query({ home, usage: { kind: 'session', lifetimeMs: null } }), { adapters: [], platform: 'linux' })), 'invalid_input', 'null');
   for (const value of ['0', '-1', '1.5', '2147483648', 'abc']) assert.throws(() => parseArgs(['expose', '--lifetime-ms', value]), /was removed|Unknown option/);
   for (const value of [1, 2_147_483_647]) {
     const gate = await createGate(1, { lifetimeMs: value });
@@ -35,6 +37,17 @@ test('lifetime boundaries are enforced by the session request, the CLI parser an
   const gate = await createGate(1);
   assert.equal(gate.lifetimeMs, 900_000);
   await gate.close();
+});
+
+test('a gate with no lifetime sets no timer and has no end time', async t => {
+  const original = globalThis.setTimeout, delays = [];
+  globalThis.setTimeout = (callback, delay, ...args) => { delays.push(delay); return original(callback, delay, ...args); };
+  let gate;
+  try { gate = await createGate(1, { lifetimeMs: null }); } finally { globalThis.setTimeout = original; }
+  t.after(() => gate.close());
+  assert.equal(gate.lifetimeMs, null);
+  assert.equal(gate.expiresAtMs, null);
+  assert.deepEqual(delays, [], 'no expiry timer is set');
 });
 
 

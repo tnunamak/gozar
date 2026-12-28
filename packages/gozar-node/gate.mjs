@@ -5,7 +5,9 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
 export function validateLifetimeMs(value) {
-  if (!Number.isInteger(value) || value < 1 || value > 2_147_483_647) throw new Error('lifetimeMs must be an integer in 1..2147483647');
+  // null is a gate with no end time of its own; whoever holds the route ends it.
+  if (value === null) return value;
+  if (!Number.isInteger(value) || value < 1 || value > 2_147_483_647) throw new Error('lifetimeMs must be null or an integer in 1..2147483647');
   return value;
 }
 
@@ -100,9 +102,10 @@ export async function createGate(targetPort, { lifetimeMs = 900_000, onExpire = 
   }
   const port = server.address().port;
   const matches = value => typeof value === 'string' && value.length === nonce.length && timingSafeEqual(Buffer.from(value), Buffer.from(nonce));
-  const expiresAtMs = Date.now() + lifetimeMs;
-  const deadline = setTimeout(() => { open = false; for (const socket of sockets) socket.destroy(); onExpire(); }, lifetimeMs);
-  deadline.unref();
+  const expiresAtMs = lifetimeMs === null ? null : Date.now() + lifetimeMs;
+  const deadline = lifetimeMs === null ? null
+    : setTimeout(() => { open = false; for (const socket of sockets) socket.destroy(); onExpire(); }, lifetimeMs);
+  deadline?.unref();
   return {
     port, lifetimeMs, expiresAtMs, target: `http://127.0.0.1:${port}`,
     get nonceRef() { return nonceRef; }, get verifierRef() { return verifierRef; },
