@@ -39,6 +39,35 @@ for (const provider of manifest.providers) {
     console.error(`${provider.id}: invalid definition ${provider.definition}`);
     process.exit(1);
   }
+  const invalid = [];
+  const validPorts = value => value == null || (Array.isArray(value) &&
+    value.every(port => Number.isInteger(port) && port >= 1 && port <= 65535));
+  if (!['internet', 'tailnet', 'lan', 'this-device', 'unknown'].includes(c.reach)) invalid.push('capabilities.reach');
+  if (!['stable', 'ephemeral', 'unknown'].includes(c.address.stability)) invalid.push('capabilities.address.stability');
+  if (!validPorts(c.address.ports)) invalid.push('capabilities.address.ports');
+  if (typeof c.cost.summary !== 'string' || !c.cost.summary.trim()) invalid.push('capabilities.cost.summary');
+  if (Object.hasOwn(c, "proof")) {
+    if (!isRecord(c.proof)) invalid.push('capabilities.proof');
+    else {
+      if (!['public', 'tailnet', 'lan', 'this-device', 'none'].includes(c.proof.vantage)) invalid.push('capabilities.proof.vantage');
+      if (!Array.isArray(c.proof.checks) || !c.proof.checks.every(check => ['tls', 'nonce', 'sse'].includes(check)))
+        invalid.push('capabilities.proof.checks');
+    }
+  }
+  if (adapter.byUsage != null) {
+    if (!isRecord(adapter.byUsage)) invalid.push('byUsage');
+    else for (const [kind, facts] of Object.entries(adapter.byUsage)) {
+      if (!isRecord(facts)) invalid.push(`byUsage.${kind}`);
+      else {
+        if (!validPorts(facts.ports)) invalid.push(`byUsage.${kind}.ports`);
+        if (Object.hasOwn(facts, 'needs') && typeof facts.needs !== 'string') invalid.push(`byUsage.${kind}.needs`);
+      }
+    }
+  }
+  if (invalid.length) {
+    console.error(`${provider.id ?? adapter.id}: invalid definition field(s): ${invalid.join(', ')}`);
+    process.exit(1);
+  }
   const list = value => (value?.length ? value.join(', ') : 'provider assigns');
   // A usage kind with its own ports or needs (adapter.byUsage) follows the default, after its kind's name.
   const byKind = (field, shown) => Object.entries(adapter.byUsage ?? {}).filter(([, facts]) => Object.hasOwn(facts, field)).map(([kind, facts]) => `${kind}: ${shown(facts[field])}`);

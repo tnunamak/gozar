@@ -9,13 +9,20 @@ export async function observeLive({ origin, vantage, requirements, authorization
   assert.ok(authorization?.nonceRef && authorization.verifierRef && authorization.expiresAtMs > Date.now());
   assert.ok(challenge?.identityPath?.startsWith('/.gozar-') && challenge.streamPath?.startsWith('/.gozar-') && challenge.nonce);
   const startedAt = Date.now();
-  const get = async path => {
+  const get = async (path, stage) => {
     const response = await fetch(origin + path, { redirect: 'error', signal: AbortSignal.timeout(15_000) });
-    assert.equal(response.status, 200); return response;
+    assert.equal(response.status, 200, `gate ${stage} endpoint returned HTTP ${response.status}`); return response;
   };
-  const identity = await (await get(challenge.identityPath)).json();
+  const identityResponse = await get(challenge.identityPath, 'identity');
+  let identity;
+  try { identity = await identityResponse.json(); }
+  catch (cause) {
+    const media = (identityResponse.headers.get('content-type') ?? '').split(';', 1)[0].trim();
+    const type = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(media) ? media : 'unknown content type';
+    throw new Error(`gate identity endpoint returned invalid JSON (${type})`, { cause });
+  }
   assert.equal(identity.nonce, challenge.nonce, 'Gozar gate nonce mismatch');
-  const response = await get(challenge.streamPath);
+  const response = await get(challenge.streamPath, 'stream');
   assert.match(response.headers.get('content-type'), /^text\/event-stream/);
   let buffer = '', bytes = 0; const events = [];
   for await (const chunk of response.body) {

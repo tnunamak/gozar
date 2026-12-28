@@ -52,7 +52,7 @@ export async function probe({ origin, nonce, issuedAt = Date.now(), toolEcho = r
     const response = await request(origin + path, { ...options, redirect: 'error', signal: AbortSignal.timeout(10_000) });
     const names = ['server', 'via', 'date', 'cf-ray', 'x-cache', 'x-served-by', 'x-request-id', 'x-envoy-upstream-service-time', 'content-type'];
     responses.push({ path, status: response.status, headers: Object.fromEntries(names.map(name => [name, response.headers.get(name)]).filter(([, value]) => value !== null)) });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 200, `probe ${path} returned HTTP ${response.status}`);
     return response;
   };
   const identity = await (await get('/identity')).json();

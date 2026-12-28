@@ -14,6 +14,15 @@ const requiredGeneratedMembers=['package.json','gozar_core.js','gozar_core.d.ts'
  .map(name=>generatedPackageDirectory+'/'+name);
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const save=(path,value)=>writeFile(path,JSON.stringify(value,null,2)+'\n',{mode:0o600});
+export async function preservePreparationFailure(error, saveFailure) {
+ try { await saveFailure(); }
+ catch(saveError) {
+  if(error && typeof error==='object' && Object.isExtensible(error)) {
+   try { error.manifestSaveError=saveError; } catch { /* original failure retains priority */ }
+  }
+ }
+ throw error;
+}
 export function parsePackOutput(text){
  let value;
  try{value=JSON.parse(text);}
@@ -208,7 +217,7 @@ const manifest={schemaVersion:2,kind:'gozar-release-handoff',status:'failed',sou
    package:{name:archivePackage.name,version:archivePackage.version},members,
    generatedMembers:members.filter(member=>member.path.startsWith(generatedPackageDirectory+'/'))});
   await save(manifestPath,manifest);return manifest;
- }catch(error){manifest.failure={message:error.message,code:error.code??null,result:error.result??null};await save(manifestPath,manifest);throw error;}
+ }catch(error){manifest.failure={message:error.message,code:error.code??null,result:error.result??null};await preservePreparationFailure(error,()=>save(manifestPath,manifest));}
 }
 function checkConsumer(receipt,manifest,archivePackage){
  const reject=()=>{throw new Error('Unknown, mismatched or incomplete real consumer receipt');};
@@ -275,5 +284,9 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
   const [mode,...argv]=process.argv.slice(2),input=args(argv);
   const result=mode==='prepare'?await prepareReleaseHandoff(input):mode==='finalize'?await finalizeReleaseHandoff(input):(()=>{throw new Error('Choose prepare or finalize');})();
   console.log(JSON.stringify(result,null,2));
- }catch(error){console.error(error.stack??String(error));process.exitCode=1;}
+ }catch(error){
+  console.error(error.stack??String(error));
+  if(error.manifestSaveError)console.error(`Could not save preparation failure report (${error.manifestSaveError.code??'unknown error'})`);
+  process.exitCode=1;
+ }
 }

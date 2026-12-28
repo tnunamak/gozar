@@ -213,6 +213,13 @@ export function completeFixtureLifecycle(lifecycle){
   /^setup,start,proof(?:,proof)*,stop,cleanup$/.test(lifecycle.events.join(','));
 }
 
+export async function createJourneyOutputDirectory(output) {
+ try { await mkdir(output,{mode:0o700}); }
+ catch(error) {
+  if(error.code==='EEXIST')throw Object.assign(new Error(`Output directory already exists: ${output}. Choose a new directory; prior results were not changed.`,{cause:error}),{code:error.code});
+  throw error;
+ }
+}
 export async function runInstalledJourney(input,{run=runProcess}={}){
  const {tarball,sha256,sourceSha,outputDirectory}=input;
  if(typeof tarball!=='string'||!tarball||typeof outputDirectory!=='string'||!outputDirectory||
@@ -228,7 +235,7 @@ export async function runInstalledJourney(input,{run=runProcess}={}){
  for(const name of ['examples/remote-access-screen.mjs','examples/provider-lifecycle-fixture.mjs'])
   if(!members.has(name))throw new Error('Missing installed example '+name);
  const optionalNames=optionalPackageNames(pkg);
- const output=resolve(outputDirectory);await mkdir(output,{mode:0o700});
+ const output=resolve(outputDirectory);await createJourneyOutputDirectory(output);
  const scratch=await mkdtemp(join(tmpdir(),'gzj-'));
  const report={schemaVersion:1,kind:'gozar-installed-consumer',execution:run===runProcess?'real-installed-archive':'injected-process-runner',status:'failed',tarball:source,sha256,sourceSha,sourceShaProvenance:'caller-supplied, not authenticated by archive',scratch,steps:[]};
  const save=()=>writeFile(join(output,'result.json'),JSON.stringify(report,null,2)+'\n',{mode:0o600});
