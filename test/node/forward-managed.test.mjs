@@ -1130,6 +1130,27 @@ test('an app that stops listening behind its address is shown as down, and nothi
   assert.deepEqual(events, ['down', 'back']);
 });
 
+test('gozar status lists an attached address that another program opened, and no longer after it is closed', async t => {
+  const w = await sessionWorld(t);
+  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, way: 'fw-live-session:attached' });
+  w.routes.push(route);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you' || x.status === 'off', 30000)).step));
+  const { address } = await until(route, x => x.status === 'on', 30000);
+  const { handle } = (await openForwardState({ home: w.home, app: 'faravan' }).read()).run;
+  const cli = fileURLToPath(new URL('../../bin/gozar.mjs', import.meta.url));
+  const status = (...flags) => new Promise(resolve => {
+    const child = spawn(process.execPath, [cli, 'status', ...flags], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, GOZAR_HOME: w.home } });
+    let out = ''; child.stdout.on('data', chunk => { out += chunk; }); child.once('close', () => resolve(out));
+  });
+  const [text, json] = await Promise.all([status(), status('--json')]);
+  assert.deepEqual(JSON.parse(json).attachedRoutes.map(item => [item.handle, item.provider, item.origin, item.state, item.cleanup, item.error]),
+    [[handle, 'fw-live-session', address.url, 'usable', 'none', undefined]]);
+  assert.match(text, /Attached addresses/);
+  assert.ok(text.includes(address.url) && text.includes(handle.id) && text.includes('gozar close --handle-file'), text);
+  await route.stop();
+  assert.deepEqual(JSON.parse(await status('--json')).attachedRoutes, []);
+});
+
 // --- Ways: what the app needs, the plan, a chosen way --------------------------------------------------------
 
 /** Catalog rows for several providers; each test lists them by kind, built for the query's target. */

@@ -39,22 +39,25 @@ async function ask(question) {
   try { return (await prompt.question(question)).trim(); } finally { prompt.close(); }
 }
 
-// Every session, service route and durable route in one home. Each entry is a fresh observation.
+// Every session, attached address, service route and durable route in one home. Each entry is a fresh observation.
 async function inventory(home, routeId) {
   const { statusRoutes } = await import('../packages/gozar-node/durable-route.mjs');
   const { routes: durableRoutes, stoppedRoutes } = await statusRoutes({ routeId, home });
   if (routeId !== undefined) return { schemaVersion: 1, durableRoutes, stoppedRoutes };
   const { statusServices } = await import('../packages/gozar-node/service.mjs');
-  const { sessionInventory } = await import('../packages/gozar-node/session-directory.mjs');
-  const sessions = await sessionInventory(home);
+  const { sessionInventory, attachedInventory } = await import('../packages/gozar-node/session-directory.mjs');
+  const [sessions, attachedRoutes] = [await sessionInventory(home), await attachedInventory(home)];
   const serviceRoutes = (await statusServices({ home })).routes.filter(route => route.ownership === 'external-owned');
-  return { schemaVersion: 1, sessions, serviceRoutes, durableRoutes, stoppedRoutes };
+  return { schemaVersion: 1, sessions, attachedRoutes, serviceRoutes, durableRoutes, stoppedRoutes };
 }
 function renderInventory(reply) {
   if (reply.error) return `Routes: unavailable (${reply.error})`;
   const lines = [];
   if (reply.sessions) {
     lines.push('Sessions:', ...(reply.sessions.length ? reply.sessions.map(item => `  port ${item.port}  ${item.state}${item.origin ? '  ' + item.origin : ''}${item.earlierVersion ? '  (recorded by an earlier Gozar version)' : ''}${item.cleanup === 'unconfirmed' ? '  cleanup unconfirmed' : ''}${item.targetCheck ? `  target: ${item.targetCheck}` : ''}${item.error ? `  (${item.error})` : ''}`) : ['  none']));
+    lines.push('Attached addresses (closure has not been confirmed):', ...(reply.attachedRoutes.length ? reply.attachedRoutes.map(item =>
+      `  ${item.handle.id}  provider ${item.provider ?? '(unknown)'}  ${item.state}  ${item.origin ?? '(no address)'}${item.target ? ` -> ${item.target}` : ''}  owner ${item.owner ?? '(unknown)'}` +
+      `${item.cleanup === 'none' ? '' : `  cleanup ${item.cleanup}`}${item.error ? `  (${item.error})` : ''}\n    close: end the program that opened it. If the address stays open, save ${JSON.stringify(item.handle)} in a file and run gozar close --handle-file FILE`) : ['  none']));
     lines.push('Service routes:', ...(reply.serviceRoutes.length ? reply.serviceRoutes.map(item => `  ${item.origin} -> ${item.target}  ${item.verification.status}${item.verification.status === 'verified' && item.verification.failure ? ' (in doubt)' : ''}`) : ['  none']));
   }
   lines.push('Durable routes:', ...(reply.durableRoutes.length ? reply.durableRoutes.map(item =>
@@ -94,7 +97,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (['help', '--help'].includes(options.command)) {
     console.log('Service routes (existing owner-managed ingress):\n  gozar service add --origin URL --target HOST:PORT [--verify-cmd COMMAND] --json\n  gozar service status [--origin URL] --json\n  gozar service remove --origin URL --json\n');
     console.log('Routes by requirement (requests are JSON files; --json prints one envelope, progress goes to stderr):\n  gozar catalog --query-file FILE [--route NAME] --json\n  gozar ensure --query-file FILE [--approval-file FILE] [--reconsent] --json\n  gozar adopt --query-file FILE --approval-file FILE --handover-file FILE --json\n  gozar expose --query-file FILE --approval-file FILE [--wait allocated|verified] --json   (attached: close stdin to end it)\n  gozar configure --query-file FILE --provider-id ID --json   (descriptor prompts; stores credentials)\n  gozar setup ACTION_ID --query-file FILE --provider-id ID --approval-file FILE [--secret-file FILE | --value VALUE | --prompt] --json\n  gozar setup-operation reserve|read|run|cancel --request-file FILE [--secret-file FILE | --browser-handoff] --json\n  gozar preference show|set [--profile-home DIR] [--expected-revision N] [--prefer REF ...]\n  gozar suspend --route ID --json\n  gozar suspend --handle-file FILE --json\n  gozar routes --home DIR [--owner OWNER] --json   (owned recovery records)\n  gozar route-status --handle-file FILE --json\n  gozar close --handle-file FILE --json\n  gozar review-consent --handle-file FILE --json\n  gozar approve-consent --handle-file FILE --approval-file FILE --json\n  gozar watch --handle-file FILE --json   (one event per line)\nApproval and secret files must be private (mode 0600). Exit codes: 0 ok; 2 requirements, setup or unsupported; 3 missing or stale approval, or no such route; 1 other errors.\n');
-    console.log('Gozar\n  gozar demo-server [--port N]\n  gozar status [--port N | --route ID]   (sessions, service routes and durable routes in this home)\n  gozar stop [--port N | --route ID]   (closes the recorded session on a port, or a durable route)\n  gozar allow --route ID [--yes]\n\nA session is opened with `ensure`/`expose --query-file`; every provider runs the same generic session runtime.\n--json returns machine-readable output. --verbose prints full engineering detail.');
+    console.log('Gozar\n  gozar demo-server [--port N]\n  gozar status [--port N | --route ID]   (sessions, attached addresses, service routes and durable routes in this home)\n  gozar stop [--port N | --route ID]   (closes the recorded session on a port, or a durable route)\n  gozar allow --route ID [--yes]\n\nA session is opened with `ensure`/`expose --query-file`; every provider runs the same generic session runtime.\n--json returns machine-readable output. --verbose prints full engineering detail.');
     return;
   }
   const home = defaultHome();
