@@ -2159,6 +2159,9 @@ for (const [label, code, before, start] of [
   ['another program holds the address', 'route_conflict', refusesToOpen('route_conflict')],
   ['the service refuses until somebody does a step', 'setup_required', refusesToOpen('setup_required')],
   ['the saved approval is refused', 'consent_mismatch', refusesToOpen('consent_mismatch')],
+  ['the address is being handed back', 'handing_back', refusesToOpen('handing_back')],
+  ['the service gave another address', 'address_changed', refusesToOpen('address_changed')],
+  ['a fault that Gozar does not know', 'internal_error', refusesToOpen('EACCES')],
 ]) test(`after a restart, a fault that only a person can end is told, not waited for: ${label}`, async t => {
   const { route } = await restarted(t, before, { start });
   const told = await until(route, x => !!x.error, 4000);

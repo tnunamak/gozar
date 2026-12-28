@@ -21,19 +21,19 @@ export const NO_NETWORK = Object.freeze({
   UND_ERR_CONNECT_TIMEOUT: 'name-server',
 });
 
-/** Can a fault with this code pass while nobody does anything? A code that is not listed can't. */
+/**
+ * Can a fault with this code pass while nobody does anything? A code that is not listed can't: `internal_error` is any fault that
+ * Gozar does not know, and `handing_back` and `address_changed` mostly ask for a decision.
+ */
 export const PASSES = Object.freeze({
   provider_unavailable: true,
   verification_failed: true,
   busy: true,
-  internal_error: true,              // a full disk, a file that could not be read
   route_not_found: true,             // the next try opens a new address
-  address_changed: true,
   candidate_stale: true,             // the next try reads the list again, and so for the four below
   configuration_stale: true,
   operation_conflict: true,
   step_changed: true,
-  handing_back: true,
   secret_backend_locked: true,       // it opens when the person signs in to the computer
   secret_backend_unavailable: true,
   requirements_unsatisfied: false,   // unless the approved service could not be read: `error.unread`

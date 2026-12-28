@@ -19,15 +19,17 @@ for (const [reason, when] of Object.entries({ ENETUNREACH: 'always', ENETDOWN: '
     assert.equal(networkFailure(thrown('provider_unavailable', { cause: thrown(reason) })), when === 'always');
   });
 
+// Any fault that Gozar does not know, and two that mostly ask for a decision: they count as not passing.
+const UNLISTED = ['internal_error', 'handing_back', 'address_changed'];
 test('every error code of the contract says whether it can pass by itself', () => {
-  assert.deepEqual(Object.keys(PASSES).sort(), [...frozenErrorCodes].sort());
+  assert.deepEqual([...Object.keys(PASSES), ...UNLISTED].sort(), [...frozenErrorCodes].sort());
 });
-for (const code of ['provider_unavailable', 'verification_failed', 'busy', 'internal_error', 'route_not_found', 'address_changed', 'candidate_stale', 'configuration_stale',
-  'operation_conflict', 'step_changed', 'handing_back', 'secret_backend_locked', 'secret_backend_unavailable'])
+for (const code of ['provider_unavailable', 'verification_failed', 'busy', 'route_not_found', 'candidate_stale', 'configuration_stale',
+  'operation_conflict', 'step_changed', 'secret_backend_locked', 'secret_backend_unavailable'])
   test(`${code} can pass by itself`, () => assert.equal(canPass(thrown(code)), true));
 for (const code of ['requirements_unsatisfied', 'setup_required', 'invalid_input', 'consent_required', 'consent_unknown', 'consent_expired', 'consent_mismatch',
   'preference_conflict', 'route_conflict', 'ambiguous_route', 'unsupported', 'host_policy_denied', 'artifact_integrity_failed', 'configuration_in_use',
-  'configuration_migration_required', 'secret_in_use', 'proof_refresh_unsupported', 'cleanup_debt', 'stopped_by_user'])
+  'configuration_migration_required', 'secret_in_use', 'proof_refresh_unsupported', 'cleanup_debt', 'stopped_by_user', ...UNLISTED])
   test(`${code} needs a person`, () => assert.equal(canPass(thrown(code)), false));
 
 test('any fault without a network can pass, and so can a service that could not be read', () => {
