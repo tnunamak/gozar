@@ -1206,15 +1206,20 @@ export class ManagedRun {
 
   /** A rejected flow settles what it still owns and releases the lease (unless a close owns the settlement). */
   async fail(error, { background = false } = {}) {
-    let failure = normalizeError(error);
+    let failure = normalizeError(error), opened = this.unserved;
     if (this.closing) return failure;
     if (!this.stopped) {
       try {
         const run = this.unserved ? (await this.readRecord())?.run : null;
         // A route this run opened and never served would stay open with nobody to end it.
-        if (run?.handle || run?.operationId) await this.settleOwned('The route that was just opened could not be removed');
+        opened = !!(run?.handle || run?.operationId);
+        if (opened) await this.settleOwned('The route that was just opened could not be removed');
         else await this.releaseSetup();
-      } catch (debt) { failure = normalizeError(debt); }
+      } catch (debt) {
+        failure = normalizeError(debt);
+        // Neither removed nor saved as owed: it may still be open, and that is shown.
+        if (opened && failure.code !== 'cleanup_debt') this.unsavedDebt = true;
+      }
     }
     if (!background || this.stopped) await this.releaseLease();
     return failure;

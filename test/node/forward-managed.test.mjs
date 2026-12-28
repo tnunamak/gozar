@@ -1586,6 +1586,24 @@ for (const [label, lostWrite] of ONE_LOST_WRITE) test(`a first start that ends b
   assert.equal((await until(again, x => ['on', 'needs-you', 'off'].includes(x.status)))?.status, 'on');
 });
 
+test('a first start whose route could not be saved, nor its removal, says that the route may still be open', async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  journalled(s);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  fault.when = next => s.count('expose') === 1 && (fault.hits > 0 || (next.run.phase === 'active' && !!next.run.handle));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const shown = await until(route, x => !!x.error);
+  assert.equal(s.w.routes.size, 1, 'it is still open');
+  assert.deepEqual([shown?.status, shown?.exposure, shown?.cleanup.state], ['cleanup-unconfirmed', 'unknown', 'unconfirmed'], JSON.stringify(shown));
+  // Once it can be saved again, turning it off removes the route.
+  fault.when = () => false;
+  await route.release({ deadlineMs: 1000 }).catch(() => {});
+  assert.equal((await s.engine().settle({ app: 'faravan', intent: 'off' })).status, 'off');
+  assert.equal(s.w.routes.size, 0);
+});
+
 test('a route that is still held on its older proof while the network is missing keeps its address', async t => {
   const s = await scripted(t, { validMs: 2000, options: { pollMs: 20 } });
   const route = s.start();
