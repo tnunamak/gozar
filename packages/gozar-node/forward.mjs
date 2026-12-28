@@ -726,6 +726,7 @@ export class ManagedRun {
     this.failure = null;         // the typed error that ended a start: { code, message }
     this.released = false;       // release(): the app shut down, the intent and the route stay
     this.rebuilding = false;     // one re-establishment at a time, whoever noticed the loss
+    this.resumes = false;        // this start brings back an approved address that an earlier run had
     this.unproven = 0;           // consecutive fresh checks that did not prove the current route
     this.revision = 0;
     this.lastJson = null;
@@ -1156,6 +1157,14 @@ export class ManagedRun {
       this.checkFenced();
       this.turn.resolve(this.resource);
     } catch (error) {
+      if (this.resumes && !this.closing && !this.stopped && normalizeError(error).code !== 'stopped_by_user') {
+        // The app had this address and still wants it: a start that can't bring it back yet is an outage, not an end.
+        const waiting = this.turn;
+        if (networkFailure(error)) this.causeHint = 'network';
+        const rebuilt = this.reestablish();
+        this.turn.promise.then(waiting.resolve, waiting.reject);
+        return rebuilt;
+      }
       const failure = await this.fail(error);
       if (this.managed && !this.closing) { this.failure = publicFailure(failure); this.touch(); }
       this.turn.reject(failure);
@@ -1403,6 +1412,9 @@ export class ManagedRun {
       record = await this.readRecord();
     }
     this.lastOrigin = record?.origin?.url ?? null;
+    // An active route, or an outage that was still being retried: a run that never had its address has neither.
+    const resumes = this.managed && !!record?.approval && !record.approval.endedAt && !STOPPING.has(record.run.phase) &&
+      (record.run.phase === 'active' || !!record.downSince);
     if (!this.routeId && record?.run.handle?.kind === 'durable') this.routeId = record.run.handle.id;
     if (this.adopt && (!record || record.run.phase === 'stopped')) {
       const adopted = await this.adoptRoute(record);
@@ -1458,6 +1470,7 @@ export class ManagedRun {
     // A setup the same run journalled continues where the person left it.
     const seeded = await this.readRecord();
     if (seeded?.run.setup && seeded.journal) await this.resumeSetup(seeded);
+    this.resumes = resumes;
     return this.establish();
   }
 
@@ -2558,6 +2571,7 @@ export class ManagedRun {
         if (this.managed) await this.waitOnline();
         this.forgetMark();
         await this.endRouteLease();
+        await this.releaseSetup();
         await this.settleLost();
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();

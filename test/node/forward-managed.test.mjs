@@ -1857,6 +1857,49 @@ test('fromOtherBoot: a session route recorded in another boot that the library n
   assert.equal(record.cleanup.certainty, 'settled');
 });
 
+test('after the computer restarts with the provider out of reach, an approved session route is retried like a lost one, also by the start after that', async t => {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { bootId: async () => boot } });
+  const expose = s.w.api.expose;
+  let refusing = true, refusals = 0;
+  s.w.api.expose = async request => { if (refusing) { refusals++; throw Object.assign(new Error('no network yet'), { code: 'provider_unavailable' }); } return expose(request); };
+  // A start that never had an address still ends with its error.
+  const never = s.start();
+  await never.answer(answerOf((await until(never, x => x.status === 'needs-you')).step));
+  assert.equal((await until(never, x => x.status === 'off'))?.error?.code, 'provider_unavailable');
+  assert.equal(refusals, 1);
+  await never.release({ deadlineMs: 1000 });
+  refusing = false;
+  const first = s.start();
+  await until(first, x => x.status === 'on');
+  await first.release({ deadlineMs: 1000 });
+
+  boot = 'boot-b';
+  refusing = true;
+  refusals = 0;
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  invariant(second, s.clock);
+  await waitFor(() => refusals >= FAST.attempts + 2 || second.snapshot().status === 'off', 5000);
+  const waiting = second.snapshot();
+  assert.deepEqual([waiting.status, waiting.intent, waiting.down?.retrying, waiting.error?.code ?? null], ['down', 'on', true, null], 'an address that was on is waited for');
+  assert.equal(s.w.routes.size, 0, 'the route of the earlier boot is removed');
+  await second.release({ deadlineMs: 1000 });
+
+  // The computer restarts once more during the outage: the record holds no route now, and the address is still owed.
+  boot = 'boot-c';
+  refusals = 0;
+  const third = s.start();
+  t.after(() => third.stop().catch(() => {}));
+  const seen = invariant(third, s.clock);
+  await waitFor(() => refusals >= FAST.attempts + 2 || third.snapshot().status === 'off', 5000);
+  assert.deepEqual([third.snapshot().status, third.snapshot().down?.retrying], ['down', true]);
+  refusing = false;
+  assert.ok(await until(third, x => x.status === 'on', 5000), 'on once the provider answers');
+  assert.ok(!seen.some(x => x.status === 'needs-you'), 'under the saved approval');
+  assert.equal(s.w.routes.size, 1);
+});
+
 const referenceOwed = request => { throw Object.assign(new Error('Resource removal is confirmed but configuration reference release is unconfirmed'),
   { code: 'cleanup_debt', route: { handle: request.handle, state: 'uncertain', cleanup: { state: 'unconfirmed', nextAction: { id: 'retry-reference-release' } } } }); };
 for (const [label, answer] of [

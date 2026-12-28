@@ -227,7 +227,10 @@ removes the route, confirms removal and opens a replacement under the same appro
 turns `on` only once the replacement is proven.
 
 While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
-until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. When
+until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. The same
+holds for a start that brings back an approved route that was on, or was being retried, when the app or the
+computer ended: until it succeeds the route is `down`, not `off`. A start of a route that was never on
+ends with `error`. When
 the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
 proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
 is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
