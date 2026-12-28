@@ -357,9 +357,9 @@ Who holds the route after `release()` depends on its kind:
 
 - A session route that reaches the app through Gozar's gate is tied to the app by a lease. Its
   controller keeps the route for a grace period of about 20 seconds of awake time after the app's
-  last beat, then removes it by itself, unless `forward.start` takes the lease back first. Only the program
-  run that opened the route can do that, with the same route API: after `release()`, for example. When the program
-  itself restarts, its session route is removed and another one opened under the same approval, so the address may change
+  last beat, then removes it by itself, unless `forward.start` takes the route back first. Only the program
+  run that opened the route can do that, with the same route API: after `release()`, for example. A restarted program can
+  take back the lease, but not prove the route again, so its session route is removed and another one opened under the same approval, so the address may change
   (`change`). [Why, and what taking it back would need](design/session-route-after-restart.md).
 - A lasting route, and an address the person runs themselves, stay until `stop()` or
   `settle({ app, intent: 'off' })`.
