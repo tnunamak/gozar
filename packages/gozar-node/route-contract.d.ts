@@ -907,7 +907,8 @@ export type RouteSnapshot = {
   way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
   step: RouteStep | null;
   progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
-  down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'unknown'; retrying: boolean; words: string };
+  /** 'app-not-listening': the route stands, but nothing listens on the app's own port, so every visitor gets an error. */
+  down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'app-not-listening' | 'unknown'; retrying: boolean; words: string };
   /** 'unconfirmed' with `next` while an earlier route's removal is unconfirmed after its provider withdrew it. */
   cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; next: null | { words: string; retrying: boolean } };
   protection: RouteProtection;

@@ -973,12 +973,12 @@ test('settle with intent off turns off a route the app left on, without starting
 });
 
 /** A real detached session controller with fixture transport effects; optionally a host's acknowledgment. */
-async function sessionWorld(t, { acknowledge = false, lineage, facts = [] } = {}) {
+async function sessionWorld(t, { acknowledge = false, lineage, facts = [], port: given } = {}) {
   // Registered first, so it runs first: a route still running would write into the scratch home being removed.
   const routes = [];
   t.after(async () => { for (const route of routes) await route.stop().catch(() => {}); });
   const home = await scratch(t);
-  const port = await loopbackApp(t);
+  const port = given ?? await loopbackApp(t);
   // Another registry of the same provider: other provider files (so another registry id) and, with other facts, another approval.
   const registryWith = async ({ facts = [] } = {}) => {
     const made = await fakeRegistry({ id: 'fw-live-session', kinds: ['attached', 'session'], reach: 'internet', transport: 'https', protocols: [], facts });
@@ -1093,6 +1093,40 @@ test('an address the relay drops while the provider stays up is down at the firs
   const off = await route.stop();
   assert.equal(off.cleanup.state, 'confirmed');
   assert.equal(w.transports.size, 0);
+});
+
+test('an app that stops listening behind its address is shown as down, and nothing is removed: the same address is back when it listens again', async t => {
+  let app;
+  const listen = port => new Promise(resolve => { app = http.createServer((req, res) => res.end('fixture-app')); app.listen(port, '127.0.0.1', resolve); });
+  const leave = () => new Promise(resolve => { app.closeAllConnections(); app.close(resolve); });
+  await listen(0);
+  t.after(() => app.listening && leave());
+  const w = await sessionWorld(t, { port: app.address().port });
+  let checked = 0;
+  const api = { ...w.api, routeStatus: async request => { const view = await w.api.routeStatus(request); if (view.verification?.status === 'verified') checked++; return view; } };
+  const route = createForward(api, { home: w.home, pollMs: 200 }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  invariant(route, { get at() { return Date.now(); } });
+  const events = [];
+  for (const type of ['down', 'back', 'change']) route.on(type, () => events.push(type));
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'off', 30000);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  assert.ok(on, 'published');
+  await leave();
+  checked = 0;
+  const down = await until(route, x => x.status === 'down', 3000);
+  assert.ok(down, `still ${route.snapshot().status} while every visitor gets an error`);
+  assert.deepEqual([down.down.cause, down.down.retrying, down.exposure, down.error], ['app-not-listening', true, 'published', null]);
+  // The address itself stays proven through the gate, past the first proof's validity.
+  assert.ok(await waitFor(() => checked >= 2, 30000), 'the address is still checked');
+  const later = route.snapshot();
+  assert.deepEqual([later.status, later.down.since, later.address], ['down', down.down.since, null], 'a check of the address does not turn it on');
+  assert.equal(w.transports.size, 1, 'nothing is removed or opened');
+  await listen(w.port);
+  const back = await until(route, x => x.status === 'on', 5000);
+  assert.equal(back?.address.url, on.address.url, 'the same address');
+  assert.deepEqual(events, ['down', 'back']);
 });
 
 // --- Ways: what the app needs, the plan, a chosen way --------------------------------------------------------

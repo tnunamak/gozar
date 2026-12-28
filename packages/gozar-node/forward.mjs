@@ -100,6 +100,7 @@ const DONE_ELSEWHERE = new Set(['open-url', 'instructions']);
 const LOOK_AGAIN_MS = 2000;
 const GONE = Symbol('the step went on without an answer');
 const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
+const APP_NOT_LISTENING = 'Not reachable right now: the app behind this address is not listening on its port. The address stays; it works again as soon as the app listens there.';
 const NOT_CONNECTED = 'Not reachable right now: the service that carries this address is not connected on this computer. Start it and check that you are signed in; Gozar then brings the address back.';
 const OTHER_ACCOUNT = `Not reachable right now: the service that carries this address is signed in to another account on this computer. Switch back to the account that the address was made with; Gozar then brings the address back. ${OTHER_ACCOUNT_LAST_RESORT}`;
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
@@ -133,6 +134,8 @@ const STOPPING = new Set(['stopping', 'stopped']);
 const keepStop = (phase, next) => STOPPING.has(phase) ? phase : next;
 /** A run stopped with every removal confirmed and no setup operation left: it owes nothing. */
 const settledStop = content => content.run.phase === 'stopped' && content.cleanup.certainty === 'settled' && !content.run.setup;
+/** Does this way reach the app through Gozar's gate? A durable route and an address the person runs themselves do not. */
+const throughGate = (kind, candidate) => kind !== 'durable' && candidate.ownership !== 'external-owned';
 const handleKey = handle => JSON.stringify([handle.kind, handle.id]);
 
 function deferred() {
@@ -723,6 +726,7 @@ export class ManagedRun {
     this.failure = null;         // the typed error that ended a start: { code, message }
     this.released = false;       // release(): the app shut down, the intent and the route stay
     this.rebuilding = false;     // one re-establishment at a time, whoever noticed the loss
+    this.targetGone = null;      // since when nothing listens on the app's own port, while the route itself stands
     this.resumes = false;        // this start brings back an approved address that an earlier run had
     this.unproven = 0;           // consecutive fresh checks that did not prove the current route
     this.revision = 0;
@@ -2020,7 +2024,7 @@ export class ManagedRun {
         disclosureRevision: identity.disclosureRevision } };
     // A managed route through Gozar's gate gets a fresh ingress mark per allocation, and its session is tied to this app's
     // lease. A durable route and an address the person runs themselves reach the app without the gate: no mark, no lease.
-    const gated = this.managed && kind !== 'durable' && candidate.ownership !== 'external-owned';
+    const gated = this.managed && throughGate(kind, candidate);
     const mark = gated ? randomBytes(32).toString('base64url') : null;
     if (mark) request.ingress = { mark };
     if (gated) request.ownerLease = true;
@@ -2108,7 +2112,7 @@ export class ManagedRun {
       if (this.closing) await this.endRouteLease();
     }
     await this.registerMark(view, mark);
-    this.pub = { kind, provider: this.providerFacts(candidate), words: wayWords(candidate), reach: candidate.properties?.reach ?? null };
+    this.pub = { kind, provider: this.providerFacts(candidate), words: wayWords(candidate), reach: candidate.properties?.reach ?? null, gated: throughGate(kind, candidate) };
     if (this.closing) return;
     this.unproven = 0;
     const outage = this.downSince ?? this.record?.downSince ?? null;
@@ -2210,8 +2214,9 @@ export class ManagedRun {
     if (!this.replayed[type]) {
       this.replayed[type] = true;
       if (type === 'change') { for (const event of this.changes.splice(0)) this.deliver(listener, event); }
-      if (type === 'down' && this.downSince) this.deliver(listener, { downSince: this.downSince });
-      if (type === 'back' && !this.downSince && this.backEvent) this.deliver(listener, this.backEvent);
+      const downSince = this.downSince ?? this.targetGone;
+      if (type === 'down' && downSince) this.deliver(listener, { downSince });
+      if (type === 'back' && !downSince && this.backEvent) this.deliver(listener, this.backEvent);
       if (type === 'action' && this.pending) this.deliver(listener, this.pending);
       if (type === 'halted' && this.halted) this.deliver(listener, this.halted);
     }
@@ -2247,11 +2252,18 @@ export class ManagedRun {
    * from proof alone: 'on' exactly when `address` is non-null, which needs a verified proof inside its
    * validity for a public HTTPS address (currentAddress). No input from the app sets it.
    */
+  /** The address its own proof stands for now, whether or not the app behind it listens. */
+  provenAddress(at = this.at()) {
+    return currentAddress(this.proof, { url: this.currentUrl, providerReach: this.pub?.reach ?? null,
+      canChange: this.pub ? this.pub.provider.address.stability !== 'stable' : true, needs: this.needs }, at);
+  }
+
   snapshot() {
     const at = this.at(), record = this.record;
     const fenced = this.stopped || (this.closing && !this.released);
-    const address = fenced ? null : currentAddress(this.proof, { url: this.currentUrl, providerReach: this.pub?.reach ?? null,
-      canChange: this.pub ? this.pub.provider.address.stability !== 'stable' : true, needs: this.needs }, at);
+    const address = fenced || this.targetGone ? null : this.provenAddress(at);
+    // The cause that came first is shown, as for any outage.
+    const targetGone = this.targetGone && !(this.downSince && this.downSince < this.targetGone) ? this.targetGone : null;
     const debt = record?.cleanup?.certainty === 'unconfirmed' || this.unsavedDebt;
     const status = address ? 'on'
       : debt ? 'cleanup-unconfirmed'
@@ -2271,8 +2283,8 @@ export class ManagedRun {
         words: this.pub.words, provider: this.pub.provider } : null,
       step: fenced ? null : this.step,
       progress: stage ? { stage, words: STAGE_WORDS[stage] } : null,
-      down: status === 'down' ? { since: this.downSince ?? this.halted?.downSince ?? this.proof?.validUntil ?? null, cause: this.downCause ?? 'unknown',
-        retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : this.waitWords ?? 'Not reachable right now. Gozar keeps trying.' } : null,
+      down: status === 'down' ? { since: targetGone ?? this.downSince ?? this.halted?.downSince ?? this.proof?.validUntil ?? null, cause: targetGone ? 'app-not-listening' : this.downCause ?? 'unknown',
+        retrying: !this.halted, words: this.halted ? 'Not reachable. Gozar stopped retrying; turn it off and on again.' : targetGone ? APP_NOT_LISTENING : this.waitWords ?? 'Not reachable right now. Gozar keeps trying.' } : null,
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
           words: this.removalWords ?? 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
@@ -2384,14 +2396,16 @@ export class ManagedRun {
     const { signal } = controller;
     const clock = awakeClock({ now: () => this.at(), monotonicNow: () => this.monotonicNow(), tickMs: this.pollMs, jumpMs: CLOCK_JUMP_MS });
     let interfaces = this.interfacesKey();
-    while (!signal.aborted && !this.closing && !this.stopped && this.handle === handle) {
+    const live = () => !signal.aborted && !this.closing && !this.stopped && this.handle === handle;
+    while (live()) {
+      if (this.pub?.gated) await this.checkTarget(live);
       await new Promise(resolve => {
         const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
         const timer = setTimeout(done, this.pollMs);
         timer.unref?.();
         signal.addEventListener('abort', done, { once: true });
       });
-      if (signal.aborted || this.closing || this.stopped || this.handle !== handle) return;
+      if (!live()) return;
       const jumped = clock.sample().resumed, nowInterfaces = this.interfacesKey();
       const moved = interfaces !== null && nowInterfaces !== null && nowInterfaces !== interfaces;
       if (nowInterfaces !== null) interfaces = nowInterfaces;
@@ -2498,7 +2512,7 @@ export class ManagedRun {
         const until = offeredUntil(this.proof);
         if (this.downSince || this.currentUrl !== verified ||
             (Number.isFinite(until) && until <= this.at()) ||
-            (this.managed && !this.snapshot().address)) {
+            (this.managed && !this.provenAddress())) {
           await this.markDown('provider');
           // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
           return offeredUntil(proofOf(view)) > this.at() ? 'doubt' : 'ok';
@@ -2541,11 +2555,27 @@ export class ManagedRun {
       if (!this.replayed.change) this.changes.push(event);
       this.emit('change', event);
     }
-    if (outage) {
-      const event = { downSince: outage, at };
-      this.backEvent = event;
-      this.emit('back', event);
-    }
+    if (outage && !this.targetGone) this.sayBack(outage, at);
+  }
+
+  sayBack(downSince, at) {
+    const event = { downSince, at };
+    this.backEvent = event;
+    this.emit('back', event);
+  }
+
+  /**
+   * Gozar's gate answers the check of the address itself, so a proof does not say that the app behind it listens. A refused
+   * connection on the app's port is shown as down. Only shown: the proof is kept, and the route is neither counted nor removed.
+   */
+  async checkTarget(live) {
+    const listening = await portListening(Number(this.target.slice(this.target.lastIndexOf(':') + 1)));
+    if (!live() || listening === !this.targetGone) return;
+    const since = this.targetGone, at = this.iso();
+    this.targetGone = listening ? null : at;
+    this.touch();
+    if (this.downSince) return;  // an outage of the route itself is already told, and its end is told once the route is back
+    if (listening) this.sayBack(since, at); else this.emit('down', { downSince: at });
   }
 
   /** The route is not provably published: withdraw the url at once, persist the outage, then notify. */
@@ -2558,7 +2588,7 @@ export class ManagedRun {
     if (this.proof) this.setProof(null); else this.touch();
     if (!fresh) return;
     await this.save(content => ({ ...content, downSince: at }));
-    this.emit('down', { downSince: at });
+    if (!this.targetGone) this.emit('down', { downSince: at });
   }
 
   // --- Re-establishment: confirmed old cleanup, then a fresh scoped operation, bounded -------------

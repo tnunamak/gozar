@@ -226,6 +226,12 @@ observation doesn't rewrite the first cause. After two failed proof checks Gozar
 removes the route, confirms removal and opens a replacement under the same approval. It
 turns `on` only once the replacement is proven.
 
+The check of a session route ends at Gozar's own gate, so it does not say whether the app behind it still
+listens. Gozar therefore also looks every 5 seconds whether something accepts a connection on the app's port. While
+the port refuses, visitors get an error 502 and the route is `down` with `down.cause: 'app-not-listening'`. Gozar only shows
+this: it keeps the route, removes and opens nothing, and the same address is `on` again when the app listens
+on that port again. Another program that takes the port is not noticed.
+
 While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
 until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. The same
 holds for a start that brings back an approved route that was on, or was being retried, when the app or the
