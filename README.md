@@ -2,9 +2,18 @@
 
 Give a local service an HTTPS address a remote client can reach, or a private route on your tailnet or LAN. Gozar supports Tailscale Funnel and Serve, localhost.run, tunnl.gg, ngrok HTTPS, Cloudflare named tunnels, your own HTTPS proxy, and a selected LAN interface.
 
-It runs on Linux and macOS with Node.js 22.13 or newer. Gozar adds no sign-in: anyone who can open the address reaches your service, so keep your app's own access control on.
+It runs on Linux and macOS with Node.js 22.13 or newer (it includes npm); check with `node --version`. Gozar adds no sign-in: anyone who can open the address reaches your service, so keep your app's own access control on.
 
 ## Use it from an app
+
+The library install below is for an app staying on the 0.7 compatibility line.
+To follow this page with release 0.9.2 (including the route example), install
+`npm install @tnunamak/gozar@0.9.2` in your project instead.
+The one-off `npx` commands below already select 0.9.2; they do not need a project install. See [which versions to accept](#which-versions-to-accept).
+
+Want to look around without an account or a public address? After installing
+0.9.2 locally, run `node node_modules/@tnunamak/gozar/examples/remote-access-screen.mjs --fakes`.
+It uses invented provider data and never creates a real route.
 
 ```sh
 npm install @tnunamak/gozar@^0.7.0
@@ -13,7 +22,8 @@ npm install @tnunamak/gozar@^0.7.0
 `forward.start` returns the route at once. A person must approve the route; a
 restart can reuse an existing approval only while what they approved still
 matches. In a script or dev tool, you are that person. The example uses a fresh
-app name and won't open a route unless you say yes.
+app name at each run, so it does not show a restart. It won't open a route unless
+you say yes.
 
 Mount `createServiceVerifier()` before your application routes when you use a
 durable Tailscale Funnel or Serve route, or your own HTTPS address (session or
@@ -21,8 +31,8 @@ durable). Gozar-owned session and attached routes prove through Gozar's own gate
 and don't need it. The default selection can choose a durable route, so this
 example mounts it.
 
-Save this as `quick-start.mjs` and run it in an interactive terminal. It serves
-only a greeting and answers approval steps; the longer example below also
+Save this as `quick-start.mjs` and run `node quick-start.mjs` in an interactive terminal.
+It serves only a greeting and answers approval steps; the longer example below also
 handles choices and ordinary values.
 
 ```js

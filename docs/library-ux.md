@@ -10,7 +10,11 @@ gate, so it doesn't need the app verifier. Mount it when leaving the choice to t
 `forward.start` policy, which can choose a durable route. Neither proof adds authentication
 to your app. See [service routes](service-routes.md) for the verifier contract.
 
-The installed-package tests import and run these consumer lines unchanged:
+The installed-package tests import and run these consumer lines unchanged.
+`port` is your app's loopback port; `ui` and the `publishSignedAddress`,
+`showOffline`, `showOnline` and `showRecoveryFailure` callbacks are supplied by
+your app, not by Gozar. See the [quick start](../README.md#use-it-from-an-app) for
+an example with a runnable script:
 
 ```js
 import * as gozar from '@tnunamak/gozar';
