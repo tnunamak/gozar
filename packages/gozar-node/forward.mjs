@@ -2528,7 +2528,9 @@ export class ManagedRun {
         if (this.downSince || this.currentUrl !== verified ||
             (Number.isFinite(until) && until <= this.at()) ||
             (this.managed && !this.provenAddress())) {
-          await this.markDown('provider');
+          const network = this.managed && networkMissing(view.verification.failure);
+          await this.markDown(network ? 'network' : 'provider');
+          if (network) return 'doubt';
           // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
           return offeredUntil(proofOf(view)) > this.at() ? 'doubt' : 'ok';
         }

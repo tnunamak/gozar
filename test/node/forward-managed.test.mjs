@@ -1586,6 +1586,24 @@ for (const [label, lostWrite] of ONE_LOST_WRITE) test(`a first start that ends b
   assert.equal((await until(again, x => ['on', 'needs-you', 'off'].includes(x.status)))?.status, 'on');
 });
 
+test('a route that is still held on its older proof while the network is missing keeps its address', async t => {
+  const s = await scripted(t, { validMs: 2000, options: { pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const [id] = s.w.routes.keys(), held = await s.w.api.routeStatus({ handle: { kind: 'session', id, generation: 1 } });
+  // The first check says that the address did not answer; the next ones that the network is missing. The older proof has ended.
+  let first = true;
+  s.w.statusScript = () => first ? (first = false, { ...held, state: 'unverified', published: null, verification: { status: 'unverified',
+    failure: { step: 'connect', request: 'identity', reason: 'TIMEOUT', elapsedMs: 0, limit: null } } }) : ({ ...held, verification: { ...held.verification, validUntil: new Date(0).toISOString(),
+    failure: { step: 'name-server', request: null, reason: 'EAI_AGAIN', elapsedMs: 0, limit: null } } });
+  const checks = s.count('routeStatus'), down = await until(route, x => x.status === 'down', 15000);
+  assert.ok(down, 'down');
+  await waitFor(() => s.count('routeStatus') >= checks + 8 || s.count('closeRoute'), 15000);
+  assert.deepEqual([route.snapshot().status, s.count('closeRoute'), s.count('expose')], ['down', 0, 1]);
+});
+
 test('after the computer sleeps the earlier proof is dropped and the route is proven again at once', async t => {
   const mono = { at: 0 };
   const s = await scripted(t, { validMs: 60_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
