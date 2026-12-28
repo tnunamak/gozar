@@ -2173,6 +2173,27 @@ for (const [label, answer] of [
   assert.deepEqual([s.count('expose'), s.w.routes.size], [2, 1]);
 });
 
+test('after a restart, an address that somebody ended is not opened without asking, also when that could not be saved before', async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const [lost] = s.w.routes.keys();
+  // As the library does: its record of the removed address goes on saying who ended it.
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); s.w.routes.delete(request.handle.id);
+    return { cleanup: { state: 'confirmed' }, handle: request.handle, ...(request.handle.id === lost ? { reason: 'ended-outside' } : {}) }; };
+  fault.when = next => !!next.approval?.endedAt;
+  s.w.routes.delete(lost);
+  await waitFor(() => fault.hits >= 2, 15000);
+  await first.release({ deadlineMs: 1000 });
+  fault.when = () => false;
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const asked = await until(second, x => ['needs-you', 'on', 'off'].includes(x.status), 5000);
+  assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 1], JSON.stringify(second.snapshot()));
+});
+
 for (const [label, lostWrite] of ONE_LOST_WRITE) test(`await forward(): one failed write of ${label} after a lost address was replaced leaves no second route`, async t => {
   const { fault, openState } = faultyState();
   const s = await scripted(t, { validMs: 4000, options: { openState }, reconnect: { ...FAST, attempts: 4 } });

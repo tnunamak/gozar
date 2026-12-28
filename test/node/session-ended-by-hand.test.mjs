@@ -62,7 +62,7 @@ test('tailscale-private: a private address that somebody closed gives no reason,
 });
 
 /** The fixture host proves only addresses that it acknowledged; here the app is `forward`, which asks for each new one. */
-async function forwarded(t, { beforeCheck, inCheck, inStart, before } = {}) {
+async function forwarded(t, { beforeCheck, inCheck, inStart, before, options = {} } = {}) {
   let looked = false;
   const w = await providerWorld(t, 'tailscale-funnel', { before: before && ((effect, input) => before(w, effect, input)),
     hold: async () => { if (!looked) { looked = true; await inCheck?.(w); } }, acknowledge: async request => {
@@ -70,7 +70,7 @@ async function forwarded(t, { beforeCheck, inCheck, inStart, before } = {}) {
     w.host.approvesChallengeAuthority = () => true;
     return { acknowledged: true, origin: request.origin, handle: { id: request.handle.id, generation: request.handle.generation }, attemptId: request.attemptId };
   } });
-  const start = () => createForward(w.api, { home: w.home, reconnect: { attempts: 5, baseMs: 20, capMs: 100 } })
+  const start = () => createForward(w.api, { home: w.home, reconnect: { attempts: 5, baseMs: 20, capMs: 100 }, ...options })
     .start({ app: 'faravan', port: Number(w.target.split(':')[1]), owner: w.owner, way: 'tailscale-funnel:session', policy: { lifetime: 'session' } });
   const route = start();
   t.after(() => route.stop().catch(() => {}));
@@ -90,7 +90,7 @@ async function forwarded(t, { beforeCheck, inCheck, inStart, before } = {}) {
   if (beforeCheck || inCheck || inStart || before) return { w, route, opened, state };
   await until(() => route.snapshot().status === 'on', 'the address is on');
   assert.equal(opened(), 1);
-  return { w, route, opened, state };
+  return { w, route, opened, state, start };
 }
 
 test('forward asks before it opens a public address again that somebody closed with Tailscale\'s own command', async t => {
@@ -102,6 +102,24 @@ test('forward asks before it opens a public address again that somebody closed w
   await route.answer(answerOf(asked.step));
   await until(() => route.snapshot().status === 'on', 'on again after the answer');
   assert.equal(opened(), 2);
+});
+
+test('forward still asks when it could not save who closed the address, and the app then starts again', async t => {
+  // A state store that cannot save the end of the approval, like a full disk.
+  let full = true, refused = 0;
+  const openState = scope => { const real = openForwardState(scope); return { ...real, commit: async (next, options) => {
+    if (full && next.approval?.endedAt) { refused++; throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }
+    return real.commit(next, options);
+  } }; };
+  const { w, route, opened, start } = await forwarded(t, { options: { openState } });
+  await command(w, 'funnel', 'reset');
+  await until(() => refused >= 2, 'the end of the approval could not be saved');
+  await route.release({ deadlineMs: 5000 });
+  full = false;
+  const again = start();
+  t.after(() => again.stop().catch(() => {}));
+  const asked = await until(() => { const now = again.snapshot(); return ['needs-you', 'on', 'off'].includes(now.status) && now; }, 'the question');
+  assert.deepEqual([asked.status, asked.step?.reason, opened()], ['needs-you', 'approval-ended', 1], JSON.stringify(asked));
 });
 
 test('forward opens the address again by itself after a crash of Tailscale', async t => {
