@@ -66,7 +66,7 @@ import { actedOnFacts, approvedAction } from './setup-approval.mjs';
 import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_LAST_RESORT, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
-import { networkFailure, networkMissing } from './faults.mjs';
+import { canPass, networkFailure, networkMissing } from './faults.mjs';
 import { proofAdvice } from './proof-failure.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
@@ -1166,8 +1166,9 @@ export class ManagedRun {
       this.checkFenced();
       this.turn.resolve(this.resource);
     } catch (error) {
-      if (this.resumes && !this.closing && !this.stopped && normalizeError(error).code !== 'stopped_by_user') {
+      if (this.resumes && !this.closing && !this.stopped && canPass(normalizeError(error))) {
         // The app had this address and still wants it: a start that can't bring it back yet is an outage, not an end.
+        // A fault that only a person can end is told, as at a first start.
         const waiting = this.turn;
         if (networkFailure(error) || networkMissing(error.route?.verification?.failure)) this.causeHint = 'network';
         const rebuilt = this.reestablish();
@@ -1563,10 +1564,13 @@ export class ManagedRun {
   async establish() {
     for (let step = 0; step < STEP_BUDGET; step++) {
       this.checkFenced();
+      this.refusal = null;
       const selection = await this.observe();
       if (selection.outcome === 'requirements_unsatisfied') {
         const error = gozarError('requirements_unsatisfied', selection.message, null);
         error.unmet = selection.unmet;
+        // The approved service could not be read just now, so nothing says yet that it can't be used.
+        if (selection.unread.includes(this.record?.approval?.provider)) error.unread = true;
         throw error;
       }
       if (selection.outcome === 'action') { if (await this.setupSteps(selection) === GONE) step--; continue; }
@@ -1574,7 +1578,7 @@ export class ManagedRun {
       if (published) return published;
       // The world moved under a held decision or the grant was not current: observe again.
     }
-    throw gozarError('provider_unavailable', `The managed forward for app ${this.app} did not settle within ${STEP_BUDGET} observed steps`);
+    throw this.refusal ?? gozarError('provider_unavailable', `The managed forward for app ${this.app} did not settle within ${STEP_BUDGET} observed steps`);
   }
 
   /** The current observation: catalog the policy's kinds, then the one selection over typed envelopes. */
@@ -2057,7 +2061,8 @@ export class ManagedRun {
       const normalized = normalizeError(error);
       if (normalized.code === 'verification_failed') normalized.message += ' ' + proofAdvice(normalized.route?.verification?.failure);
       if (CONSENT_REFUSALS.includes(normalized.code)) {
-        // The current SDK authority refused the grant before any effect: observe and ask again.
+        // The current SDK authority refused the grant before any effect: observe and ask again. A refusal that stays is told.
+        this.refusal = normalized;
         await this.save(content => content.run.operationId === operationId && !content.run.handle
           ? { ...content, run: { ...content.run, operationId: null } } : null);
         return null;
@@ -2627,10 +2632,12 @@ export class ManagedRun {
         };
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
+          let settled = false;
           try {
             // A fault while the lost route is removed is retried like one while its replacement is opened. A try that failed
             // after it opened a route leaves that one to settle in the same way.
             await settle();
+            settled = true;
             const found = await this.establish();
             this.checkFenced();
             await this.adoptPublication(found);
@@ -2639,8 +2646,9 @@ export class ManagedRun {
             return;
           } catch (error) {
             const normalized = normalizeError(error);
-            // A managed route the app still wants is retried until it is back; only the person's own stop ends it.
-            const exhausted = this.managed ? normalized.code === 'stopped_by_user' : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
+            // A managed route the app still wants is retried until it is back. Only the person's own stop ends it, or a fault that
+            // only a person can end; the removal of the lost route is retried whatever its fault.
+            const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (settled && !canPass(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
             if (this.closing || exhausted) throw normalized;
             // A failed attempt settles its own setup operation before the next one, which asks again when this fails.
             try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed) throw owed; }
@@ -2648,7 +2656,10 @@ export class ManagedRun {
           }
         }
       } catch (error) {
-        const failure = await this.fail(error, { background: true });
+        // Told as at a first start, which also leaves the app free to start again.
+        const told = this.managed && !this.closing && normalizeError(error).code !== 'stopped_by_user';
+        const failure = await this.fail(error, { background: !told });
+        if (told && !this.closing) this.failure = publicFailure(failure);
         this.halted = { code: failure.code, downSince: this.downSince, retrying: false };
         this.emit('halted', this.halted);
         this.touch();

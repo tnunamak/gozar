@@ -2076,6 +2076,65 @@ test('after the computer restarts with the provider out of reach, an approved se
   assert.equal(s.w.routes.size, 1);
 });
 
+/** An approved address that was on, then a restart of the computer: `before` changes the world in between. */
+async function restarted(t, before, { options = {}, start = {} } = {}) {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { ...options, bootId: async () => boot } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  await first.release({ deadlineMs: 1000 });
+  boot = 'boot-b';
+  await before(s);
+  const route = s.start(start);
+  t.after(() => route.stop().catch(() => {}));
+  return { s, route };
+}
+const refusesToOpen = code => s => { s.w.api.expose = async request => { s.w.calls.push(['expose', request]); throw Object.assign(new Error('fixture refusal'), { code }); }; };
+
+for (const [label, code, before, start] of [
+  ['no way gives what the app needs now', 'requirements_unsatisfied', () => {}, { needs: { reach: 'tailnet' } }],
+  ['another program holds the address', 'route_conflict', refusesToOpen('route_conflict')],
+  ['the service refuses until somebody does a step', 'setup_required', refusesToOpen('setup_required')],
+  ['the saved approval is refused', 'consent_mismatch', refusesToOpen('consent_mismatch')],
+]) test(`after a restart, a fault that only a person can end is told, not waited for: ${label}`, async t => {
+  const { route } = await restarted(t, before, { start });
+  const told = await until(route, x => !!x.error, 4000);
+  assert.deepEqual([told?.status, told?.intent, told?.error?.code], ['off', 'on', code], JSON.stringify(route.snapshot()));
+});
+
+test('while a lost address is replaced, a fault that only a person can end is told too, and the next start tries again', async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  const halted = [];
+  route.on('halted', event => halted.push(event));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const expose = s.w.api.expose;
+  refusesToOpen('route_conflict')(s);
+  s.w.routes.clear();
+  const told = await until(route, x => !!x.error, 12000);
+  assert.deepEqual([told?.status, told?.intent, told?.error?.code, halted.map(x => x.code)], ['off', 'on', 'route_conflict', ['route_conflict']], JSON.stringify(route.snapshot()));
+  s.w.api.expose = expose;
+  const again = s.start();
+  t.after(() => again.stop().catch(() => {}));
+  assert.equal((await until(again, x => ['on', 'needs-you', 'off'].includes(x.status)))?.status, 'on', JSON.stringify(again.snapshot()));
+});
+
+test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
+  let unread = true;
+  const { s, route } = await restarted(t, s => {
+    const listed = s.w.api.catalogRoutes;
+    s.w.api.catalogRoutes = async query => { const { candidates } = await listed(query);
+      return { candidates: unread ? candidates.map(row => ({ ...row, eligible: false, candidateToken: null, setup: { state: 'unknown', actions: [] } })) : candidates }; };
+  });
+  await waitFor(() => s.count('catalogRoutes') > 12 || route.snapshot().error, 5000);
+  assert.deepEqual([route.snapshot().status, route.snapshot().down?.retrying, route.snapshot().error], ['down', true, null]);
+  unread = false;
+  assert.ok(await until(route, x => x.status === 'on', 5000), JSON.stringify(route.snapshot()));
+});
+
 for (const [label, lostWrite] of ONE_LOST_WRITE) test(`await forward(): one failed write of ${label} after a lost address was replaced leaves no second route`, async t => {
   const { fault, openState } = faultyState();
   const s = await scripted(t, { validMs: 4000, options: { openState }, reconnect: { ...FAST, attempts: 4 } });

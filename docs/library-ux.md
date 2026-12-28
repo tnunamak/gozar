@@ -236,6 +236,13 @@ While the app wants the route (its intent is on), Gozar does not give up: a lost
 until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. The same
 holds for a start that brings back an approved route that was on, or was being retried, when the app or the
 computer ended: until it succeeds the route is `down`, not `off`. A start of a route that was never on ends with `error`.
+
+Gozar waits only for a fault that can pass by itself. One that needs a person ends the wait: the route is `off` with
+`error`, as at a first start, and the approval stays for the next `forward.start`. Examples are an approved service
+that can no longer give what the app needs (`requirements_unsatisfied`), a service that needs a sign-in
+(`setup_required`), another program that holds the address (`route_conflict`) and a refused approval
+(`consent_mismatch`).
+
 When the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
 proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
 is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
