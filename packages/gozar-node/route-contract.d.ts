@@ -337,7 +337,7 @@ export type GozarErrorCode =
   | 'provider_unavailable' | 'cleanup_debt' | 'unsupported' | 'ambiguous_route' | 'busy' | 'internal_error'
   | 'configuration_stale'|'configuration_in_use'|'secret_in_use'|'secret_backend_locked'|'secret_backend_unavailable'
   | 'host_policy_denied'|'artifact_integrity_failed'|'configuration_migration_required'|'proof_refresh_unsupported'|'operation_conflict'|'step_changed';
-// 'busy': a lock is held; retry after a pause. 'internal_error': an unexpected Gozar fault.
+// 'busy': a lock is held, or the helper process of an earlier session on the same port is still ending; retry after a pause. 'internal_error': an unexpected Gozar fault.
 
 export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; message: string; nextAction: Action | null } };
 

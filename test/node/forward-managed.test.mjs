@@ -19,6 +19,7 @@ import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { stopController } from '../../packages/gozar-node/controller-start.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
 import { acquireProcessLock } from '../../packages/gozar-node/process-lock.mjs';
+import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { createForward, exposureOf, ManagedRun, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
 import { createGozar } from '../../packages/gozar-node/api.mjs';
 import { consentReview } from '../../packages/gozar-node/consent-facts.mjs';
@@ -1432,6 +1433,49 @@ test('an address the relay drops whose removal cannot be confirmed blocks a new 
   assert.ok(!seen.some(x => x.status === 'on' && x.address.url === on.address.url && x.revision > down.revision));
   t.diagnostic(`down ${Date.parse(down.down.since) - droppedAt} ms after the drop; on again ${backAt - settledAt} ms after the earlier route could be removed`);
   await route.stop();
+});
+
+/** The first close leaves the helper process of the removed session alive for `ms`, as on a slow computer. Its place is taken by a process of this test. */
+function slowToEnd(t, w, ms) {
+  const control = join(w.home, `port-${w.port}`, 'control.json');
+  let once = false;
+  return { ...w.api, closeRoute: async request => {
+    const saved = JSON.parse(await readFile(control, 'utf8')), closed = await w.api.closeRoute(request);
+    if (once || closed.cleanup?.state !== 'confirmed') return closed;
+    once = true;
+    assert.ok(await waitFor(async () => await processIdentity(saved.pid) !== saved.startIdentity, 10_000), 'the real one has ended');
+    const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${ms})`], { stdio: 'ignore' });
+    t.after(() => { child.kill('SIGKILL'); });
+    await writeFile(control, JSON.stringify({ ...saved, pid: child.pid, startIdentity: await processIdentity(child.pid) }), { mode: 0o600 });
+    return closed;
+  } };
+}
+
+// Longer than one open waits for it, and shorter.
+for (const ms of [14_000, 2_000]) test(`a lost address is replaced although the helper process of the earlier one needs ${ms / 1000} s more to end`, async t => {
+  const w = await sessionWorld(t);
+  const route = createForward(slowToEnd(t, w, ms), { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 30000)).step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  w.dropped.add(new URL(on.address.url).origin);
+  assert.ok(await until(route, x => x.status === 'down', 30000), 'down');
+  const next = await until(route, x => x.status === 'off' || x.status === 'on' && x.address.url !== on.address.url, 60000);
+  assert.deepEqual([next?.status, next?.error ?? null], ['on', null], JSON.stringify(route.snapshot()));
+});
+
+test('an address turned off and on again at once opens, although the helper process of the earlier one is still ending', async t => {
+  const w = await sessionWorld(t);
+  const gozar = createForward(slowToEnd(t, w, 2_000), { home: w.home });
+  const first = gozar.start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(first);
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you', 30000)).step));
+  await until(first, x => x.status === 'on', 30000);
+  await first.stop();
+  const again = gozar.start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(again);
+  const next = await until(again, x => ['on', 'off', 'needs-you'].includes(x.status), 30000);
+  assert.deepEqual([next?.status, next?.error ?? null], ['on', null], JSON.stringify(again.snapshot()));
 });
 
 test('a real removal that is confirmed but could not be saved is confirmed again, and then the route comes back', async t => {
