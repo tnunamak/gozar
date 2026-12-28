@@ -9,7 +9,7 @@ const root=fileURLToPath(new URL('../../',import.meta.url));
 const {fakeRegistry}=await import(pathToFileURL(join(root,'packages/gozar-node/testing.mjs')));
 const {processIdentity}=await import(pathToFileURL(join(root,'packages/gozar-node/process-identity.mjs')));
 const {stopController}=await import(pathToFileURL(join(root,'packages/gozar-node/controller-start.mjs')));
-test('SIGKILL embedding host and lose its controller; fresh host closes retained directory then starts/stops the same port',{timeout:30000,skip:!['linux','darwin'].includes(process.platform)},async t=>{
+test('SIGKILL embedding host and lose its controller; fresh host closes retained directory then starts/stops the same port',{timeout:150000,skip:!['linux','darwin'].includes(process.platform)},async t=>{
  await mkdir(join(homedir(),'.tmp'),{recursive:true,mode:0o700});
  const home=await mkdtemp(join(homedir(),'.tmp','app54-'));
  const registry=await fakeRegistry({id:'fresh-host-recovery',dir:join(home,'registry'),kinds:['attached','session'],reach:'this-device',transport:'tcp',proofProtocol:'echo'});
@@ -23,7 +23,7 @@ test('SIGKILL embedding host and lose its controller; fresh host closes retained
  const launch=source=>{
   const child=spawn(process.execPath,['--input-type=module','--eval',source],{cwd:root,stdio:['ignore','pipe','pipe']});let stderr='',output='';
   child.stderr.on('data',b=>stderr+=String(b));const exited=new Promise(resolve=>child.once('close',(code,signal)=>resolve({code,signal,stderr})));
-  const line=new Promise((resolve,reject)=>{const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('fixture host output deadline: '+stderr));},10000);child.once('error',error=>{clearTimeout(timer);reject(error);});child.stdout.on('data',b=>{output+=String(b);if(output.includes('\n')){clearTimeout(timer);try{resolve(JSON.parse(output.split('\n')[0]));}catch(error){reject(error);}}});child.once('exit',code=>{clearTimeout(timer);if(!output.includes('\n'))reject(new Error('fixture host exited '+code+': '+stderr));});});
+  const line=new Promise((resolve,reject)=>{const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('fixture host output deadline: '+stderr));},60000);child.once('error',error=>{clearTimeout(timer);reject(error);});child.stdout.on('data',b=>{output+=String(b);if(output.includes('\n')){clearTimeout(timer);try{resolve(JSON.parse(output.split('\n')[0]));}catch(error){reject(error);}}});child.once('exit',code=>{clearTimeout(timer);if(!output.includes('\n'))reject(new Error('fixture host exited '+code+': '+stderr));});});
   children.push({child,exited});return {child,exited,line};
  };
  let old;

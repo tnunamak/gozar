@@ -21,6 +21,16 @@ export async function fixture(t, recipes, options = {}) {
   t.after(async () => { await driver.closeLocal(); });
   return { directory, journal, adapter, driver };
 }
+// Waits for the state a test checks, instead of a time in which a busy computer may not get there. The limit is only
+// there against a hang; `what` says what did not come.
+export async function until(read, what, { limitMs = 60_000 } = {}) {
+  for (const end = performance.now() + limitMs;;) {
+    const value = await read();
+    if (value) return value;
+    if (performance.now() >= end) throw new Error(`Waited ${limitMs} ms in vain for ${typeof what === 'function' ? what() : what}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
 export function effect(recipe, operation = 'detect', id = 'test:1:1', extra = {}) {
   const { parser, ...fields } = recipe;
   return { ...fields, id, sessionId: 'test', generation: 1, operation, adapterId: 'fake', resourceId: null, ...extra };

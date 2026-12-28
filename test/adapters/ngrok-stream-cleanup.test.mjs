@@ -11,7 +11,7 @@ test('failed stream startup preserves the exact cleanup receipt if proof close f
     try {
       const result = execFileSync(process.execPath, [
         '--experimental-test-module-mocks', '--test', '--test-reporter=tap', fileURLToPath(import.meta.url),
-      ], { encoding: 'utf8', env, timeout: 5000 });
+      ], { encoding: 'utf8', env, timeout: 60_000 });
       assert.match(result, /^# pass 1$/m);
     } catch (error) {
       if (error.stdout) assert.fail(error.stdout);

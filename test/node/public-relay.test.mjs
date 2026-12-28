@@ -99,10 +99,14 @@ test('a name lookup that is answered in time, or fails at once, is not asked twi
 });
 
 test('a name server that answers neither connection ends at the request limit',async t=>{
-  const calls=network(t,()=>null),started=Date.now();
+  const calls=network(t,()=>null),timers=[],real=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(run,ms,...rest)=>{timers.push(ms);return real(run,ms,...rest);});
   await assert.rejects(resolvePublicOrigin('https://service.example',{timeoutMs:900}),{proofReason:'TIMEOUT',limit:{name:'request',ms:900}});
-  assert.ok(Date.now()-started<1300,'the second connection adds no time');
   assert.equal(lookups(calls).length,4);
+  // Both questions are asked again after 500 ms, so about 400 are left for them. A timer can end a moment early.
+  assert.equal(timers.filter(ms=>ms>500&&ms<=900).length,2,'the first two connections: '+timers);
+  assert.ok(timers.every(ms=>ms<=900),'nothing waits past the limit: '+timers);
+  assert.ok(timers.slice(-2).every(ms=>ms<=410),'the second connections add no time: '+timers);
 });
 
 test('an unusable answer on one connection does not end the other, and counts when nothing better comes',async t=>{

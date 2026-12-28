@@ -9,7 +9,7 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { Journal, processIdentity } from '../../packages/gozar-node/journal.mjs';
 import { EffectDriver } from '../../packages/gozar-node/driver.mjs';
-import { fixture, effect, persist } from './helpers.mjs';
+import { fixture, effect, persist, until } from './helpers.mjs';
 
 for (const failOwnership of [false, true]) test('owned child close is retained while its journal ownership write is held' + (failOwnership ? ' and rejects' : ''), async t => {
   const { driver } = await fixture(t, {});
@@ -79,7 +79,7 @@ test('legacy opaque replay IDs fail closed at their bounded capacity', async t =
 });
 
 const program = process.execPath;
-const spawnRecipe = { kind: 'spawn', program, args: ['-e', 'process.stdout.write("ok")'], timeoutMs: 1000, maxOutputBytes: 100 };
+const spawnRecipe = { kind: 'spawn', program, args: ['-e', 'process.stdout.write("ok")'], timeoutMs: 20_000, maxOutputBytes: 100 };
 
 test('direct argv runs and completion preserves exact protocol identity', async t => {
   const { driver } = await fixture(t, { detect: spawnRecipe });
@@ -465,13 +465,12 @@ test('LAN bind needs exact interface and explicit firewall prerequisite', async 
 });
 
 test('opt-in process observer captures later bounded transient output without journal persistence', async t => {
-  const recipe={kind:'spawn',program:process.execPath,args:['-e','console.log("initial-output");setTimeout(()=>console.log("later-output"),100);setInterval(()=>{},1000)'],longRunning:true,collectMs:20,timeoutMs:1000,maxOutputBytes:1000};
+  const recipe={kind:'spawn',program:process.execPath,args:['-e','console.log("initial-output");setTimeout(()=>console.log("later-output"),100);setInterval(()=>{},1000)'],longRunning:true,collectMs:20,timeoutMs:20_000,maxOutputBytes:1000};
   const {driver,journal}=await fixture(t,{create:recipe});driver.observeProcessOutput=true;
   await persist(driver);
   const result=await driver.execute(effect(recipe,'create'));
   assert.equal(result.ok,true);
-  await new Promise(resolve=>setTimeout(resolve,150));
-  const events=driver.readProcessOutput();
+  const events=await until(()=>{const seen=driver.readProcessOutput();return seen.some(event=>event.output.includes('later-output'))&&seen;},'the later line of the process');
   assert.ok(events.some(event=>event.output.includes('initial-output')));
   assert.ok(events.some(event=>event.output.includes('later-output')));
   assert.ok(events.every(event=>event.resourceId===result.result.resourceId&&Number.isSafeInteger(event.observedAtMs)));
