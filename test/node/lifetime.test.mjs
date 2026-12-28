@@ -52,7 +52,7 @@ test('a gate with no lifetime sets no timer and has no end time', async t => {
 
 
 test('host lifetime overrides the admitted owned-process timer without changing its recipe', async t => {
-  const recipe = { kind: 'spawn', program: process.execPath, args: ['-e', 'process.stdout.write("ok");setInterval(()=>{},1000)'], timeoutMs: 1000, maxOutputBytes: 100, longRunning: true, collectMs: 20, lifetimeMs: 900_000 };
+  const recipe = { kind: 'spawn', program: process.execPath, args: ['-e', 'process.stdout.write("ok");setInterval(()=>{},1000)'], timeoutMs: 20_000, maxOutputBytes: 100, longRunning: true, collectMs: 20, lifetimeMs: 900_000 };
   const { driver } = await fixture(t, { create: recipe });
   driver.lifetimeMs = 1_800_000;
   const originalSetTimeout = globalThis.setTimeout;

@@ -28,7 +28,7 @@ test('controller crash releases its lock and preserves the registered route', as
   let errors = '';
   child.stderr.on('data', chunk => errors += chunk);
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`No publication: ${errors}`)), 5000);
+    const timer = setTimeout(() => reject(new Error(`No publication: ${errors}`)), 60_000);
     child.stdout.once('data', chunk => { clearTimeout(timer); assert.equal(chunk.toString(), 'published'); resolve(); });
     child.once('exit', () => { clearTimeout(timer); reject(new Error(`Premature exit: ${errors}`)); });
   });

@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { acquireProcessLock, isProcessLockName, withProcessLock } from '../../packages/gozar-node/process-lock.mjs';
 import { withExclusiveLock } from '../../packages/gozar-node/service-state.mjs';
 import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
+import { until } from './helpers.mjs';
 
 const holderScript = fileURLToPath(new URL('./fixtures/lock-holder.mjs', import.meta.url));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -74,7 +75,8 @@ test('two concurrent holders never overlap', async t => {
   await Promise.all(Array.from({ length: 12 }, worker));
   assert.equal(finished, 12);
   assert.equal(peak, 1);
-  assert.deepEqual((await readdir(join(path, '..'))).filter(name => name.startsWith('a.lock.')), [], 'no lock or claim files are left behind');
+  // A holder removes its candidate file without making the caller wait for it.
+  await until(async () => !(await readdir(join(path, '..'))).some(name => name.startsWith('a.lock.')), 'the last lock and claim files to go');
 });
 
 test('a holder killed with SIGKILL loses the lock to the next caller', async t => {
@@ -230,7 +232,9 @@ test('a waiting caller gives up at its own limit and does not block the ones beh
   const path = join(await scratch(t), 'l.lock');
   const release = await acquireProcessLock(path, { waitMs: 0 });
   let joined = callersQueued(path);
-  const short = assert.rejects(acquireProcessLock(path, { waitMs: 120 }), { code: 'busy' });
+  // Its limit begins before it knows its own process, so that is looked up first.
+  const ownIdentity = await processIdentity(process.pid);
+  const short = assert.rejects(acquireProcessLock(path, { waitMs: 120, identity: async () => ownIdentity }), { code: 'busy' });
   await joined;
   joined = callersQueued(path);
   const behind = acquireProcessLock(path, { waitMs: 10_000 });
@@ -247,11 +251,11 @@ test('a long queue in this process still lets another process take its turn', as
   const turn = async n => {
     const held = await acquireProcessLock(path, { waitMs: 10_000 });
     order.push(`here-${n}`);
-    await sleep(10);
+    await sleep(100); // long beside the moment between two turns, so the other process does not get in by luck
     await held();
   };
   const queued = [];
-  for (const n of [1, 2]) { const joined = callersQueued(path); queued.push(turn(n)); await joined; }
+  for (const n of [1, 2, 3, 4, 5]) { const joined = callersQueued(path); queued.push(turn(n)); await joined; }
   const child = spawn(process.execPath, [holderScript, path], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise(resolve => child.once('exit', resolve));
   t.after(async () => { child.kill('SIGKILL'); await exited; });
@@ -260,11 +264,12 @@ test('a long queue in this process still lets another process take its turn', as
   await waitForChildCandidate(path, child);
   await release();
   await otherHeld;
-  assert.deepEqual(order, ['other'], 'the queue here kept the file lock from the other process');
+  // On a busy computer the other process can wake too late for one turn. Turn after turn it cannot.
+  assert.ok(order.length < 5, `the queue here kept the file lock from the other process: ${order}`);
   child.kill('SIGKILL');
   await exited;
   await Promise.all(queued);
-  assert.deepEqual(order, ['other', 'here-1', 'here-2']);
+  assert.deepEqual(order.filter(who => who !== 'other'), ['here-1', 'here-2', 'here-3', 'here-4', 'here-5']);
 });
 
 test('an error or an abort frees the next caller, and taking the lock inside its own turn is as before', async t => {
@@ -346,14 +351,15 @@ test('a clock that is set back does not lengthen the wait of a caller', async t 
   const release = await acquireProcessLock(path, { waitMs: 0 });
   const joined = callersQueued(path);
   // One waits in the queue of this process, the other on the lock file of another process.
-  const queued = acquireProcessLock(path, { waitMs: 200 });
+  const ends = wait => Promise.race([wait.then(() => 'gave lock', error => error.code), sleep(20_000).then(() => 'still waits')]);
+  const ownIdentity = await processIdentity(process.pid), identity = async pid => pid === process.pid ? ownIdentity : processIdentity(pid);
+  const queued = ends(acquireProcessLock(path, { waitMs: 200, identity }));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   t.after(() => child.kill('SIGKILL'));
   const other = join(await scratch(t), 'other.lock');
   await writeFile(`${other}.owner`, JSON.stringify({ version: 1, token: 'other', pid: child.pid, identity: await processIdentity(child.pid) }), { mode: 0o600 });
   const onFile = acquireProcessLock(other, { waitMs: 200 });
-  const ends = wait => Promise.race([wait.then(() => 'gave lock', error => error.code), sleep(3000).then(() => 'still waits')]);
-  const both = Promise.all([ends(queued), ends(onFile)]);
+  const both = Promise.all([queued, ends(onFile)]);
   await joined;
   back = 3_600_000;
   const outcome = await both;

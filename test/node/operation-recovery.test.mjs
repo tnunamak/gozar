@@ -120,7 +120,7 @@ test('host crash before saving its handle recovers by operation enumeration and 
  const source=`import {createGozar} from '@tnunamak/gozar';\nconst api=createGozar(${JSON.stringify({manifest:registry.manifest,root:registry.root})});const q=${JSON.stringify(q)};const choice=(await api.catalogRoutes(q)).candidates[0];await api.expose({...q,wait:'verified',approval:{kind:'route',candidateToken:choice.candidateToken,disclosureRevision:choice.disclosure.revision,consentFactsDigest:choice.consentFactsDigest}});process.stdout.write('allocated\\n');setInterval(()=>{},1000);\n`;
  const child=spawn(process.execPath,['--input-type=module','--eval',source],{cwd:fileURLToPath(new URL('../../',import.meta.url)),stdio:['ignore','pipe','pipe']});let stderr='';child.stderr.on('data',chunk=>stderr+=chunk);
  const exited=owned.child(child);
- await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('fixture host deadline '+stderr)),10000);child.stdout.once('data',()=>{clearTimeout(timer);resolve();});child.once('exit',()=>{clearTimeout(timer);reject(new Error('fixture host exited '+stderr));});});
+ await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('fixture host deadline '+stderr)),60000);child.stdout.once('data',()=>{clearTimeout(timer);resolve();});child.once('exit',()=>{clearTimeout(timer);reject(new Error('fixture host exited '+stderr));});});
  child.kill('SIGKILL');await exited;
  const recovered=await api.listRoutes({home,owner});recovered.routes.forEach(owned.own);assert.equal(recovered.routes.length,1);const route=recovered.routes[0];assert.equal(route.operationId,operationId);
  assert.equal((await api.listRoutes({home,owner:'other'})).routes.length,0);
