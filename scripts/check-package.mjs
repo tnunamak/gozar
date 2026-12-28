@@ -34,6 +34,14 @@ async function inventory(directory) {
   return nested.flat();
 }
 
+export function assertNpmPackSucceeded(packed) {
+  if (packed.status === 0) return;
+  if (packed.error?.code === 'ETIMEDOUT') throw new Error('npm pack timed out');
+  if (packed.error) throw new Error(`npm pack could not start (${packed.error.code ?? 'unknown error'})`);
+  if (packed.signal) throw new Error(`npm pack was stopped by ${packed.signal}`);
+  throw new Error(`npm pack failed (exit ${packed.status}): ${packed.stderr ?? ''}`);
+}
+
 async function checkPackage() {
   const { loadCore } = await import('../packages/gozar-node/core.mjs');
   // Pack must fail before it can produce an archive with missing generated artifacts.
@@ -49,7 +57,7 @@ async function checkPackage() {
   
   const root = fileURLToPath(new URL('../', import.meta.url));
   const packed = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8', timeout: 60_000 });
-  if (packed.status !== 0) throw new Error(`npm pack failed: ${packed.stderr}`);
+  assertNpmPackSucceeded(packed);
   const output = JSON.parse(packed.stdout);
   const files = new Set((Array.isArray(output) ? output[0] : Object.values(output)[0]).files.map(file => file.path));
   const manifest = JSON.parse(await readFile(new URL('../adapters/manifest.json', import.meta.url), 'utf8'));

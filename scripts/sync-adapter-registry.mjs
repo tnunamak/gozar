@@ -107,6 +107,31 @@ async function sync() {
       hardProblems.push(`${provider.id}: wrapped adapter lacks a valid capabilities address`);
       continue;
     }
+    const validPorts = value => Array.isArray(value) && value.length > 0 &&
+      value.every(port => Number.isInteger(port) && port >= 1 && port <= 65535);
+    const invalid = [];
+    if (Object.hasOwn(wrapped, 'ownership') && !['owned', 'external-owned'].includes(wrapped.ownership))
+      invalid.push('ownership');
+    if (Object.hasOwn(wrapped, 'validation')) {
+      const validation = wrapped.validation;
+      if (!isRecord(validation)) invalid.push('validation');
+      else {
+        if (Object.hasOwn(validation, 'vantage') && !VANTAGES.includes(validation.vantage)) invalid.push('validation.vantage');
+        for (const key of Object.keys(validation)) {
+          if (!['vantage', 'tls', 'instanceNonce', 'sse', 'publish'].includes(key) ||
+              (key !== 'vantage' && validation[key] !== true && (typeof validation[key] !== 'string' || !validation[key].trim())))
+            invalid.push(`validation.${key}`);
+        }
+      }
+    }
+    if (wrapped.bindings?.port && Object.hasOwn(wrapped.bindings.port, 'candidates') &&
+        !validPorts(wrapped.bindings.port.candidates)) invalid.push('bindings.port.candidates');
+    if (wrapped.durableRecipe && Object.hasOwn(wrapped.durableRecipe, 'candidatePorts') &&
+        !validPorts(wrapped.durableRecipe.candidatePorts)) invalid.push('durableRecipe.candidatePorts');
+    if (invalid.length) {
+      hardProblems.push(`${provider.id}: invalid wrapped plan field(s): ${invalid.join(', ')}`);
+      continue;
+    }
     const ports = derivePorts(wrapped), proof = deriveProof(wrapped, capabilities.transport), ownership = deriveOwnership(wrapped);
     const durablePorts = deriveDurablePorts(wrapped);
     if (JSON.stringify(capabilities.address.ports) === JSON.stringify(ports) && JSON.stringify(capabilities.proof) === JSON.stringify(proof) && data.adapter.ownership === ownership &&
