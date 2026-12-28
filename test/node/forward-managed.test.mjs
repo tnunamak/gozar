@@ -2165,23 +2165,19 @@ for (const [label, code, before, start] of [
   assert.deepEqual([told?.status, told?.intent, told?.error?.code], ['off', 'on', code], JSON.stringify(route.snapshot()));
 });
 
-test('while a lost address is replaced, a fault that only a person can end is told too, and the next start tries again', async t => {
+for (const code of ['route_conflict', 'setup_required', 'EACCES']) test(`while a lost address is replaced, no fault ends the retrying, and the address is back by itself: ${code}`, async t => {
   const s = await scripted(t);
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
-  const halted = [];
-  route.on('halted', event => halted.push(event));
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   await until(route, x => x.status === 'on');
   const expose = s.w.api.expose;
-  refusesToOpen('route_conflict')(s);
+  refusesToOpen(code)(s);
   s.w.routes.clear();
-  const told = await until(route, x => !!x.error, 12000);
-  assert.deepEqual([told?.status, told?.intent, told?.error?.code, halted.map(x => x.code)], ['off', 'on', 'route_conflict', ['route_conflict']], JSON.stringify(route.snapshot()));
+  await waitFor(() => s.count('expose') >= FAST.attempts + 2 || route.snapshot().error, 12000);
+  assert.deepEqual([route.snapshot().status, route.snapshot().down?.retrying, route.snapshot().error], ['down', true, null]);
   s.w.api.expose = expose;
-  const again = s.start();
-  t.after(() => again.stop().catch(() => {}));
-  assert.equal((await until(again, x => ['on', 'needs-you', 'off'].includes(x.status)))?.status, 'on', JSON.stringify(again.snapshot()));
+  assert.equal((await until(route, x => ['on', 'needs-you', 'off'].includes(x.status), 5000))?.status, 'on', JSON.stringify(route.snapshot()));
 });
 
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {

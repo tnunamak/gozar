@@ -238,8 +238,9 @@ holds for a start that brings back an approved route that was on, or was being r
 computer ended: until it succeeds the route is `down`, not `off`. The removal of the earlier route is retried in the
 same way while it gets no answer. A start of a route that was never on ends with `error`.
 
-Gozar waits only for a fault that can pass by itself. One that needs a person ends the wait: the route is `off` with
-`error`, as at a first start, and the approval stays for the next `forward.start`. Examples are an approved service
+Such a start waits only for a fault that can pass by itself. Any other ends the wait: the route is `off` with
+`error`, as at a first start, and the approval stays for the next `forward.start`. Once the route has been on in this
+process, no fault ends the retrying. Examples are an approved service
 that can no longer give what the app needs (`requirements_unsatisfied`), a service that needs a sign-in
 (`setup_required`), another program that holds the address (`route_conflict`) and a refused approval
 (`consent_mismatch`).

@@ -2157,7 +2157,7 @@ export class ManagedRun {
       this.setProof(proofOf(view));
       await this.observeVerified(view.published, { force: true });
     }
-    this.unserved = false;
+    this.unserved = this.resumes = false;
     this.startWatch();
   }
 
@@ -2646,12 +2646,10 @@ export class ManagedRun {
         };
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
-          let settled = false;
           try {
             // A fault while the lost route is removed is retried like one while its replacement is opened. A try that failed
             // after it opened a route leaves that one to settle in the same way.
             await settle();
-            settled = true;
             const found = await this.establish();
             this.checkFenced();
             await this.adoptPublication(found);
@@ -2660,9 +2658,9 @@ export class ManagedRun {
             return;
           } catch (error) {
             const normalized = normalizeError(error);
-            // A managed route the app still wants is retried until it is back. Only the person's own stop ends it, or a fault that
-            // only a person can end; the removal of the lost route is retried whatever its fault.
-            const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (settled && !canPass(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
+            // A managed route the app still wants is retried until it is back; only the person's own stop ends it. A start that has
+            // not brought the route back yet is told a fault that does not pass by itself, as a first start is.
+            const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (this.resumes && !canPass(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
             if (this.closing || exhausted) throw normalized;
             // A failed attempt settles its own setup operation before the next one, which asks again when this fails.
             try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed) throw owed; }
