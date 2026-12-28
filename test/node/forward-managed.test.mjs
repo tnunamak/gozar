@@ -2311,6 +2311,31 @@ test('a lasting address that somebody ended opens again after one answer', async
   assert.deepEqual(openings, ['open', 'ended-outside', 'open'], 'the first try finds who ended it, and the one after the answer opens it');
 });
 
+for (const [label, code, breakIt] of [
+  ['opening the new one needs a step', 'setup_required', refusesToOpen('setup_required')],
+  ['another program holds the new one', 'route_conflict', refusesToOpen('route_conflict')],
+  ['a helper process does not end', 'busy', refusesToOpen('busy')],
+  ['the earlier one is not removed', 'cleanup_debt', s => { s.w.api.closeRoute = fails('cleanup_debt'); }],
+]) test(`an address that is down says what the person can do, while Gozar keeps trying: ${label}`, async t => {
+  const s = await scripted(t);
+  const route = await turnedOn(t, s);
+  const { expose, closeRoute } = s.w.api;
+  breakIt(s);
+  s.w.routes.clear();
+  const down = await until(route, x => /fixture (refusal|fault)/.test(x.down?.words), 12000);
+  assert.ok(down, `${code}: ${JSON.stringify(route.snapshot())}`);
+  assert.match(down.down.words, /Gozar keeps trying/);
+  assert.deepEqual([down.down.retrying, down.error], [true, null]);
+  // A later fault that passes by itself takes the words away, and so does the address that is back.
+  Object.assign(s.w.api, { closeRoute });
+  refusesToOpen('provider_unavailable')(s);
+  assert.ok(await until(route, x => x.down?.words === 'Not reachable right now. Gozar keeps trying.', 5000), JSON.stringify(route.snapshot()));
+  s.w.api.expose = expose;
+  assert.equal((await until(route, x => x.status === 'on', 5000))?.status, 'on', JSON.stringify(route.snapshot()));
+  s.clock.at += 3_600_001;
+  assert.equal(route.snapshot().down?.words, 'Not reachable right now. Gozar keeps trying.');
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {

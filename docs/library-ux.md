@@ -240,7 +240,8 @@ same way while it gets no answer. A start of a route that was never on ends with
 
 Such a start waits only for a fault that can pass by itself. Any other ends the wait: the route is `off` with
 `error`, as at a first start, and the approval stays for the next `forward.start`. Once the route has been on in this
-process, no fault ends the retrying. Examples are an approved service
+process, no fault ends the retrying. `down.words` then says what is wrong when only a person can end it, or when a helper
+process does not end; show them. Examples are an approved service
 that can no longer give what the app needs (`requirements_unsatisfied`), a service that needs a sign-in
 (`setup_required`), another program that holds the address (`route_conflict`) and a refused approval
 (`consent_mismatch`).

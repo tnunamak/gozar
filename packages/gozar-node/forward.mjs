@@ -104,6 +104,12 @@ const SETUP_DONE = new Set(['complete', 'cancelled', 'expired', 'denied']);
 const APP_NOT_LISTENING = 'Not reachable right now: the app behind this address is not listening on its port. The address stays; it works again as soon as the app listens there.';
 const NOT_CONNECTED = 'Not reachable right now: the service that carries this address is not connected on this computer. Start it and check that you are signed in; Gozar then brings the address back.';
 const OTHER_ACCOUNT = `Not reachable right now: the service that carries this address is signed in to another account on this computer. Switch back to the account that the address was made with; Gozar then brings the address back. ${OTHER_ACCOUNT_LAST_RESORT}`;
+/**
+ * What an address that is down says of a fault that only a person can end, or null. A helper process that is `busy` try after
+ * try is one too: it does not end by itself.
+ */
+const personWords = (fault, attempt = 0) => !fault || (canPass(fault) && !(fault.code === 'busy' && attempt >= 2)) ? null
+  : `Not reachable right now: ${fault.message.replace(/[.\s]+$/, '')}. Gozar keeps trying.`;
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.
@@ -1058,12 +1064,12 @@ export class ManagedRun {
       } catch (error) {
         const normalized = normalizeError(error);
         // The library's own answer that cleanup is owed: it stays owed, whatever else is known about the route.
-        if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' }, refused: true };
+        if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' }, refused: true, fault: normalized };
         // A missing or unreadable record is never confirmed cleanup: the debt path retains the handle.
         // A lasting route's provider that is stopped or signed out (`setup_required`) removed nothing either: its rule may still stand.
         if (['route_not_found', 'provider_unavailable', 'busy', 'route_conflict'].includes(normalized.code) ||
             (handle.kind === 'durable' && normalized.code === 'setup_required'))
-          return { cleanup: { state: 'unconfirmed' }, unknownRoute: normalized.code === 'route_not_found', refused: normalized.code === 'route_not_found' || !canPass(normalized) };
+          return { cleanup: { state: 'unconfirmed' }, unknownRoute: normalized.code === 'route_not_found', refused: normalized.code === 'route_not_found' || !canPass(normalized), fault: normalized };
         throw normalized;
       }
     })());
@@ -2665,6 +2671,7 @@ export class ManagedRun {
             await settle();
             const found = await this.establish();
             this.checkFenced();
+            this.waitWords = null;
             await this.adoptPublication(found);
             this.checkFenced();
             this.turn.resolve(this.resource);
@@ -2675,6 +2682,8 @@ export class ManagedRun {
             // not brought the route back yet is told a fault that does not pass by itself, as a first start is.
             const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (this.resumes && !canPass(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
             if (this.closing || exhausted) throw normalized;
+            this.waitWords = personWords(normalized, attempt);
+            this.touch();
             // A failed attempt settles its own setup operation before the next one, which asks again when this fails.
             try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed || owed.code === 'cleanup_debt') throw owed; }
             await this.nap(this.backoff(Math.min(attempt, 30)));
@@ -2713,6 +2722,7 @@ export class ManagedRun {
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           const removed = await this.removeRoute(handle);
+          this.waitWords = personWords(removed?.fault);
           if (!await this.removalOwed(removed, record)) break;
           if (this.managed ? this.resumes && removed.refused : attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
           if (!this.removing) this.removing = true;
