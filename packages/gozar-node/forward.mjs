@@ -814,6 +814,15 @@ export class ManagedRun {
     return confirmed ? null : this.debtError(debt, message);
   }
 
+  /**
+   * What a removal without confirmation throws. Debt ends the run. But while Gozar brings back an address that the app had, a
+   * removal that only got no answer (`refused` is not set) can still go through: the record keeps the exact route, and the next
+   * try removes it before it opens another one.
+   */
+  async removalError(message, removed) {
+    return this.managed && (this.resumes || this.rebuilding) && !removed?.refused ? gozarError('provider_unavailable', message) : this.persistDebt(message);
+  }
+
   debtError(record, message) {
     return gozarError('cleanup_debt', `${message}. Retry close on the managed resource, or call forward again for this app; `
       + `Gozar retries the removal with the retained handle of run ${record.run.id} (generation ${record.run.generation}).`,
@@ -1046,12 +1055,12 @@ export class ManagedRun {
       } catch (error) {
         const normalized = normalizeError(error);
         // The library's own answer that cleanup is owed: it stays owed, whatever else is known about the route.
-        if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' } };
+        if (normalized.code === 'cleanup_debt') return { ...normalized.route, cleanup: { ...normalized.route?.cleanup, state: 'unconfirmed' }, refused: true };
         // A missing or unreadable record is never confirmed cleanup: the debt path retains the handle.
         // A lasting route's provider that is stopped or signed out (`setup_required`) removed nothing either: its rule may still stand.
         if (['route_not_found', 'provider_unavailable', 'busy', 'route_conflict'].includes(normalized.code) ||
             (handle.kind === 'durable' && normalized.code === 'setup_required'))
-          return { cleanup: { state: 'unconfirmed' }, unknownRoute: normalized.code === 'route_not_found' };
+          return { cleanup: { state: 'unconfirmed' }, unknownRoute: normalized.code === 'route_not_found', refused: normalized.code === 'route_not_found' || !canPass(normalized) };
         throw normalized;
       }
     })());
@@ -1419,6 +1428,10 @@ export class ManagedRun {
   async startup() {
     let record = await this.readRecord();
     if (record) this.runIdentity = { id: record.run.id, generation: record.run.generation };
+    // An active route, or an outage that was still being retried: a run that never had its address has neither. Known before
+    // anything is asked of a provider, so that whatever fails below is an outage of an address that the app had.
+    this.resumes = this.managed && !!record?.approval && !record.approval.endedAt && !STOPPING.has(record.run.phase) &&
+      (record.run.phase === 'active' || !!record.downSince);
     if (record) record = await this.reconcile(record);
     // A stop cut short (the app died while stopping) is finished before anything starts.
     if (record?.run.phase === 'stopping') {
@@ -1427,9 +1440,6 @@ export class ManagedRun {
       record = await this.readRecord();
     }
     this.lastOrigin = record?.origin?.url ?? null;
-    // An active route, or an outage that was still being retried: a run that never had its address has neither.
-    const resumes = this.managed && !!record?.approval && !record.approval.endedAt && !STOPPING.has(record.run.phase) &&
-      (record.run.phase === 'active' || !!record.downSince);
     if (!this.routeId && record?.run.handle?.kind === 'durable') this.routeId = record.run.handle.id;
     if (this.adopt && (!record || record.run.phase === 'stopped')) {
       const adopted = await this.adoptRoute(record);
@@ -1465,7 +1475,7 @@ export class ManagedRun {
         if (recovered) return { ...recovered, reattached: true };
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
         const removed = await this.removeRoute(record.run.handle);
-        if (await this.removalOwed(removed, record)) throw await this.persistDebt('The retained route of the previous run could not be removed');
+        if (await this.removalOwed(removed, record)) throw await this.removalError('The retained route of the previous run could not be removed', removed);
         await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
           cleanup: { certainty: 'settled', debt: null } }));
         seed = { id: randomUUID(), generation: record.run.generation + 1 };
@@ -1485,7 +1495,6 @@ export class ManagedRun {
     // A setup the same run journalled continues where the person left it.
     const seeded = await this.readRecord();
     if (seeded?.run.setup && seeded.journal) await this.resumeSetup(seeded);
-    this.resumes = resumes;
     return this.establish();
   }
 
@@ -1556,7 +1565,7 @@ export class ManagedRun {
       if (owed) throw await this.persistDebt('The previous managed run still has unconfirmed cleanup');
       return this.save(content => ({ ...content, cleanup: { certainty: 'settled', debt: null } }));
     }
-    if (owed) throw await this.persistDebt('A setup operation of the previous run is still unconfirmed');
+    if (owed) throw await this.removalError('A setup operation of the previous run is still unconfirmed');
     return record;
   }
 
@@ -2097,7 +2106,7 @@ export class ManagedRun {
     else {
       // No handle came back, and that is not proof of no effects: ask the SDK's own journal.
       try { handle = await this.journaledRoute(operationId); }
-      catch { const debt = await this.persistDebt('The failed allocation left an unresolved operation'); debt.cause = error; throw debt; }
+      catch { const debt = await this.removalError('The failed allocation left an unresolved operation'); debt.cause = error; throw debt; }
       if (handle) await this.recordHandle(handle, undefined, undefined);
     }
     if (!handle) {
@@ -2112,7 +2121,7 @@ export class ManagedRun {
       this.handle = null;
       return removed;
     }
-    const debt = await this.persistDebt('The failed allocation left unconfirmed owned cleanup');
+    const debt = await this.removalError('The failed allocation left unconfirmed owned cleanup', removed);
     debt.cause = error;
     throw debt;
   }

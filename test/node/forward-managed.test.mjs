@@ -2135,6 +2135,26 @@ test('after a restart, a service that cannot be read yet is waited for, although
   assert.ok(await until(route, x => x.status === 'on', 5000), JSON.stringify(route.snapshot()));
 });
 
+for (const [label, answer] of [
+  ['the service is out of reach', () => { throw Object.assign(new Error('no network yet'), { code: 'provider_unavailable' }); }],
+  ['the removal did not go through', request => ({ handle: request.handle, cleanup: { state: 'unconfirmed' } })],
+]) test(`after a restart without network, an old address whose removal cannot be confirmed yet is waited for: ${label}`, async t => {
+  let offline = true, asked = 0;
+  const { s, route } = await restarted(t, s => {
+    const close = s.w.api.closeRoute;
+    s.w.api.closeRoute = async request => { if (!offline) return close(request); asked++; return answer(request); };
+  });
+  const handle = (await s.state()).run.handle;
+  await waitFor(() => asked >= FAST.attempts + 2 || route.snapshot().error, 5000);
+  const waiting = route.snapshot();
+  assert.deepEqual([waiting.status, waiting.intent, waiting.down?.retrying, waiting.error, waiting.cleanup.state], ['down', 'on', true, null, 'unconfirmed'], JSON.stringify(waiting));
+  assert.equal(s.count('expose'), 1, 'nothing opens beside it');
+  assert.deepEqual((await s.state()).run.handle, handle, 'the exact address is kept for the removal');
+  offline = false;
+  assert.ok(await until(route, x => x.status === 'on', 5000), JSON.stringify(route.snapshot()));
+  assert.deepEqual([s.count('expose'), s.w.routes.size], [2, 1]);
+});
+
 for (const [label, lostWrite] of ONE_LOST_WRITE) test(`await forward(): one failed write of ${label} after a lost address was replaced leaves no second route`, async t => {
   const { fault, openState } = faultyState();
   const s = await scripted(t, { validMs: 4000, options: { openState }, reconnect: { ...FAST, attempts: 4 } });
@@ -2169,8 +2189,17 @@ for (const [label, answer] of [
   const second = s.start();
   t.after(() => second.stop().catch(() => {}));
   // The owed cleanup is saved (and shown) a moment before the run reports its error: wait for both.
-  const blocked = await until(second, x => !['starting', 'down', 'cleanup-unconfirmed'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 5000);
-  assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
+  // An answer that the removal is only not confirmed yet can change by itself, so it is asked again.
+  if (answer !== referenceOwed) {
+    assert.ok(await waitFor(() => s.count('closeRoute') >= 3, 5000), 'the removal is asked again');
+    const waiting = second.snapshot();
+    assert.deepEqual([waiting.status, waiting.error ?? null, waiting.down?.retrying], ['down', null, true], JSON.stringify(waiting));
+    assert.deepEqual((await s.state()).run.handle, handle, 'the exact route is kept for the retry');
+    await assert.rejects(second.stop(), { code: 'cleanup_debt' });
+  } else {
+    const blocked = await until(second, x => !['starting', 'down', 'cleanup-unconfirmed'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 5000);
+    assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
+  }
   assert.equal(s.count('expose'), 1, 'no route is opened beside the owed one');
   let record = await s.state();
   assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'unconfirmed']);

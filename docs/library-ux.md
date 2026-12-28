@@ -235,7 +235,8 @@ on that port again. Another program that takes the port is not noticed.
 While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
 until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. The same
 holds for a start that brings back an approved route that was on, or was being retried, when the app or the
-computer ended: until it succeeds the route is `down`, not `off`. A start of a route that was never on ends with `error`.
+computer ended: until it succeeds the route is `down`, not `off`. The removal of the earlier route is retried in the
+same way while it gets no answer. A start of a route that was never on ends with `error`.
 
 Gozar waits only for a fault that can pass by itself. One that needs a person ends the wait: the route is `off` with
 `error`, as at a first start, and the approval stays for the next `forward.start`. Examples are an approved service
