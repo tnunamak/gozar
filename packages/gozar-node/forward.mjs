@@ -124,6 +124,8 @@ const WAIT_POLL_MS = 1000;
 const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits
 const SETTLE_MARGIN_MS = 1_000;       // after its deadline, settle answers within this, whether or not the owed cleanup was saved
 const REFRESH_FLOOR_MS = 250;
+// While the network is missing the looks get rarer, up to this.
+const NETWORK_LOOK_MS = 10_000;
 const EXPOSURE_RANK = { none: 0, applying: 1, published: 2, unknown: 3 };
 const SECRET_STORE_DOWN = new Set(['secret_backend_locked', 'secret_backend_unavailable']);
 const digest24 = value => sha256(JSON.stringify(value)).slice(0, 24);
@@ -2485,11 +2487,12 @@ export class ManagedRun {
       signal.addEventListener('abort', done, { once: true });
     });
     const live = () => !signal.aborted && !this.closing && !this.stopped && this.handle === handle;
+    let away = 0;   // looks in a row that never got out of this computer
     let waits = 0;  // looks in a row that found another account: they get rarer, and never count against the route
     while (live()) {
       const until = Date.parse(this.proof?.validUntil ?? '');
       await pause(Number.isFinite(until) ? Math.max(REFRESH_FLOOR_MS, Math.floor((until - this.at()) / 2))
-        : Math.max(REFRESH_FLOOR_MS, this.backoff(Math.max(0, this.unproven - 1, waits - 1))));
+        : Math.max(REFRESH_FLOOR_MS, away ? Math.min(NETWORK_LOOK_MS, this.backoff(away - 1)) : this.backoff(Math.max(0, this.unproven - 1, waits - 1))));
       if (!live()) return;
       // Offline (no usable interface, or the check failed on the network): down for the network, and the route
       // is neither counted unproven nor replaced; a returning interface wakes this loop to prove it again.
@@ -2498,13 +2501,14 @@ export class ManagedRun {
       try { view = await this.api.routeStatus({ home: this.home, handle }); }
       catch (error) { lost = normalizeError(error).code === 'route_not_found'; network = this.managed && networkFailure(error); }
       if (!live()) return;
-      if (network) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
+      if (network) { away++; try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
       try { if (view) seen = await this.observeView(view, 'snapshot'); }
       catch { /* the observation is retried by the next check */ }
       if (seen === 'lost') lost = true;
       if (!live()) return;
       waits = this.waitWords ? waits + 1 : 0;
-      if (seen === 'doubt') continue;
+      away = seen === 'no-network' ? away + 1 : 0;
+      if (seen === 'doubt' || away) continue;
       if (!lost && this.proof) { this.unproven = 0; continue; }
       if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
       if (lost || ++this.unproven >= Math.min(REPROOF_FAILURES, this.retry.attempts)) { controller.abort(); return this.reestablish(); }
@@ -2558,7 +2562,7 @@ export class ManagedRun {
             (this.managed && !this.provenAddress())) {
           const network = this.managed && networkMissing(view.verification.failure);
           await this.markDown(network ? 'network' : 'provider');
-          if (network) return 'doubt';
+          if (network) return 'no-network';
           // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
           return offeredUntil(proofOf(view)) > this.at() ? 'doubt' : 'ok';
         }
@@ -2573,7 +2577,7 @@ export class ManagedRun {
       // Unless the check never got out of this computer: that says nothing about the address, so it never counts against the route.
       const network = this.managed && networkMissing(view?.verification?.failure);
       await this.markDown(network ? 'network' : view?.state === 'unverified' ? 'provider' : 'unknown');
-      if (network) return 'doubt';
+      if (network) return 'no-network';
       // In another account nothing is known about the route. It stands, and it is back with its account.
       if (this.waitWords) return 'doubt';
     }

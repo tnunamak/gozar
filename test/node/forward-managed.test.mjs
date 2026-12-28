@@ -2230,6 +2230,23 @@ test('an address that turns out to be ended by somebody only when it is opened a
   assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 2], JSON.stringify(route.snapshot()));
 });
 
+test('while the network is missing the looks get rarer, and the address is back with the network', async t => {
+  const s = await scripted(t, { validMs: 600, reconnect: { attempts: 3, baseMs: 100, capMs: 60000 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  let offline = true;
+  s.w.statusScript = async () => { if (offline) throw Object.assign(new Error('offline'), { code: 'provider_unavailable', reason: 'network' }); return null; };
+  await until(route, x => x.status === 'down');
+  const looked = s.count('routeStatus');
+  await sleep(3000);
+  assert.ok(s.count('routeStatus') - looked <= 6, `${s.count('routeStatus') - looked} looks in 3 s`);
+  offline = false;
+  assert.ok(await until(route, x => x.status === 'on', 8000), JSON.stringify(route.snapshot()));
+  assert.deepEqual([s.count('expose'), s.count('closeRoute')], [1, 0]);
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {
