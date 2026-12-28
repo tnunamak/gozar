@@ -726,6 +726,7 @@ export class ManagedRun {
     this.failure = null;         // the typed error that ended a start: { code, message }
     this.released = false;       // release(): the app shut down, the intent and the route stay
     this.rebuilding = false;     // one re-establishment at a time, whoever noticed the loss
+    this.unserved = false;       // a request to open a route was sent, and no route it opened is served yet
     this.endedOutside = false;   // the library said that somebody ended the route being removed, and that is not saved yet
     this.targetGone = null;      // since when nothing listens on the app's own port, while the route itself stands
     this.resumes = false;        // this start brings back an approved address that an earlier run had
@@ -1197,7 +1198,12 @@ export class ManagedRun {
     let failure = normalizeError(error);
     if (this.closing) return failure;
     if (!this.stopped) {
-      try { await this.releaseSetup(); } catch (debt) { failure = normalizeError(debt); }
+      try {
+        const run = this.unserved ? (await this.readRecord())?.run : null;
+        // A route this run opened and never served would stay open with nobody to end it.
+        if (run?.handle || run?.operationId) await this.settleOwned('The route that was just opened could not be removed');
+        else await this.releaseSetup();
+      } catch (debt) { failure = normalizeError(debt); }
     }
     if (!background || this.stopped) await this.releaseLease();
     return failure;
@@ -2044,6 +2050,7 @@ export class ManagedRun {
       return null;
     }
     let view;
+    this.unserved = true;
     try { view = await (kind === 'durable' ? this.api.ensureRoute(request) : this.api.expose({ ...request, wait: 'verified' })); }
     catch (error) {
       const normalized = normalizeError(error);
@@ -2130,6 +2137,7 @@ export class ManagedRun {
       this.setProof(proofOf(view));
       await this.observeVerified(view.published, { force: true });
     }
+    this.unserved = false;
     this.startWatch();
   }
 
@@ -2606,7 +2614,6 @@ export class ManagedRun {
     this.turn = this.newTurn();
     this.coroutine = (async () => {
       try {
-        let settled = false;
         const settle = async () => {
           await this.markDown();
           if (this.managed) await this.waitOnline();
@@ -2614,14 +2621,14 @@ export class ManagedRun {
           await this.endRouteLease();
           await this.releaseSetup({ retry: this.managed });
           await this.settleLost();
-          settled = true;
         };
         if (!this.managed) await settle();
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           try {
-            // A fault while the lost route is removed is retried like one while its replacement is opened.
-            if (this.managed) await (settled ? this.releaseSetup({ retry: true }) : settle());
+            // A fault while the lost route is removed is retried like one while its replacement is opened. A try that failed
+            // after it opened a route leaves that one to settle in the same way.
+            if (this.managed) await settle();
             const found = await this.establish();
             this.checkFenced();
             await this.adoptPublication(found);
@@ -2656,7 +2663,12 @@ export class ManagedRun {
    * library's answer confirms its cleanup.
    */
   async settleLost() {
-    const record = await this.readRecord();
+    let record = await this.readRecord();
+    if (record?.run.operationId && !record.run.handle && !this.handle) {
+      // A try whose result was never saved may have opened a route: the library's journal names it.
+      const opened = await this.journaledRoute(record.run.operationId);
+      if (opened) { await this.recordHandle(opened, undefined, undefined); record = this.record; }
+    }
     const handle = record?.run.handle ?? this.handle;
     if (handle) {
       try {

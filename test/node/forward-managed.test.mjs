@@ -1541,6 +1541,51 @@ test('a lost address that somebody ended is not opened again without asking, als
   assert.equal(fault.hits, 3);
 });
 
+// One write that fails around the opening of a route: the one that keeps its handle, and the one after it that keeps its origin.
+const ONE_LOST_WRITE = [
+  ['its handle', next => next.run.phase === 'active' && !!next.run.handle && !next.origin?.url.includes('two')],
+  ['its origin', next => !!next.origin?.url.includes('two')],
+];
+/** The library's own journal names what each operation opened. */
+const journalled = s => { s.w.api.listRoutes = async () => ({ routes: [...s.w.routes].map(([id, route]) =>
+  ({ handle: { kind: 'session', id, generation: 1 }, operationId: route.operationId, cleanup: { state: 'none' } })) }); };
+
+for (const [label, lostWrite] of ONE_LOST_WRITE) test(`one failed write of ${label} just after a new address opened does not block the later tries, and leaves no second route`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  journalled(s);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  s.w.url = 'https://two.fixture.example';
+  fault.when = next => s.count('expose') === 2 && fault.hits < 1 && lostWrite(next);
+  s.w.routes.clear();
+  const back = await until(route, x => x.status === 'on' && x.address.url.includes('two'), 15000);
+  assert.equal(fault.hits, 1, 'the write failed');
+  assert.ok(back, `on again after one failed write: ${JSON.stringify(route.snapshot())}`);
+  assert.equal(s.w.routes.size, 1, 'the route whose write failed is removed');
+  assert.equal(s.count('expose'), 3);
+});
+
+for (const [label, lostWrite] of ONE_LOST_WRITE) test(`a first start that ends because ${label} could not be saved leaves no route open`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { url: 'https://two.fixture.example', options: { openState } });
+  journalled(s);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  fault.when = next => s.count('expose') === 1 && fault.hits < 1 && lostWrite(next);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const off = await until(route, x => !!x.error);
+  assert.equal(fault.hits, 1, 'the write failed');
+  assert.deepEqual([off?.status, off?.exposure, s.w.routes.size], ['off', 'none', 0], JSON.stringify(route.snapshot()));
+  // The approval stays: the next start opens the address without asking.
+  await route.release({ deadlineMs: 1000 });
+  const again = s.start();
+  t.after(() => again.stop().catch(() => {}));
+  assert.equal((await until(again, x => ['on', 'needs-you', 'off'].includes(x.status)))?.status, 'on');
+});
+
 test('after the computer sleeps the earlier proof is dropped and the route is proven again at once', async t => {
   const mono = { at: 0 };
   const s = await scripted(t, { validMs: 60_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
