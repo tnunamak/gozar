@@ -730,6 +730,7 @@ export class ManagedRun {
     this.unserved = false;       // a request to open a route was sent, and no route it opened is served yet
     this.endedOutside = false;   // the library said that somebody ended the route being removed, and that is not saved yet
     this.targetGone = null;      // since when nothing listens on the app's own port, while the route itself stands
+    this.replacing = false;      // this start gives up the route that an earlier run left, or found none
     this.resumes = false;        // this start brings back an approved address that an earlier run had
     this.unproven = 0;           // consecutive fresh checks that did not prove the current route
     this.revision = 0;
@@ -1176,7 +1177,9 @@ export class ManagedRun {
       this.checkFenced();
       this.turn.resolve(this.resource);
     } catch (error) {
-      if (this.resumes && !this.closing && !this.stopped && canPass(normalizeError(error))) {
+      // The saved state was busy before anything was decided about the retained route: it stands, and waiting would replace it.
+      const stands = this.record?.run.handle && !this.replacing && normalizeError(error).code === 'busy';
+      if (this.resumes && !stands && !this.closing && !this.stopped && canPass(normalizeError(error))) {
         // The app had this address and still wants it: a start that can't bring it back yet is an outage, not an end.
         // A fault that only a person can end is told, as at a first start.
         const waiting = this.turn;
@@ -1480,6 +1483,7 @@ export class ManagedRun {
         }
         if (recovered) return { ...recovered, reattached: true };
         // The retained route no longer qualifies: settle its owned cleanup before a fresh allocation.
+        this.replacing = true;
         const removed = await this.removeRoute(record.run.handle);
         if (await this.removalOwed(removed, record)) throw await this.removalError('The retained route of the previous run could not be removed', removed);
         await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
@@ -1487,6 +1491,7 @@ export class ManagedRun {
         seed = { id: randomUUID(), generation: record.run.generation + 1 };
       }
     }
+    this.replacing = true;
     // Persist the run identity before any provider effect, with the exact transition the store enforces.
     await this.save((content, current) => {
       const seedContent = { run: { id: seed.id, generation: seed.generation, operationId: null, handle: null, provider: null, phase: 'starting', setup: null },

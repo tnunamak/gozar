@@ -2198,6 +2198,29 @@ for (const [label, before] of [
   assert.ok(s.count('expose') <= 2 && s.w.routes.size <= 1, 'nothing opens beside it');
 });
 
+test('a start that finds the saved state busy says so, and leaves the lasting address that stands alone', async t => {
+  let busy = false, hits = 0;
+  const openState = scope => { const real = openForwardState(scope); return { ...real, commit: async (next, options) => {
+    if (busy) { hits++; throw Object.assign(new Error('fixture lock'), { code: 'busy' }); }
+    return real.commit(next, options);
+  } }; };
+  const s = await scripted(t, { kind: 'durable', options: { openState } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await first.release({ deadlineMs: 1000 });
+  busy = true;
+  s.w.url = 'https://two.fixture.example';
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  await waitFor(() => hits > 0, 4000);
+  busy = false;
+  const told = await until(second, x => x.error || x.status === 'on', 5000);
+  assert.deepEqual([told?.error?.code, s.count('closeRoute'), s.count('expose')], ['busy', 0, 1], JSON.stringify(second.snapshot()));
+  assert.deepEqual((await s.state()).run.handle, handle);
+});
+
 test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
   let unread = true;
   const { s, route } = await restarted(t, s => {
