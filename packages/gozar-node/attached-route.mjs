@@ -282,7 +282,7 @@ export async function openAttachedRoute(request, deps = {}) {
   try {
     const session = deps.sessionExecution;
     checkExpose(request, session ? 'session' : 'attached');
-    if (!supportedPlatform(deps.platform ?? process.platform)) throw gozarError('unsupported', 'Gozar 0.2 does not support routes on this platform');
+    if (!supportedPlatform(deps.platform ?? process.platform)) throw gozarError('unsupported', 'Gozar does not support routes on this platform');
     const adapters = await adaptersOf(deps);
     const localHome = await canonicalHome(request.home, true);
     const root = await attachedRoot(localHome);
@@ -340,11 +340,13 @@ export async function openAttachedRoute(request, deps = {}) {
         ...(broker?{resolver:broker.descriptor,identity,registryId:deps.registryId,owner:request.owner,consentReview:redeemed.consentReview,fixtureEffects:!!deps.dispatchEffect}:{}),
         ...(deps.registry ? { registry: deps.registry } : {}), leaseExpiryMs: deps.leaseExpiryMs ?? LEASE_EXPIRY_MS, ...(deps.controllerModule ? { controllerModule: deps.controllerModule } : {}) };
       if (session) {
+        // The bootstrap is written before the use is registered, as in the attached branch below: a stop
+        // between the two then leaves a route the use can be found from and freed through.
+        await atomicWrite(join(directory, 'bootstrap.json'), bootstrap);
         if(deps.embeddingServices){
           hostRegistered = true;
           await deps.embeddingServices.registerConfigurationUse({home:redeemed.home,owner:request.owner,providerId:redeemed.adapter.id,revision:redeemed.grant.configurationRevision,handle});
         }
-        await atomicWrite(join(directory, 'bootstrap.json'), bootstrap);
       } else {
         await cut('bootstrap');
         await atomicWrite(join(staging, 'bootstrap.json'), bootstrap);
@@ -369,7 +371,7 @@ export async function openAttachedRoute(request, deps = {}) {
       try {
         await stderr.chmod(0o600);
         child = spawn(process.execPath, [here, '--controller', directory], { detached: true, stdio: ['ignore','ignore',stderr.fd],
-          env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' } });
+          env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8', ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}) } });
         child.unref();
         await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
       } finally {
@@ -512,6 +514,7 @@ export async function observeAttachedRoute(request,{asStatus=false,bootId}={}) {
 async function recordedView(directory,handle,releasedStaysReleased,message) {
   const state=await viewFromRecord(directory,handle);
   if(releasedStaysReleased&&(state.phase==='released'||state.lastView?.cleanup.state==='confirmed'))return releasedView(state.lastView,handle);
+  if(state.resourceRemoval)return recoveryHistory(state.lastView,'Resource removed; exact configuration reference release remains unconfirmed');
   return recoveryHistory(state.lastView,message);
 }
 
@@ -851,6 +854,7 @@ const credentialFreeOrigin = (value, properties, schemes) => {
 // The origin the provider allocated at create is Receipt.origin (amendment 2); nothing else names a published address.
 const portOf = target => Number(target.slice(target.lastIndexOf(':') + 1));
 const retarget = (plan, from, to) => ({ ...plan, effects: plan.effects.map(effect => effect?.target === from ? { ...effect, target: to } : effect) });
+// A session gate keeps this bound; an attached gate has no end time (lifetimeMs: null).
 const GATE_LIFETIME_MS = 2_147_483_647;
 
 /**
@@ -1333,7 +1337,7 @@ export async function runAttachedController(directory, runtime = {}) {
         lease.bindTarget = proofSession.target;
         plan = retarget(plan, bootstrap.request.target, proofSession.target);
       } else if (gated) {
-        gate = await createGate(portOf(bootstrap.request.target), { lifetimeMs: GATE_LIFETIME_MS, onExpire: () => release().then(finish), mark: bootstrap.ingressMark });
+        gate = await createGate(portOf(bootstrap.request.target), { lifetimeMs: session ? GATE_LIFETIME_MS : null, onExpire: () => release().then(finish), mark: bootstrap.ingressMark });
         lease.bindTarget = `127.0.0.1:${gate.port}`;
         plan = retarget(plan, bootstrap.request.target, lease.bindTarget);
       }
@@ -1684,7 +1688,7 @@ export async function openSessionRoute(request, deps = {}) {
   await preflightExpose(request, deps);
   try {
     checkExpose(request, 'session');
-    if (!supportedPlatform(deps.platform ?? process.platform)) throw gozarError('unsupported', 'Gozar 0.2 does not support routes on this platform');
+    if (!supportedPlatform(deps.platform ?? process.platform)) throw gozarError('unsupported', 'Gozar does not support routes on this platform');
     const adapters = await adaptersOf(deps);
     const home = await canonicalHome(request.home, true);
     const port = Number(request.target.slice(request.target.lastIndexOf(':') + 1));

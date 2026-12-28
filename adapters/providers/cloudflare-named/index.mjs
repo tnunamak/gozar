@@ -106,7 +106,7 @@ export function createNamedAdapter({ detectBinary = async () => findOnPath('clou
       async prepareProof(ctx, request, _attempt, { ingressMark } = {}) {
         const config = settings(await ctx.configuration(null));
         if (!config) throw effectError('setup_required', 'Complete the connector inputs');
-        const gate = await createGate(Number(request.target.split(':').at(-1)), { listenPort: config.port, lifetimeMs: 2147483647, mark: ingressMark });
+        const gate = await createGate(Number(request.target.split(':').at(-1)), { listenPort: config.port, lifetimeMs: null, mark: ingressMark });
         const verify = async ({ origin, attempt }) => {
           let status = 'unverified';
           while (!attempt.signal.aborted && Date.now() < attempt.deadlineMs) {
