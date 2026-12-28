@@ -153,7 +153,9 @@ async function statusServicesUnguarded({ origin, home = defaultHome(), ownerKept
   const routes = [];
   for (const name of names.sort()) {
     if (!name.endsWith('.json') || (normalized && name !== filename(normalized))) continue;
-    routes.push(await stored(join(directory(home), name), name));
+    try { routes.push(await stored(join(directory(home), name), name)); }
+    // Removed since the directory was read: this route is gone, the others are not.
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   // One place to ask which long-lived routes exist: owner-managed and Gozar-owned durable routes. A caller that wants only
   // the owner-kept record (the route handle's own status read) must not re-prove every durable route of the home.
@@ -173,8 +175,9 @@ async function removeServiceUnguarded({ origin, home = defaultHome(),expectedGen
     // Preserve the generation fence before deleting the only active record.
     const retired = Math.max(await removedGeneration(dir, origin), record.generation ?? 0);
     if (retired > 0) await atomicWrite(generationPath(dir, origin), retired);
-    await unlink(path);
+    // The configuration stays reserved while this record exists. A release that fails keeps the record, so a retry can finish it.
     const runtime=serviceContext.getStore();if(record.embedding&&runtime?.embeddingServices)await releaseRecordedConfigurationUse({registryId:record.embedding.consentReview?.canonicalInput.scope.registryId,home,owner:record.embedding.request.owner,providerId:record.adapterId,handle:{kind:'external',id:origin,generation:record.generation??0}},runtime);
+    await unlink(path);
     const fd = await open(dir, 'r');
     try { await fd.sync(); } finally { await fd.close(); }
     return true;

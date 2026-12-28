@@ -85,7 +85,8 @@ export function createRouteApi(deps = {}) {
           configurationPresence:async()=>null,hasManagementSecret:()=>false,withManagementSecret:async()=>null},
           {id:'migration-retirement',cancelled:operation.cancelled,resources:[],connectorInputs:[],lastActionId:operation.lastActionId??null});
       }})};
-  })();
+  // A registry file that cannot be read for a moment must not fail every later call: only a success is kept.
+  })().catch(error => { servicesPromise = undefined; throw error; });
   const shared = async (request={}) => { const resolved=await services(); return ({ adapters: await adapters(), platform: platform(), ...resolved, owner:request.owner,home:request.home,
     ...(deps.manifest ? { registry: { manifest: deps.manifest, root: deps.root } } : {}),
     hostCapabilities:deps.hostCapabilities??{}, ...(deps.dispatchEffect?{dispatchEffect:deps.dispatchEffect}:{}),

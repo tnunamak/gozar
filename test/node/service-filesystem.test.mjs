@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { addService, statusServices, removeService } from '../../packages/gozar-node/service.mjs';
+import { addService, statusServices, removeService, withServiceContext } from '../../packages/gozar-node/service.mjs';
 
 const origin = 'https://filesystem.example';
 const name = createHash('sha256').update(origin).digest('hex') + '.json';
@@ -324,3 +324,39 @@ for (const kind of ['dangling', 'looping']) {
     await assert.rejects(fs.stat(join(root, 'absent')), { code: 'ENOENT' });
   });
 }
+
+test('status keeps the other routes when one is removed while it reads', async t => {
+  const { home, record } = await fixture(t);
+  const other = 'https://other.example';
+  const services = join(home, 'services');
+  await fs.writeFile(join(services, createHash('sha256').update(other).digest('hex') + '.json'),
+    JSON.stringify({ ...route, origin: other }), { mode: 0o600 });
+  const readdir = fs.readdir;
+  fs.readdir = async (path, ...args) => {
+    const names = await readdir(path, ...args);
+    if (String(path) === services) await fs.rm(record, { force: true });
+    return names;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.readdir = readdir; syncBuiltinESMExports(); });
+  assert.deepEqual((await statusServices({ home })).routes.map(row => row.origin), [other]);
+});
+
+test('a removal whose configuration release fails can be finished by a retry', async t => {
+  const { home, record } = await fixture(t);
+  const embedding = { request: { owner: 'app' },
+    consentReview: { canonicalInput: { scope: { providerId: route.adapterId, registryId: 'registry' } } } };
+  await fs.writeFile(record, JSON.stringify({ ...route, embedding }), { mode: 0o600 });
+  const released = [];
+  let fails = true;
+  const embeddingServices = { releaseConfigurationUse: async use => {
+    if (fails) throw Object.assign(new Error('The store is busy'), { code: 'secret_backend_unavailable' });
+    released.push(use.handle.id);
+  } };
+  const remove = () => withServiceContext({ registryId: 'registry', embeddingServices }, () => removeService({ home, origin }));
+  await assert.rejects(remove(), { code: 'secret_backend_unavailable' });
+  fails = false;
+  assert.equal((await remove()).removed, true);
+  assert.deepEqual(released, [origin]);
+  await assert.rejects(fs.stat(record), { code: 'ENOENT' });
+});
