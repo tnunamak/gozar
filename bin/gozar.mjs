@@ -5,6 +5,7 @@ import { realpath } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import { plainCaveat } from '../packages/gozar-node/plain-copy.mjs';
 import { cliCommand } from '../packages/gozar-node/cli-command.mjs';
+import { ROUTE_COMMANDS, routeMain, exitCodeFor } from '../packages/gozar-node/route-cli.mjs';
 import { defaultHome } from '../packages/gozar-node/default-home.mjs';
 
 // Session routes are opened, observed and closed through the route-contract commands (ensure, expose --query-file,
@@ -18,7 +19,8 @@ export function parseArgs(argv) {
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i];
     if (['--yes', '--json', '--verbose'].includes(flag)) options[flag.slice(2)] = true;
-    else if (['--port', '--route'].includes(flag)) {
+    else if (['--port', '--route'].includes(flag) || (flag === '--home' && ['status', 'stop'].includes(options.command))) {
+      if (flag === '--home' && options.home !== undefined) throw new Error('--home was given twice');
       const value = argv[++i];
       if (!value || value.startsWith('--')) throw new Error(`Missing value for ${flag}`);
       options[flag.slice(2)] = value;
@@ -31,6 +33,7 @@ export function parseArgs(argv) {
   }
   if (options.route !== undefined && (!['status', 'stop', 'allow'].includes(options.command) || options.port !== undefined || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(options.route))) throw new Error('--route is for status, stop and allow, takes a route ID and excludes --port');
   if (options.command === 'allow' && options.route === undefined) throw new Error('allow requires --route ID');
+  if (options.command === 'stop' && !options.port && !options.route) throw new Error('Supply the exact local service port with --port N, or a durable route with --route ID');
   return options;
 }
 
@@ -71,7 +74,6 @@ function renderInventory(reply) {
 
 export async function main(argv = process.argv.slice(2)) {
   // The route-contract commands take their whole request from files. `expose --port N` stays the session command.
-  const { ROUTE_COMMANDS, routeMain } = await import('../packages/gozar-node/route-cli.mjs');
   if (ROUTE_COMMANDS.includes(argv[0]) || (argv[0] === 'expose' && argv.includes('--query-file'))) {
     process.exitCode = await routeMain(argv);
     return;
@@ -82,7 +84,11 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
   let options;
-  try { options = parseArgs(argv); } catch (error) { error.userInput = true; throw error; }
+  try { options = parseArgs(argv); } catch (error) {
+    if (['status', 'stop'].includes(argv[0])) error.code = 'invalid_input';
+    error.userInput = true;
+    throw error;
+  }
   if (options.command === 'demo-server') {
     const { startDummy } = await import('../harness/dummy-server.mjs');
     const server = await startDummy({ port: options.port ?? 18765, toolName: 'echo' });
@@ -97,10 +103,10 @@ export async function main(argv = process.argv.slice(2)) {
   if (['help', '--help'].includes(options.command)) {
     console.log('Service routes (existing owner-managed ingress):\n  gozar service add --origin URL --target HOST:PORT [--verify-cmd COMMAND] --json\n  gozar service status [--origin URL] --json\n  gozar service remove --origin URL --json\n');
     console.log('Routes by requirement (requests are JSON files; --json prints one envelope, progress goes to stderr):\n  gozar catalog --query-file FILE [--route NAME] --json\n  gozar ensure --query-file FILE [--approval-file FILE] [--reconsent] --json\n  gozar adopt --query-file FILE --approval-file FILE --handover-file FILE --json\n  gozar expose --query-file FILE --approval-file FILE [--wait allocated|verified] --json   (attached: close stdin to end it)\n  gozar configure --query-file FILE --provider-id ID --json   (descriptor prompts; stores credentials)\n  gozar setup ACTION_ID --query-file FILE --provider-id ID --approval-file FILE [--secret-file FILE | --value VALUE | --prompt] --json\n  gozar setup-operation reserve|read|run|cancel --request-file FILE [--secret-file FILE | --browser-handoff] --json\n  gozar preference show|set [--profile-home DIR] [--expected-revision N] [--prefer REF ...]\n  gozar suspend --route ID --json\n  gozar suspend --handle-file FILE --json\n  gozar routes --home DIR [--owner OWNER] --json   (owned recovery records)\n  gozar route-status --handle-file FILE --json\n  gozar close --handle-file FILE --json\n  gozar review-consent --handle-file FILE --json\n  gozar approve-consent --handle-file FILE --approval-file FILE --json\n  gozar watch --handle-file FILE --json   (one event per line)\nApproval and secret files must be private (mode 0600). Exit codes: 0 ok; 2 requirements, setup or unsupported; 3 missing or stale approval, or no such route; 1 other errors.\n');
-    console.log('Gozar\n  gozar demo-server [--port N]\n  gozar status [--port N | --route ID]   (sessions, attached addresses, service routes and durable routes in this home)\n  gozar stop [--port N | --route ID]   (closes the recorded session on a port, or a durable route)\n  gozar allow --route ID [--yes]\n\nA session is opened with `ensure`/`expose --query-file`; every provider runs the same generic session runtime.\n--json returns machine-readable output. --verbose prints full engineering detail.');
+    console.log('Gozar\n  gozar demo-server [--port N]\n  gozar status [--port N | --route ID] [--home DIR]   (sessions, attached addresses, service routes and durable routes in this home)\n  gozar stop [--port N | --route ID] [--home DIR]   (closes the recorded session on a port, or a durable route)\n  gozar allow --route ID [--yes]\n\nA session is opened with `ensure`/`expose --query-file`; every provider runs the same generic session runtime.\n--json returns machine-readable output. --verbose prints full engineering detail.');
     return;
   }
-  const home = defaultHome();
+  const home = options.home ?? defaultHome();
   if (options.command === 'stop' && options.route) {
     const { stopRoute } = await import('../packages/gozar-node/durable-route.mjs');
     const reply = await stopRoute({ routeId: options.route, home });
@@ -133,12 +139,11 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
   // `stop --port N` closes the one session recorded for that port. Durable routes use `stop --route`.
-  if (!options.port) throw new Error('Supply the exact local service port with --port N, or a durable route with --route ID');
   const { stopSessionByPort } = await import('../packages/gozar-node/session-directory.mjs');
   const view = await stopSessionByPort(home, options.port);
   const confirmed = view.cleanup?.state === 'confirmed';
   console.log(options.json ? JSON.stringify(view) : confirmed ? `Stopped the session on port ${options.port}.` :
-    `The session on port ${options.port} is not confirmed stopped: ${view.cleanup?.message ?? 'cleanup remains recorded'}. Run ${cliCommand('stop', options.port)} again.`);
+    `The session on port ${options.port} is not confirmed stopped: ${view.cleanup?.message ?? 'cleanup remains recorded'}. Run ${cliCommand('stop', options.port, home)} again.`);
   if (!confirmed) process.exitCode = 1;
 }
 
@@ -149,6 +154,13 @@ if (process.argv[1] && await realpath(resolve(process.argv[1])).catch(() => null
       if (argv.includes('--json')) console.log(JSON.stringify({ schemaVersion: 1, error: { code: 'SERVICE_ERROR', message: error.message } }));
       else console.error(`Gozar service: ${error.message}`);
       process.exitCode = 1;
+      return;
+    }
+    if (error.code === 'route_not_found' || error.code === 'invalid_input') {
+      const { code, message, nextAction = null } = error;
+      if (argv.includes('--json')) console.log(JSON.stringify({ schemaVersion: 1, error: { code, message, nextAction } }));
+      else console.error(`Gozar: ${message}`);
+      process.exitCode = exitCodeFor(code);
       return;
     }
     if (argv.includes('--json')) console.log(JSON.stringify({ error: error.message }));

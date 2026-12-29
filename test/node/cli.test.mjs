@@ -64,11 +64,7 @@ test('an installed symlink runs the entrypoint', async t => {
   assert.match(result.stdout, /Gozar/);
 });
 
-test('the stop command a failure prints runs alone from a home with shell metacharacters and closes the recorded session from its journal', async t => {
-  // A control socket path must fit in about 104 bytes, so the homes stay short.
-  const base = await mkdtemp(join(process.env.GOZAR_TEST_TMPDIR ?? tmpdir(), 'g-'));
-  t.after(() => rm(base, { recursive: true, force: true }));
-  const home = await mkdtemp(join(base, "c ' h "));
+async function recordedSession(home) {
   const directory = join(home, 'port-18765'); await mkdir(directory, { mode: 0o700 });
   const journal = new Journal(directory); await journal.load();
   const step = await loadCore();
@@ -76,6 +72,52 @@ test('the stop command a failure prints runs alone from a home with shell metach
   await journal.save({ state: { ...initial.state, stopRequested: true, phase: 'cleanup-pending' }, snapshot: { ...initial.snapshot, phase: 'cleanup-pending' } });
   const { atomicWrite } = await import('../../packages/gozar-node/journal.mjs');
   await atomicWrite(join(directory, 'bootstrap.json'), { targetPort: 18765, adapterId: 'tunnl-gg', sessionId: 'earlier-session' });
+  return journal;
+}
+
+test('stop names a missing session and gives scripts the route error code', async t => {
+  const { directory } = await fixture(t, {});
+  const env = { ...process.env, GOZAR_HOME: directory };
+  const stop = (...args) => spawnSync(process.execPath, [cli, 'stop', ...args], { encoding: 'utf8', env, timeout: 5000 });
+  const plain = stop('--port', '18765');
+  assert.match(plain.stderr, /No recorded session on port 18765/);
+  assert.equal(plain.status, 3);
+  const json = stop('--port', '18765', '--json');
+  assert.equal(json.status, 3);
+  assert.deepEqual(JSON.parse(json.stdout), { schemaVersion: 1, error: {
+    code: 'route_not_found', message: 'No recorded session on port 18765', nextAction: null,
+  } });
+  for (const args of [[], ['--port', '0']]) {
+    const invalid = stop(...args, '--json');
+    assert.equal(invalid.status, 1);
+    assert.equal(JSON.parse(invalid.stdout).error.code, 'invalid_input');
+  }
+});
+
+test('status and stop use the selected home, leaving the same port in the default home alone', async t => {
+  const { directory } = await fixture(t, {});
+  const home = await mkdtemp(join(directory, 'other home '));
+  const env = { ...process.env, GOZAR_HOME: directory };
+  const selected = await recordedSession(home);
+  const command = name => spawnSync(process.execPath, [cli, name, '--home', home, '--port', '18765', '--json'], { encoding: 'utf8', env, timeout: 5000 });
+  const status = command('status');
+  assert.equal(status.status, 0, status.stdout || status.stderr);
+  assert.deepEqual(JSON.parse(status.stdout).sessions.map(item => item.port), [18765]);
+  const other = await recordedSession(directory);
+  const stop = command('stop');
+  assert.equal(stop.status, 0, stop.stdout || stop.stderr);
+  await selected.load();
+  await other.load();
+  assert.equal(selected.value.snapshot.phase, 'stopped');
+  assert.equal(other.value.snapshot.phase, 'cleanup-pending');
+});
+
+test('the stop command a failure prints runs alone from a home with shell metacharacters and closes the recorded session from its journal', async t => {
+  // A control socket path must fit in about 104 bytes, so the homes stay short.
+  const base = await mkdtemp(join(process.env.GOZAR_TEST_TMPDIR ?? tmpdir(), 'g-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const home = await mkdtemp(join(base, "c ' h "));
+  const journal = await recordedSession(home);
   const bin = join(home, 'bin'); await mkdir(bin);
   const result = await run('/bin/sh', ['-c', cliCommand('stop', 18765, home)], { env: { PATH: bin, HOME: home, LANG: 'C.UTF-8' }, timeout: 20_000 }).then(reply => ({ ...reply, code: 0 }), error => error);
   assert.equal(result.code, 0, result.stderr || result.stdout);
