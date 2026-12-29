@@ -112,6 +112,8 @@ const OTHER_ACCOUNT = `Not reachable right now: the service that carries this ad
 const personWords = (fault, attempt = 0) => !fault || (canPass(fault) && !(fault.code === 'busy' && attempt >= 2)) ? null
   : `Not reachable right now: ${fault.message.replace(/[.\s]+$/, '')}. Gozar keeps trying.`;
 const checkUnavailable = failure => networkMissing(failure) || resolverUnavailable(failure);
+// A configuration or secret can still belong to a previous run while its release finishes.
+const canResume = error => canPass(error) || ['configuration_in_use', 'secret_in_use'].includes(error.code);
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.
@@ -1193,7 +1195,7 @@ export class ManagedRun {
     } catch (error) {
       // The saved state was busy before anything was decided about the retained route: it stands, and waiting would replace it.
       const stands = this.record?.run.handle && !this.replacing && normalizeError(error).code === 'busy';
-      if (this.resumes && !stands && !this.closing && !this.stopped && canPass(normalizeError(error))) {
+      if (this.resumes && !stands && !this.closing && !this.stopped && canResume(normalizeError(error))) {
         // The app had this address and still wants it: a start that can't bring it back yet is an outage, not an end.
         // A fault that only a person can end is told, as at a first start.
         const waiting = this.turn;
@@ -1676,7 +1678,7 @@ export class ManagedRun {
     try { view = await this.api.routeStatus({ home: this.home, handle }); }
     catch (error) {
       const normalized = normalizeError(error);
-      if (retryUnavailable && normalized.code !== 'route_not_found' && canPass(normalized))
+      if (retryUnavailable && normalized.code !== 'route_not_found' && canResume(normalized))
         throw gozarError('provider_unavailable', 'The retained route could not be read yet', null, normalized);
       if (['route_not_found', 'ambiguous_route', 'provider_unavailable', 'verification_failed', 'busy'].includes(normalized.code)) return null;
       throw normalized;
@@ -1690,7 +1692,7 @@ export class ManagedRun {
     try { current = await this.pinnedCandidate(kind, saved.provider); }
     catch (error) {
       const normalized = normalizeError(error);
-      if (retryUnavailable && normalized.code !== 'route_not_found' && canPass(normalized))
+      if (retryUnavailable && normalized.code !== 'route_not_found' && canResume(normalized))
         throw gozarError('provider_unavailable', 'The approved service could not be read yet', null, normalized);
       return null;  // no current SDK authority is read: conservative, the route is settled instead
     }
@@ -2692,7 +2694,7 @@ export class ManagedRun {
             const normalized = normalizeError(error);
             // A managed route the app still wants is retried until it is back; only the person's own stop ends it. A start that has
             // not brought the route back yet is told a fault that does not pass by itself, as a first start is.
-            const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (this.resumes && !canPass(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
+            const exhausted = this.managed ? normalized.code === 'stopped_by_user' || (this.resumes && !canResume(normalized)) : NO_RETRY.has(normalized.code) || attempt + 1 >= this.retry.attempts;
             if (this.closing || exhausted) throw normalized;
             this.waitWords = personWords(normalized, attempt);
             this.touch();

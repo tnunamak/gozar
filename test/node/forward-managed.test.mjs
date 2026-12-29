@@ -3160,3 +3160,15 @@ test('a busy removal names the helper from the third try', async () => {
   assert.deepEqual(words.slice(0, 2), [null, null]);
   assert.match(words[2] ?? '', /fixture fault/);
 });
+
+for (const code of ['route_releasing', 'configuration_in_use', 'secret_in_use'])
+test(`a restart waits for a previous holder to finish: ${code}`, async t => {
+  const { s, route } = await restarted(t, s => {
+    const open = s.w.api.expose;
+    let held = 2;
+    s.w.api.expose = request => held-- > 0 ? fails(code)() : open(request);
+  });
+  const result = await until(route, x => x.status === 'on' || x.error);
+  assert.equal(result?.status, 'on', JSON.stringify(result?.error));
+  assert.equal(s.w.routes.size, 1);
+});
