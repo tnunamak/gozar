@@ -42,6 +42,7 @@ import {currentRouteReview} from './route-consent.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
 import { awakeClock, bootEnded, currentBoot } from './lease-clock.mjs';
+import { PUBLIC_PROBE_MS } from './public-relay.mjs';
 import { proofPatience } from './proof-patience.mjs';
 
 export const HEARTBEAT_MS = 5_000;
@@ -1082,7 +1083,7 @@ export async function runAttachedController(directory, runtime = {}) {
     ? adapter.definition.capabilities?.protocols?.sse === true && bootstrap.request.requirements?.protocols?.includes('sse') === true
     : adapter.definition.capabilities?.protocols?.sse === true;
   const gateChecked = sse => async origin => {
-    const limitMs = sse ? 15_000 : 5_000, progress = {}, started = performance.now();
+    const limitMs = sse ? 15_000 : recipeSession ? PUBLIC_PROBE_MS : 5_000, progress = {}, started = performance.now();
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), limitMs);
     try {
       // A recipe session is proven through the driver's authorized-vantage probe (exact origin, the vantage the core asked for, this attempt's nonce, SSE,

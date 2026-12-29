@@ -250,3 +250,20 @@ test('driver cannot enable public-relay authority by changing the completion or 
     vantage:'public',recipeRef:'probe',stepId:'probe',stage:'probe',probe:original,sse:true});
   assert.equal(result.ok,false);assert.equal(driver.acceptedProbeReceipt,undefined);
 });
+
+for (const afterMs of [4500, 5250]) test(`the public probe accepts a fixed name server answer after ${afterMs} ms despite a stale local denial`, async t => {
+  const { fixture } = await import('./helpers.mjs');
+  const { prepareHost } = await import('../../packages/gozar-node/host.mjs');
+  const { createGate } = await import('../../packages/gozar-node/gate.mjs');
+  const { driver } = await fixture(t, {});
+  const gate = await createGate(1);
+  t.after(() => gate.close());
+  driver.targetPort = gate.port;
+  driver.origin = lostAddress.origin;
+  const verifier = new PublicRelayVerifier({ nameServer: names({ 'service.example': [], 'example.com': ['8.8.4.4'] }) });
+  await prepareHost(driver, { bindings: {} }, { gate, probeExecutor: verifier });
+  network(t, options => options.hostname === '1.1.1.1' ? { ...dns(options), afterMs } : { json: { nonce: gate.challenge().nonce } });
+  // The core issues a 5 s probe. Do not override the driver's own deadline.
+  const result = await driver.probe({ url: driver.origin, vantage: 'public', probe: driver.host.probe, timeoutMs: 5000 });
+  assert.equal(result.probeReceipt.instanceMatched, true);
+});

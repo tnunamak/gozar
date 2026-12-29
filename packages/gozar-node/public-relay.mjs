@@ -8,6 +8,7 @@ import { safeOrigin } from './catalog.mjs';
 import { networkMissing } from './faults.mjs';
 import { failedProof, proofError } from './proof-failure.mjs';
 
+export const PUBLIC_PROBE_MS = 7000;
 const resolver = 'https://1.1.1.1/dns-query';
 const ipv4Denied = new BlockList();
 for (const [address, prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',4],['240.0.0.0',4]]) ipv4Denied.addSubnet(address,prefix,'ipv4');
@@ -155,8 +156,6 @@ export async function createPublicRelayTransport(origin,options = {}) {
 // still there, and nothing would ever end the waiting. So the name server that this computer uses is asked too, for evidence
 // only: what it says can show that the address is gone, never that the address is good.
 const secondLookAfterMs = 1500;
-// Inside the shortest limit of a whole proof (5 s), so that the evidence is told and not lost with it.
-const secondLookWithinMs = 4000;
 // A name that always exists (RFC 2606). A name server without a network can deny every name; one that knows this one works.
 const knownName = 'example.com';
 
@@ -202,6 +201,8 @@ export class PublicRelayVerifier {
   async reach(origin, { challenge, signal, timeoutMs, progress }) {
     const over = new AbortController(), looking = new AbortController(), began = performance.now();
     const either = other => AbortSignal.any([other.signal, ...(signal ? [signal] : [])]);
+    // Allow a slow pinned answer until the final second of the proof.
+    const secondLookWithinMs = Math.max(0, timeoutMs - 1000);
     const left = () => Math.max(0, secondLookWithinMs - (performance.now() - began));
     const rest = ms => delay(ms, null, { signal: either(looking) });
     let look;
