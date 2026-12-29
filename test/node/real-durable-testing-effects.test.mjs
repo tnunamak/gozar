@@ -215,11 +215,12 @@ export async function exercise(t,{partialWrite=false,adoptExisting=false,resumeJ
   const recovery=(await api.listRoutes({home,owner})).routes.filter(row=>row.handle.kind==='durable'&&row.handle.id===resumed.handle.id);assert.equal(recovery.length,1);assert.deepEqual(recovery[0].handle,resumed.handle);assert.equal(recovery[0].published,null);
   assert.equal((await api.closeRoute({home,handle:resumed.handle,mode:'remove'})).cleanup.state,'confirmed');
   if(reopened){
-   // Each new record starts at generation 1: first below the closed one that the resume had raised, then beside an equal one.
+   let previous = resumed.handle.generation;
    for(const round of ['after a resume','after a plain close']){
     const again={...q,operationId:`${q.operationId} ${round}`},offer=(await api.catalogRoutes(again)).candidates[0];
     const open=await api.ensureRoute({...again,approval:{kind:'route',candidateToken:offer.candidateToken,disclosureRevision:offer.disclosure.revision,consentFactsDigest:offer.consentFactsDigest}});
-    assert.equal(open.verification.status,'verified');assert.equal(open.handle.generation,1);
+    assert.equal(open.verification.status,'verified');assert.ok(open.handle.generation > previous);
+    previous = open.handle.generation;
     const fresh=await createTestingGozar({effects});
     try{for(const [reader,name]of [[api,'same'],[fresh.gozar,'fresh']]){
      const rows=(await reader.listRoutes({home,owner})).routes.filter(row=>row.handle.id===open.handle.id);

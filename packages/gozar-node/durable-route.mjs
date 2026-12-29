@@ -7,7 +7,7 @@
 // observes a snapshot with an opaque version and writes with compare-and-set. Core never writes without the version
 // of a read, and on a `conflict` it re-reads and re-decides. This file owns the state and the decisions; the facet
 // owns provider I/O and the arithmetic of its slots.
-import { readdir, readFile, unlink, open } from 'node:fs/promises';
+import { mkdir, readdir, readFile, unlink, open } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { durableStatusPatience } from './durable-status-patience.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -327,7 +327,31 @@ async function load(dir, routeId) {
 const save = (dir, record) => atomicWrite(recordPath(dir, record.routeId), record);
 export async function syncDirectory(dir) { const fd = await open(dir, 'r'); try { await fd.sync(); } finally { await fd.close(); } }
 export async function removeFile(path) { try { await unlink(path); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } }
-async function drop(dir, routeId) { await removeFile(recordPath(dir, routeId)); await syncDirectory(dir); }
+// Under the reservation lock, retire the generation before unlinking its only record.
+// Hand-back, dismissal and a failed start retire a number without certifying removal.
+const retiredPath = (dir, routeId) => join(dir, hash(routeId) + '.generation');
+async function retired(dir, routeId) {
+  try {
+    const value = await readRecord(retiredPath(dir, routeId));
+    if (value?.routeId !== routeId || !Number.isSafeInteger(value.generation) || value.generation < 1 ||
+        typeof value.owner !== 'string' || typeof value.confirmed !== 'boolean') throw new Error('Invalid retired route generation');
+    return value;
+  } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+async function nextGeneration(dir, routeId, current = 0) {
+  const previous = current || (await retired(dir, routeId))?.generation || 0;
+  // Old homes could discard every trace of a closed handle except the permanent lock directory.
+  // Leave the low numbers to those handles, including ones that had no operation journal.
+  const tracked = (await readdir(join(dir, '.locks'))).includes('generations');
+  const next = Math.max(previous, tracked ? 0 : 2 ** 40) + 1;
+  if (!Number.isSafeInteger(next)) throw new Error('No more durable route generations');
+  return next;
+}
+async function drop(dir, { routeId, generation, owner }, confirmed = false) {
+  await atomicWrite(retiredPath(dir, routeId), { routeId, generation, owner, confirmed });
+  await removeFile(recordPath(dir, routeId));
+  await syncDirectory(dir);
+}
 // Why this route may not open without a new approval: 'user' (a stop here), 'ended-outside' (somebody ended or changed the
 // address with the provider's own tools), or null. Both are the same file, written before anything else.
 async function stopReason(dir, routeId) {
@@ -379,8 +403,11 @@ async function allRecords(dir) {
 async function reserved(home, action) {
   const dir = await routesDirectory(home, true);
   const locks = join(dir, '.locks');
-  await trustedDirectory(locks, true);
+  // Mark only a newly created lock directory. Every earlier durable allocation took this lock too.
+  const fresh = await mkdir(locks, { recursive: true, mode: 0o700 });
+  await trustedDirectory(locks);
   await privateDirectory(locks);
+  if (fresh) await atomicWrite(join(locks, 'generations'), 1);
   return withExclusiveLock(join(locks, 'reservation'), () => heldReservation.run(dir,()=>action(dir)), { waitSeconds: reservationWaitSeconds })
     .catch(error => { throw error.code === 'busy' ? refuse('busy', 'Another Gozar route operation held the reservation lock for 30 s; retry') : error; });
 }
@@ -697,7 +724,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
   let saved = null;
   const settle = async () => {
     // Nothing was written: a conflict or a rejected write proves the earlier attempt did not apply.
-    if (saved && firstAllocation) await drop(dir, record.routeId);
+    if (saved && firstAllocation) await drop(dir, record);
     else if (saved) await save(dir, { ...record, state: 'lost' });
     const runtime=scopedRuntime.getStore();if(firstAllocation&&runtime?.embeddingServices&&record.configurationRevision)await releaseRecordedConfigurationUse({registryId:record.consentReview?.canonicalInput.scope.registryId,home:ctx.home,owner:record.owner,providerId:record.adapterId,handle:{kind:'durable',id:record.routeId,generation:1}},runtime);
   };
@@ -933,7 +960,7 @@ export async function ensureRoute(request, deps) {
           await renew();
         }
         await holdConfiguration(record, ctx);
-        record = { ...record, generation: record.generation + 1, operationId: request.operationId ?? record.operationId ?? null };
+        record = { ...record, generation: await nextGeneration(dir, record.routeId, record.generation), operationId: request.operationId ?? record.operationId ?? null };
         current = { state: 'creating' };
       }
       if (current.state === 'creating' && !record.receipt) {
@@ -974,7 +1001,7 @@ export async function ensureRoute(request, deps) {
       // operation ID resumes the retained operation; keep its association so a
       // stale operation journal can discover the committed generation.
       record = { ...record, state: 'creating', receipt: null, cleanupDebt: null,
-        generation: record.generation + 1, operationId: request.operationId ?? record.operationId ?? null };
+        generation: await nextGeneration(dir, record.routeId, record.generation), operationId: request.operationId ?? record.operationId ?? null };
       const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx });
       return finish(created.record, created.verification);
     }
@@ -987,7 +1014,7 @@ export async function ensureRoute(request, deps) {
     let fresh = { schemaVersion: 1, routeId, owner, adapterId: grant.adapterId, target, origin: null, createdAt: new Date().toISOString(),
       ownership: 'gozar-owned', provenance: 'created', lifetime: capability.lifetime, idleTimeoutMs: capability.idleTimeoutMs,
       providerResource: capability.providerResource, consent: { adapterId: grant.adapterId, target, origin, durable: true },
-      generation: 1, state: 'creating', intent: null, receipt: null, cleanupDebt: null };
+      generation: await nextGeneration(dir, routeId), state: 'creating', intent: null, receipt: null, cleanupDebt: null };
     fresh=await authorizeRecord(fresh,request,entry.adapter,grant);
     const created = await createListener(dir, fresh, entry, { table, firstAllocation: true, expectedOrigin: facts.origin, ctx });
     return finish(created.record, created.verification);
@@ -998,10 +1025,10 @@ export async function ensureRoute(request, deps) {
 // and the record stays as visible cleanup debt until the rule is gone or the user dismisses it.
 // The look is part of the removal: who asks for it (a pause, or `keepIfEnded`) learns here that somebody else ended the address, also when
 // that happened a moment ago. `ended` finishes such an ending.
-async function removeListener(dir, record, adapters, ctx, { suspend = false, ended = false, keepIfEnded = false } = {}) {
+async function removeListener(dir, record, adapters, ctx, { suspend = false, ended = false, keepIfEnded = false, closingHandle = false } = {}) {
   const stood = mayStand(record), gone = !record.receipt && ['suspended', 'lost'].includes(record.state);
   if (!suspend && record.state === 'suspended') {
-    await drop(dir, record.routeId);
+    await drop(dir, record, closingHandle);
     return { removed: true, providerRemoved: false, cleanupDebt: null };
   }
   const before = record;
@@ -1012,7 +1039,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   const complete = async providerRemoved => {
     const runtime=scopedRuntime.getStore();if(runtime?.embeddingServices&&record.configurationRevision)await releaseRecordedConfigurationUse({registryId:record.consentReview?.canonicalInput.scope.registryId,home:ctx.home,owner:record.owner,providerId:record.adapterId,handle:{kind:'durable',id:record.routeId,generation:1}},runtime);
     if (suspend) await save(dir, { ...record, state: 'suspended', receipt: null, cleanupDebt: null });
-    else await drop(dir, record.routeId);
+    else await drop(dir, record, closingHandle);
     return { removed: true, providerRemoved, cleanupDebt: null };
   };
   const keep = async (reason, providerRemoved = false) => {
@@ -1115,7 +1142,7 @@ export async function suspendRoute({ routeId, home = defaultHome(), expectedGene
 // No mode clears a user stop.
 // `keepIfEnded` is for an app that keeps an approval of its own: when somebody else ended the address, nothing is forgotten yet. The
 // route is closed and the release is refused with the reason 'ended-outside'. The app ends its approval, then releases without it.
-export async function releaseRoute({ routeId, mode = 'remove', home = defaultHome(), expectedGeneration, keepIfEnded = mode === 'dismiss' }, deps) {
+export async function releaseRoute({ routeId, mode = 'remove', home = defaultHome(), expectedGeneration, owner, keepIfEnded = mode === 'dismiss' }, deps) {
   routeId = routeIdValue(routeId);
   forgetProofs(routeId, expectedGeneration);
   if (!['remove', 'hand-back', 'dismiss'].includes(mode)) throw refuse('invalid_input', 'mode must be remove, hand-back or dismiss');
@@ -1125,9 +1152,14 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
     const record = await load(dir, routeId);
     // A handle names one generation of a route; a replaced route is not ended by a stale handle.
     if (expectedGeneration !== undefined && record && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
-    // A stop tombstone records revocation, not generation-specific provider absence.
-    // The consumer may recover an exact terminal operation journal instead.
-    if(expectedGeneration!==undefined&&!record)throw refuse('route_not_found','No retained ownership record exists for this route handle');
+    if (expectedGeneration !== undefined && !record) {
+      // Only a successful close of this handle is a receipt. A stop tombstone alone proves nothing.
+      const last = await retired(dir, routeId);
+      if (mode !== 'remove' || !last?.confirmed || last.generation !== expectedGeneration)
+        throw refuse('route_not_found', 'No retained ownership record exists for this route handle');
+      if (owner !== undefined && owner !== last.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
+    }
+    if (record && owner !== undefined && owner !== record.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
     if (mode === 'hand-back') return handBack(dir, record, routeId);
     if (!record) return { schemaVersion: 1, routeId, removed: false, providerRemoved: false, cleanupDebt: null };
     if (record.state === 'handing-back') throw refuse('handing_back', 'This route is being handed back; confirm or cancel the hand-back first');
@@ -1142,13 +1174,13 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
       }
       // Only a rule that is known to be private asks nobody: a provider that is not loaded can't say it.
       if (keepIfEnded && (rule ? facet?.isPublic?.(rule) : undefined) !== false) { await noteEnded(dir, routeId); throw dismissRefusal(); }
-      await drop(dir, routeId);
+      await drop(dir, record);
       await clearStop(dir, routeId);
       return { schemaVersion: 1, routeId, removed: true, providerRemoved: false, cleanupDebt: record.cleanupDebt };
     }
     const adapters = await adaptersOf(deps), ctx = durableContext(home,record.owner);
     if (keepIfEnded && await stopReason(dir, routeId) === 'ended-outside') { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
-    const done = await removeListener(dir, record, adapters, ctx, { keepIfEnded });
+    const done = await removeListener(dir, record, adapters, ctx, { keepIfEnded, closingHandle: expectedGeneration !== undefined });
     // The route is over. A new one needs an approval anyway, so only a stop by the user stays.
     if (done.removed && await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
     return { schemaVersion: 1, routeId, ...done };
@@ -1187,9 +1219,9 @@ async function handBack(dir, record, routeId) {
   if (record.state === 'handing-back') return { schemaVersion: 1, routeId, claim: record.handBack.claim, transfer: record.handBack.transfer };
   if (!record.receipt) throw refuse('not_owned', 'Gozar holds no receipt for this route, so it has nothing to hand back');
   if (['releasing', 'address_changed', 'uncertain'].includes(record.state)) throw refuse(record.state, `Route is ${record.state}; it cannot be handed back`);
-  // A unique token per hand-back: generations restart on re-adoption, so they cannot name a transfer.
+  // Every hand-back has its own transfer token, including on re-adoption.
   const transfer = randomUUID(), claim = claimOf(record);
-  await save(dir, { ...record, generation: record.generation + 1, state: 'handing-back', handBack: { transfer, claim, previousState: record.state } });
+  await save(dir, { ...record, generation: await nextGeneration(dir, record.routeId, record.generation), state: 'handing-back', handBack: { transfer, claim, previousState: record.state } });
   return { schemaVersion: 1, routeId, claim, transfer };
 }
 async function handBackStep(home, routeId, transfer, step) {
@@ -1204,7 +1236,7 @@ async function handBackStep(home, routeId, transfer, step) {
 // Phase 2: the previous owner has durably taken the rule back. Delete the record and its reservation.
 export function confirmHandBack({ routeId, transfer, home = defaultHome() }) {
   return handBackStep(home, routeId, transfer, async (dir, record) => {
-    await drop(dir, record.routeId);
+    await drop(dir, record);
     return { schemaVersion: 1, routeId: record.routeId, handedBack: true, claim: record.handBack.claim };
   });
 }
@@ -1212,7 +1244,7 @@ export function confirmHandBack({ routeId, transfer, home = defaultHome() }) {
 export function cancelHandBack({ routeId, transfer, home = defaultHome() }) {
   return handBackStep(home, routeId, transfer, async (dir, record) => {
     const { handBack: previous, ...rest } = record;
-    const restored = { ...rest, generation: record.generation + 1, state: previous.previousState };
+    const restored = { ...rest, generation: await nextGeneration(dir, record.routeId, record.generation), state: previous.previousState };
     await save(dir, restored);
     return { schemaVersion: 1, route: view(restored) };
   });
@@ -1276,7 +1308,7 @@ export async function adoptRoute(request, deps) {
     // The token is spent from here on. Its grant must be for exactly this rule's adapter and state.
     const grant = await redeem(home, request, 'adopt', approval);
     if (grant.adapterId !== adapterId || grant.planDigest !== seen.planDigest || grant.observedResource !== seen.observedResource) throw stale();
-    const reservation=await authorizeRecord({routeId,owner,adapterId,target,origin,generation:1,intent:{origin}},{...request,intent:'adopt'},entry.adapter,grant);
+    const reservation=await authorizeRecord({routeId,owner,adapterId,target,origin,generation:await nextGeneration(dir, routeId),intent:{origin}},{...request,intent:'adopt'},entry.adapter,grant);
     let committed=false;
     try{
     const checked = await verifyRecord(reservation);
@@ -1291,7 +1323,7 @@ export async function adoptRoute(request, deps) {
     const record = { ...reservation,schemaVersion: 1, routeId, owner, adapterId, target, origin, createdAt: new Date().toISOString(), ownership: 'gozar-owned',
       provenance: 'adopted', handover: { from: handover.from, generation: handover.generation }, lifetime: capability.lifetime,
       idleTimeoutMs: capability.idleTimeoutMs, providerResource: capability.providerResource, planDigest: seen.planDigest,
-      consent: { adapterId, target, origin, durable: true }, generation: 1, state: 'usable',
+      consent: { adapterId, target, origin, durable: true }, state: 'usable',
       intent: inAccount({ dnsName, port, mode: capability.mode, origin, rule }, after), cleanupDebt: null,
       receipt: { ...inAccount({}, after), operationId:reservation.operationId??null, dnsName, port, mode: capability.mode, origin, rule, observedAt: new Date().toISOString() },verification:checked };
     effectFor(record, entry, after.snapshot, 'create');
@@ -1320,6 +1352,8 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   }
   catch (error) { if (error.code === 'ENOENT') return { schemaVersion: 1, routes: [], stoppedRoutes: [] }; throw error; }
   const records = (await allRecords(dir)).filter(record => routeId === undefined || record.routeId === routeId);
+  if (deps?.expectedGeneration !== undefined && records.some(record => record.generation !== deps.expectedGeneration))
+    throw refuse('route_conflict', 'The route was replaced; this handle is stale');
   if(routeId!==undefined&&!records.length)statusPatience.forget(dirname(dir),routeId);
   const stoppedRoutes = [];
   for (const name of (await readdir(dir)).sort()) {

@@ -26,7 +26,8 @@ export function startingRoute(handle,target,operationId){
 function newHandle(request){
  if(request.usage.kind==='attached')return {kind:'attached',id:`att_${randomBytes(8).toString('hex')}`,generation:1};
  if(request.usage.kind==='session'){const port=request.target.split(':').at(-1);return {kind:'session',id:`port-${port}:${randomUUID()}`,generation:1};}
- return {kind:'durable',id:request.usage.routeId,generation:1};
+ // A starting or refused request has no claim on a future allocation. Live generations start above zero.
+ return {kind:'durable',id:request.usage.routeId,generation:0};
 }
 // Fresh proofs this incarnation may attempt for a route with no controller before the replay settles as recovery.
 const REPROOF_ATTEMPTS=3;
@@ -54,7 +55,7 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
   const origin=request.origin??grant?.origin??(prior?.view.handle.kind==='external'?prior.view.handle.id:null);
   if(external&&!origin)throw gozarError('consent_required','An owner route needs the approved exact origin');
   const handle=external?{kind:'external',id:origin,generation:1}:newHandle(request);
-  if(handle.kind==='durable'){const existing=await optionalRead(join(home,'routes',hash(handle.id)+'.json'));if(existing)handle.generation=existing.generation;}
+  if(handle.kind==='durable'){const existing=await optionalRead(join(home,'routes',hash(handle.id)+'.json'));if(existing?.owner===request.owner)handle.generation=existing.generation;}
   const value={schemaVersion:1,owner:request.owner,operationId:request.operationId,intent,intentDigest,phase:'starting',view:startingRoute(handle,request.target,request.operationId)};
   await atomicWrite(path,value);winner=true;return value;
  },{waitSeconds:30});
@@ -405,7 +406,7 @@ export async function retainedOperationView({home,handle,owner}={}){
   matches.push(record);
  }
  if(!matches.length)return null;
- // A handle can be reused. Only an explicit link from a successful ensure to the exact
+ // Older releases reused generations. Only an explicit link from a successful ensure to the exact
  // operation that owned this rule lets two requests share a confirmed removal.
  const terminal=record=>record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed';
  const receipts=matches.filter(terminal);
@@ -418,7 +419,7 @@ export async function retainedOperationView({home,handle,owner}={}){
 
 /**
  * Whether `view` is the confirmed end of an earlier opening of a durable address that has a record again.
- * A new record starts at generation 1, so the generation alone cannot order two openings; the operation can.
+ * Legacy records restarted at generation 1, so compare operation IDs when both are known.
  */
 function endedBefore(view,standing){
  if(!standing||view.state!=='released'||view.cleanup?.state!=='confirmed')return false;

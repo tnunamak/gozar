@@ -811,6 +811,7 @@ test('20. hand-back then re-adopt with a newer generation keeps exactly one owne
   const mint = await w.mint({ origin: w.origin }, { intent: 'adopt' });
   const again = await w.run('adopt', { ...mint.query, approval: mint.approval, handover: { from: 'example-app', generation: 2 } });
   assert.equal(again.result.route.state, 'usable');
+  assert.ok(again.result.route.generation > 1);
   assert.equal(w.writes().length, 1);
   // A second hand-back gets a new transfer; replaying the first confirmation cannot delete it.
   const second = await w.run('release', { routeId: 'coordinator', mode: 'hand-back' });
@@ -2810,4 +2811,17 @@ test('adoption transfers removal ownership: release deletes the existing rule', 
   assert.equal(w.writes().length, 0);
   assert.equal((await w.run('release', { routeId: 'coordinator' })).result.providerRemoved, true);
   assert.equal(forwardTarget(w.state.config, dnsName, 8443), null);
+});
+
+test('a close interrupted after provider removal recovers from the releasing record, then from its receipt', async t => {
+  const w = await world(t);
+  const { route } = (await w.ensure()).result;
+  const handle = { kind: 'durable', id: route.routeId, generation: route.generation };
+  const remove = () => w.run('apiClose', { handle, mode: 'remove' });
+  w.state.crash = 'after-apply';
+  assert.equal((await remove()).crashed, 'SIGKILL');
+  assert.equal((await w.record()).state, 'releasing');
+  assert.equal((await remove()).result.cleanup.state, 'confirmed');
+  assert.equal((await remove()).result?.cleanup.state, 'confirmed');
+  assert.equal(w.writes().length, 2);
 });
