@@ -599,3 +599,29 @@ test('a manual end survives owner loss while the controller cannot save', async 
   assert.notEqual(lastView.cleanup.state, 'none');
   assert.equal(c.adapter.calls.remove, 1);
 });
+
+async function endingSession(t, observe) {
+  const { openAttachedRoute } = await import('../../packages/gozar-node/attached-route.mjs');
+  const root = await scratch(t), directory = join(root, 'port-8799'), handle = { kind: 'session', id: 'port-8799:old', generation: 1 };
+  await mkdir(directory, { mode: 0o700 });
+  const state = join(directory, 'state.json');
+  await writeFile(join(directory, 'bootstrap.json'), JSON.stringify({ execution: 'generic-session-v1', handle }));
+  await writeFile(state, JSON.stringify({ handle, lastView: { cleanup: { state: 'confirmed' } } }));
+  await writeFile(join(directory, 'control.json'), JSON.stringify({ pid: process.pid, startIdentity: await processIdentity(process.pid), bootId: 'before' }));
+  // Stop before the new bootstrap, even if the old state was incorrectly discarded.
+  const redeemed = { get home() { throw Object.assign(new Error('reached the next start'), { code: 'setup_required' }); } };
+  const request = query({ home: root, wait: 'verified', approval: { candidateToken: 'fixture', disclosureRevision: 'shown' } });
+  return { state, open: () => openAttachedRoute(request, { adapters: [], bootId: () => observe(state, handle),
+    sessionExecution: { redeemed, handle: { ...handle, id: 'port-8799:new' }, directory } }) };
+}
+
+test('the last save of an ending session can still report cleanup owed', async t => {
+  let looks = 0;
+  const prior = await endingSession(t, async (state, handle) => {
+    if (++looks === 1) return 'before';
+    await writeFile(state, JSON.stringify({ handle, lastView: { cleanup: { state: 'unconfirmed' } } }));
+    return 'after';
+  });
+  await assert.rejects(prior.open(), { code: 'route_conflict' });
+  assert.equal((await json(prior.state)).lastView.cleanup.state, 'unconfirmed');
+});

@@ -12,6 +12,7 @@
 // held lease back with adoptRouteLease. Helpers the detached controller starts end with it (startHelperLifeline).
 import { failedProof, statedFailure } from './proof-failure.mjs';
 import net from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { readFile, unlink, open, rename, rm } from 'node:fs/promises';
@@ -312,10 +313,12 @@ export async function openAttachedRoute(request, deps = {}) {
         if(prior) {
           const state=await readJson(join(directory,'state.json')),control=await readJson(join(directory,'control.json'));
           const running=async()=>control?.startIdentity&&!await bootEnded(control.bootId,deps.bootId)&&await processIdentity(control.pid)===control.startIdentity;
-          const settled=prior.execution==='generic-session-v1'&&state?.handle?.id===prior.handle?.id&&state?.handle?.generation===prior.handle?.generation&&state?.lastView?.cleanup?.state==='confirmed';
+          let settled=prior.execution==='generic-session-v1'&&state?.handle?.id===prior.handle?.id&&state?.handle?.generation===prior.handle?.generation&&state?.lastView?.cleanup?.state==='confirmed';
           let live=await running();
           // A confirmed close is answered before its controller has exited. That controller holds nothing any more: wait for its end.
           for(const until=performance.now()+ENDING_MS;live&&settled&&performance.now()<until;live=await running())await new Promise(resolve=>setTimeout(resolve,50));
+          // A final write while the controller was ending can still record cleanup debt.
+          if (settled && !live) settled = isDeepStrictEqual(state, await readJson(join(directory, 'state.json')));
           if(!settled||live){
             const refusal=settled?gozarError('busy','The helper process of the earlier session on this port is still ending; try again in a moment')
               :gozarError('route_conflict','A retained session already owns this directory');
