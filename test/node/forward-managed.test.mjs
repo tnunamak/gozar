@@ -3187,3 +3187,15 @@ for (const stage of ['stop', 'confirmation']) test(`an unsaved ${stage} shows th
   const done = await f.run.stop();
   assert.deepEqual([done.status, done.cleanup.state, done.error], ['off', 'confirmed', null]);
 });
+
+test('an outage is announced once even if its first save fails and the next look retries it', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle), failCommit: true });
+  const events = [];
+  for (const name of ['down', 'back']) f.run.on(name, event => events.push([name, event.downSince]));
+  await f.run.markDown().catch(error => assert.equal(error.code, 'EIO'));
+  await f.run.markDown();
+  assert.equal(f.record().downSince, iso(1000));
+  await f.run.observeVerified('https://back.fixture.example');
+  await Promise.resolve();
+  assert.deepEqual(events, [['down', iso(1000)], ['back', iso(1000)]]);
+});

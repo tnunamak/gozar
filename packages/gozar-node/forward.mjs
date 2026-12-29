@@ -2647,7 +2647,7 @@ export class ManagedRun {
     if (listening) this.sayBack(since, at); else this.emit('down', { downSince: at });
   }
 
-  /** The route is not provably published: withdraw the url at once, persist the outage, then notify. */
+  /** Withdraw the address and announce the outage immediately, even if saving has to wait. */
   async markDown(cause = 'unknown') {
     this.currentUrl = null;
     const fresh = !(this.closing || this.stopped || this.downSince);
@@ -2655,9 +2655,10 @@ export class ManagedRun {
     if (fresh) { this.downSince = at; this.downCause = this.causeHint && cause !== 'sleep' ? this.causeHint : cause; }
     this.causeHint = null;
     if (this.proof) this.setProof(null); else this.touch();
-    if (!fresh) return;
-    await this.save(content => ({ ...content, downSince: at }));
-    if (!this.targetGone) this.emit('down', { downSince: at });
+    if (fresh && !this.targetGone) this.emit('down', { downSince: at });
+    // Retry a failed write on the next observation without announcing a second outage.
+    if (!this.closing && !this.stopped && this.downSince && this.record?.downSince !== this.downSince)
+      await this.save(content => this.downSince ? { ...content, downSince: this.downSince } : null);
   }
 
   // --- Re-establishment: confirmed old cleanup, then a fresh scoped operation, bounded -------------
