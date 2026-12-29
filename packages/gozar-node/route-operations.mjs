@@ -4,6 +4,7 @@ import {readdir,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {canonicalHome,trustedDirectory,privateDirectory,readRecord,withExclusiveLock} from './service-state.mjs';
 import {isProcessLockName} from './process-lock.mjs';
+import {processIdentity} from './process-identity.mjs';
 import {atomicWrite} from './journal.mjs';
 import {batches,historyRecords,inventoryReader} from './history-reader.mjs';
 import {canonicalDigest,peekConsentGrant} from './consent-token.mjs';
@@ -465,7 +466,7 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
    Array.isArray(deps.adapters)&&deps.adapters.some(adapter=>adapter.id===bootstrap.adapterId);
  // The generic controller authenticates the live incarnation. A subsequent disk
  // binding check prevents a replacement during the await from acquiring its reply.
- const observe=async(root,bootstrap,handle,fallback)=>{
+ const observe=async(root,bootstrap,handle,fallback,savedRelease)=>{
   if(!boundContext(bootstrap))return history(fallback);
   try{
    const {observeAttachedRoute}=await import('./attached-route.mjs');
@@ -474,12 +475,20 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
    const after=await optionalRead(join(root,'bootstrap.json'));
    if(!after||canonicalDigest(after)!==canonicalDigest(bootstrap)||!sameHandle(view.handle,handle))
     throw gozarError('route_conflict','Controller binding changed during enumeration');
-   current.set(routeKey(handle),{view,expiresAtMs,root,bootstrap});
+   current.set(routeKey(handle),{view,expiresAtMs,root,bootstrap,savedRelease});
    return view;
   }catch(error){
    if(error.code==='route_conflict')throw error;
    return history(fallback);
   }
+ };
+ // Signal zero only checks existence. Avoid a process lookup (ps on macOS)
+ // for every dead controller. A reused PID cannot speak for this session.
+ const sessionAlive=async root=>{
+  const control=optional(join(root,'control.json'));
+  if(!Number.isSafeInteger(control?.pid)||control.pid<1||!control.startIdentity)return false;
+  try{process.kill(control.pid,0);}catch(error){if(error.code==='ESRCH')return false;}
+  return await processIdentity(control.pid)===control.startIdentity;
  };
  await lifecycle(false);
  for await(const entry of batches(await names(join(home,'attached')))){
@@ -517,9 +526,10 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
    if(handle?.kind!=='session'||typeof handle.id!=='string'||!handle.id.startsWith(entry.name+':')||handle.generation!==1||
       bootstrap.home!==home||!record?.lastView||!sameHandle(record.handle,handle)||!sameHandle(record.lastView.handle,handle))
     throw gozarError('provider_unavailable','The generic session recovery binding is unreadable');
+   const released=record.phase==='released'||record.lastView.cleanup?.state==='confirmed';
    const view=record.resourceRemoval?referenceCleanupDebt(record.lastView):
-    record.phase==='released'||record.lastView.cleanup?.state==='confirmed'?record.lastView:
-    await observe(root,bootstrap,handle,record.lastView);
+    released&&(!boundContext(bootstrap)||!await sessionAlive(root))?record.lastView:
+    await observe(root,bootstrap,handle,record.lastView,released?record:undefined);
    put({...view,operationId:bootstrap.operationId??view.operationId??null},record.resourceRemoval?30:view.cleanup?.state==='confirmed'?40:10);
    continue;
   }
@@ -549,6 +559,9 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
   if(!record){put(history(observed.view),20);continue;}
   if(!sameHandle(record.handle,observed.view.handle))throw gozarError('route_conflict','Controller generation changed');
   if(record.resourceRemoval)put(referenceCleanupDebt(record.lastView),30);
+  // Only a new release can supersede the controller that answered after
+  // this exact saved release. Later removal receipts still take precedence.
+  else if(observed.savedRelease&&canonicalDigest(record)===canonicalDigest(observed.savedRelease))continue;
   else if(record.phase==='released'||record.lastView?.cleanup?.state==='confirmed')put(record.lastView,40);
   else if(record.phase==='failed'||record.phase==='blocked')put(history(observed.view),20);
  }
