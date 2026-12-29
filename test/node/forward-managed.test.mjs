@@ -3172,3 +3172,18 @@ test(`a restart waits for a previous holder to finish: ${code}`, async t => {
   assert.equal(result?.status, 'on', JSON.stringify(result?.error));
   assert.equal(s.w.routes.size, 1);
 });
+
+for (const stage of ['stop', 'confirmation']) test(`an unsaved ${stage} shows the stop is still owed and a retry can finish`, async () => {
+  const record = inertRecord(inertHandle);
+  const f = inertManagedRun({ record, failCommit: true, release: async () => {},
+    api: { closeRoute: async () => ({ cleanup: { state: 'confirmed' } }) } });
+  if (stage === 'confirmation') record.run.phase = 'stopping';
+  f.run.runIdentity = record.run;
+  await assert.rejects(f.run.stop(), { code: 'EIO' });
+  const { status, cleanup, error, exposure } = f.run.snapshot();
+  assert.deepEqual([status, cleanup.state, error?.code, exposure], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt', 'unknown']);
+  assert.deepEqual(f.record().run.handle, inertHandle);
+  f.run.releaseManager = async () => {};
+  const done = await f.run.stop();
+  assert.deepEqual([done.status, done.cleanup.state, done.error], ['off', 'confirmed', null]);
+});

@@ -2835,7 +2835,7 @@ export class ManagedRun {
     //    next start or settle. Then wait out every in-flight effect (allocation and its custody write,
     //    removals, a setup step), so the settlement below sees, and cleans up, exactly what they created.
     try { await this.writeTombstone(); }
-    catch (error) { await this.releaseLease(); throw error; }
+    catch (error) { this.owedUnsaved(); await this.releaseLease(); throw error; }
     while (this.inflight.size) await Promise.all([...this.inflight]);
     // 3. Settle everything the run owns — setup operation, unrecorded allocation, route — and persist the
     //    outcome; only then (and only on confirmed cleanup) resolve. Otherwise the debt is persisted with its
@@ -2844,7 +2844,15 @@ export class ManagedRun {
     this.touch();
     this.forgetMark();
     await this.endRouteLease();
-    try { await this.settleOwned('Cleanup of this managed run is unconfirmed'); }
+    try {
+      await this.settleOwned('Cleanup of this managed run is unconfirmed');
+      this.unsavedDebt = false;
+      this.failure = null;
+    } catch (error) {
+      if (this.record?.cleanup?.certainty !== 'unconfirmed') this.owedUnsaved();
+      else { this.unsavedDebt = false; this.failure = publicFailure(normalizeError(error)); }
+      throw error;
+    }
     finally { clearTimeout(this.expiryTimer); await this.releaseLease(); this.touch(); }
   }
 }
