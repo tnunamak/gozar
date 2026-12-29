@@ -1844,7 +1844,9 @@ export class ManagedRun {
           throw fault;
         }
         if (fault.code === 'route_not_found') return null;
-        if (!this.record.run.handle || fault.code === 'cleanup_debt') throw fault;
+        // A refused pause is still our rule. Only losing its recovery reference or
+        // committing a stopped run takes it out of this loop.
+        if (!this.record.run.handle) throw fault;
         wait = error.waitWords ?? personWords(fault, attempt) ?? this.waitWords;
       }
       this.waitWords = wait;

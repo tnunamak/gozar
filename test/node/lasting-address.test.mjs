@@ -433,3 +433,21 @@ test('a refused pause retains the rule and its address through the next start', 
   assert.equal(back.address?.url, url);
 });
 });
+
+test('a refused pause while another program answers is retried without giving up the address', async t => {
+  const { w, route, url } = await onAt8443(t);
+  const send = w.daemon.request;
+  let refused = false;
+  w.daemon.request = request => {
+    if (request.method !== 'POST' || refused) return send(request);
+    refused = true;
+    return { status: 500, headers: {}, body: '' };
+  };
+  await w.atPort('other');
+  const closed = await until(route, now => now.error || (isDown(now) && now.exposure === 'none'));
+  assert.equal(refused, true);
+  assert.equal(closed.error, null);
+  assert.deepEqual(open(w), []);
+  await w.atPort('app');
+  assert.equal((await until(route, isOn)).address.url, url);
+});
