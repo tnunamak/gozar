@@ -1100,6 +1100,15 @@ export class ManagedRun {
     return row.handle;
   }
 
+  async recoverOperation(operationId) {
+    try { return await this.journaledRoute(operationId); }
+    catch (error) {
+      const fault = normalizeError(error);
+      if (!this.managed || (this.rebuilding && !this.resumes)) throw fault;
+      throw await this.removalError('The earlier opening left an unresolved operation', { refused: !canPass(fault) });
+    }
+  }
+
   /** Settle one reserved setup operation by its exact reference: terminal already, or cancelled and read back. */
   async settleSetup({ operationId, provider }, { reportFault = false } = {}) {
     const reference = { home: this.home, owner: this.owner, providerId: provider, operationId };
@@ -1585,8 +1594,8 @@ export class ManagedRun {
       else owed = true;
     }
     if (record.run.operationId && !record.run.handle) {
-      // A missing handle is not proof of no effects: an unreadable journal rejects here, record untouched.
-      const handle = await this.journaledRoute(record.run.operationId);
+      // An unreadable journal leaves the operation in custody until a later try can account for it.
+      const handle = await this.recoverOperation(record.run.operationId);
       record = await this.save(content => handle ? { ...content, run: { ...content.run, handle } }
         : { ...content, run: { ...content.run, operationId: null } });
     }
@@ -2729,7 +2738,7 @@ export class ManagedRun {
     let record = await this.readRecord();
     if (record?.run.operationId && !record.run.handle && !this.handle) {
       // A try whose result was never saved may have opened a route: the library's journal names it.
-      const opened = await this.journaledRoute(record.run.operationId);
+      const opened = await this.recoverOperation(record.run.operationId);
       if (opened) { await this.recordHandle(opened, undefined, undefined); record = this.record; }
     }
     const handle = record?.run.handle ?? this.handle;

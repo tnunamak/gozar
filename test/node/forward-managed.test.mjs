@@ -3207,3 +3207,13 @@ test('a failed start shows the next action in its snapshot', async () => {
   await rejects(run.begin(), 'setup_required');
   assert.deepEqual(run.snapshot().error.nextAction, action);
 });
+
+for (const when of ['reconcile', 'settleLost']) test(`an unreadable allocation journal shows cleanup owed during ${when}`, async () => {
+  const record = inertRecord();
+  record.run.operationId = 'opening';
+  const f = inertManagedRun({ record, api: { listRoutes: fails('ambiguous_route') } });
+  f.run.resumes = true;
+  await rejects(f.run[when](record), 'cleanup_debt');
+  assert.equal(f.run.snapshot().status, 'cleanup-unconfirmed');
+  assert.equal(f.record().run.operationId, 'opening');
+});
