@@ -237,8 +237,13 @@ const commandsRun = {
       catch (cause) {
         const { recoveryHistory } = await import('./route-view.mjs');
         const message = 'Stdin closed during startup. Route cleanup is unconfirmed.';
-        const retry = instructionAction('retry-close', 'Retry route cleanup',
-          `Save this handle in FILE and run gozar close --handle-file FILE in the same home.\n${JSON.stringify(view.handle)}`);
+        // readRef accepts { home, handle }. Keep the path in the file so the
+        // command needs no shell quoting, even when the home contains spaces.
+        const customHome = ref.home !== defaultHome();
+        const retry = instructionAction('retry-close', 'Retry route cleanup', customHome && !options.json
+          ? `Save the following JSON in FILE, then run the command below.\n${JSON.stringify(ref)}\ngozar close --handle-file FILE`
+          : `Save this handle in FILE and run gozar close --handle-file FILE in the same home.\n${JSON.stringify(view.handle)}`);
+        if (customHome && options.json) retry.record = ref;
         const error = gozarError('cleanup_debt', message, retry, cause);
         error.route = recoveryHistory(view, message);
         throw error;
