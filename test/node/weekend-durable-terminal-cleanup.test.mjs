@@ -56,3 +56,17 @@ test('a confirmed close cannot settle an unrelated request that reused the same 
   await save();
   assert.equal((await retainedOperationView(f)).cleanup.state, 'unconfirmed');
 });
+
+test('legacy receipts for several openings cannot identify the operation of a bare handle', async t => {
+  const f = await fixture(t);
+  f.record.phase = 'terminal';
+  f.record.view = releasedView(f.record.view, f.handle);
+  await f.save();
+  const operationId = 'another-closed-opening';
+  const name = createHash('sha256').update(JSON.stringify([f.owner, operationId])).digest('hex') + '.json';
+  const other = { ...f.record, operationId, view: { ...f.record.view, operationId } };
+  await writeFile(join(f.home, 'operations', name), JSON.stringify(other), { mode: 0o600 });
+  const view = await retainedOperationView(f);
+  assert.equal(view.cleanup.state, 'confirmed');
+  assert.equal(view.operationId ?? null, null);
+});

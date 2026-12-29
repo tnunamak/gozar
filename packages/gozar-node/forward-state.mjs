@@ -143,9 +143,10 @@ export async function forwardManagerPath({ home, app } = {}) {
 function validateHandle(handle) {
   if (handle === null) return null;
   requireFields(handle, ['kind', 'id', 'generation'], 'run.handle');
+  // A refused durable request can leave a generation-zero recovery handle. It names no live address.
   if (!['session', 'attached', 'durable', 'external'].includes(handle.kind) ||
       typeof handle.id !== 'string' || !OPAQUE.test(handle.id) ||
-      !Number.isSafeInteger(handle.generation) || handle.generation < 1)
+      !Number.isSafeInteger(handle.generation) || handle.generation < (handle.kind === 'durable' ? 0 : 1))
     throw gozarError('invalid_input', 'run.handle must be a structured SDK handle or null');
   return {kind: handle.kind, id: handle.id, generation: handle.generation};
 }

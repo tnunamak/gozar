@@ -6,11 +6,11 @@ import {canonicalHome,trustedDirectory,privateDirectory,readRecord,withExclusive
 import {isProcessLockName} from './process-lock.mjs';
 import {atomicWrite} from './journal.mjs';
 import {canonicalDigest,peekConsentGrant} from './consent-token.mjs';
-import {unknownProperties,projectSession,projectDurable,projectExternal,recoveryHistory,propertiesFor} from './route-view.mjs';
+import {unknownProperties,projectSession,projectDurable,projectExternal,recoveryHistory,releasedView,propertiesFor} from './route-view.mjs';
 import {ownershipFor} from './adapter-runtime.mjs';
 import {enrichRoute} from './embedding-state.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
-import {gozarError,instructionAction} from './error-normalizer.mjs';
+import {gozarError,instructionAction,normalizeError,errorTargets} from './error-normalizer.mjs';
 import {cleanupRecovery} from './embedding-projections.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const optionalRead=async path=>{try{return await readRecord(path);}catch(error){if(error.code==='ENOENT')return null;throw error;}};
@@ -211,6 +211,9 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
   record.view=recovered?{...recovered,operationId:request.operationId}:{...record.view,state:'uncertain',routeState:'cleanup-unconfirmed',cleanup:{state:'unconfirmed',nextAction:null},published:null};
   // A failure whose own view confirms cleanup (a refusal before any resource existed) is settled, not retained as recovery debt.
   if(recovered&&record.view.cleanup?.state==='confirmed')record.phase='terminal';
+  // Mapping e.g. port_occupied to route_conflict creates a new error. Attach the recovery handle
+  // to that error so a caller need not reconstruct this request from an earlier route's receipt.
+  if(record.view.handle.kind==='durable'&&Object.hasOwn(errorTargets,error.code))error=normalizeError(error);
   error.route=await persist(record);throw error;
  }
 }
@@ -414,6 +417,8 @@ export async function retainedOperationView({home,handle,owner}={}){
   handle.kind==='durable'&&record.phase==='allocated'&&record.view.cleanup?.state==='none'&&
   receipts.some(receipt=>receipt.owner===record.owner&&receipt.operationId===record.durableOperationId)));
  if(debt)return recoveryHistory(structuredClone(debt.view),'Retained operation has no confirmed provider absence; retry cleanup with the original provider available.');
+ // The bare handle cannot tell us which of several old operations the caller meant.
+ if(handle.kind==='durable'&&matches.length>1)return releasedView(null,handle);
  return structuredClone(receipts[0].view);
 }
 
