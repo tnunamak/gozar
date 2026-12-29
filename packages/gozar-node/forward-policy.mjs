@@ -51,7 +51,7 @@
 //     Offered for account-free candidates under any accounts policy, and for all others only after
 //     the caller explicitly set accounts: 'allow-setup'. A candidate that offers nothing real is
 //     never turned into a fictional step.
-//   { outcome: 'requirements_unsatisfied', code: 'requirements_unsatisfied', message, unmet, nextAction: null }
+//   { outcome: 'requirements_unsatisfied', code: 'requirements_unsatisfied', message, unmet, unread, nextAction: null }
 //     One row per considered entry, in input order: { provider, kind, missing, policyChanges }.
 //     `missing` is a closed vocabulary of observed facts: 'usage' (no typed forward kind, or the
 //     kind is unsupported), 'detect-only' (never executed), 'not offered' (this release holds the way back), 'public-internet-https', 'traffic-
@@ -269,5 +269,7 @@ export function selectForwardCandidate({ candidates, policy = {}, needs, way } =
       : defaultNeeds(activeNeeds) ? 'No public HTTPS provider meets the requested account and address policy.'
       : 'No provider meets the requested reach, account and address policy.', nextAction: null,
     unmet: entries.map(({ entry }) => ({ provider: typeof entry.candidate.providerId === 'string' ? entry.candidate.providerId : null,
-      kind: entry.kind, missing: missingFacts(entry, activePolicy), policyChanges: policyChangesFor(entry, activePolicy) })) };
+      kind: entry.kind, missing: missingFacts(entry, activePolicy), policyChanges: policyChangesFor(entry, activePolicy) })),
+    // Providers whose state could not be read just now: what they miss says nothing yet.
+    unread: entries.filter(({ entry }) => entry.candidate.setup?.state === 'unknown').map(({ entry }) => entry.candidate.providerId) };
 }

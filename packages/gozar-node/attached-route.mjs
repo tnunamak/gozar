@@ -59,6 +59,8 @@ export const LEASE_EXPIRY_MS = 20_000;
 // After the owner is lost, owned removal gets this long, and each local forwarding close gets LOCAL_CLOSE_MS.
 // The controller then exits whatever is still owed; the debt stays in its journal.
 const OWNER_LOSS_TEARDOWN_MS = 30_000, LOCAL_CLOSE_MS = 5_000;
+// How long an open waits for the controller of an earlier session that is settled and only still exits. It holds the reservation lock (30 s) meanwhile.
+const ENDING_MS = 10_000;
 // How long a failed first check waits for the end of the provider's program, before it counts as a failure of the check alone.
 const PROVIDER_EXIT_MS = 1_000;
 const within = (ms, work) => { let timer; return Promise.race([Promise.resolve().then(work).then(() => true, () => false), new Promise(resolve => { timer = setTimeout(resolve, ms, false); })]).finally(() => clearTimeout(timer)); };
@@ -308,9 +310,14 @@ export async function openAttachedRoute(request, deps = {}) {
         const prior=await readJson(join(directory,'bootstrap.json'));
         if(prior) {
           const state=await readJson(join(directory,'state.json')),control=await readJson(join(directory,'control.json'));
-          const live=control?.startIdentity&&!await bootEnded(control.bootId,deps.bootId)&&await processIdentity(control.pid)===control.startIdentity;
-          if(prior.execution!=='generic-session-v1'||state?.handle?.id!==prior.handle?.id||state?.handle?.generation!==prior.handle?.generation||state?.lastView?.cleanup?.state!=='confirmed'||live){
-            const refusal=gozarError('route_conflict','A retained session already owns this directory');
+          const running=async()=>control?.startIdentity&&!await bootEnded(control.bootId,deps.bootId)&&await processIdentity(control.pid)===control.startIdentity;
+          const settled=prior.execution==='generic-session-v1'&&state?.handle?.id===prior.handle?.id&&state?.handle?.generation===prior.handle?.generation&&state?.lastView?.cleanup?.state==='confirmed';
+          let live=await running();
+          // A confirmed close is answered before its controller has exited. That controller holds nothing any more: wait for its end.
+          for(const until=performance.now()+ENDING_MS;live&&settled&&performance.now()<until;live=await running())await new Promise(resolve=>setTimeout(resolve,50));
+          if(!settled||live){
+            const refusal=settled?gozarError('busy','The helper process of the earlier session on this port is still ending; try again in a moment')
+              :gozarError('route_conflict','A retained session already owns this directory');
             const retainedIdentity=prior.handle?.kind===handle.kind&&prior.handle.id===handle.id&&prior.handle.generation===handle.generation;
             throw retainedIdentity?refusal:refusedBeforeStart(refusal,handle,request);
           }
@@ -1059,7 +1066,7 @@ export async function runAttachedController(directory, runtime = {}) {
     ...(session ? { session: { request: bootstrap.request, handle, directory, gate: () => gate, runtime, operationId: bootstrap.operationId ?? null, owner: bootstrap.owner ?? null,
       // An owned provider process that exits by itself ends the session through the same removal as an explicit close.
       // First the adapter may say that a person ended it: the route is withdrawn at once, and its removal waits for that answer.
-      onProviderLoss: async exit => { askWhoEnded(exit); providerGone(); await release(); if (lease.cleanup.state === 'confirmed') finish(); } } } : {}) });
+      onProviderLoss: async exit => { askWhoEnded(exit); providerGone(); await release(); finishRemoved(); } } } : {}) });
   // The effect is admitted for generation 1: a new route. Receipts carry the generation create returns.
   const context = bindConfiguration({ ...read, generation: 1, ...(admitted ?? {}) }, adapter.id);
 
@@ -1429,6 +1436,9 @@ export async function runAttachedController(directory, runtime = {}) {
       .then(byHand => { if (byHand === true) lease.reason = 'ended-outside'; }, () => {});
   }
 
+  // With the route removed and the host gone, only a later host can release the configuration reference, from the record: no retry here can.
+  function finishRemoved() { if (lease.cleanup.state === 'confirmed' || (resourceRemoval && resolverLost)) finish(); }
+
   function release() {
     proofAbort.abort();
     patience.reset();
@@ -1653,7 +1663,12 @@ export async function runAttachedController(directory, runtime = {}) {
     const awake = observeClock();
     if (ownerLost) return;
     // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
-    if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) { lastBeat = awake; release().then(()=>{if(lease.cleanup.state==='confirmed')finish();}); return; }
+    if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) {
+      lastBeat = awake;
+      // What could not be saved is tried again at the next tick: the controller doesn't end before its record says what is owed.
+      release().then(finishRemoved, () => {});
+      return;
+    }
     if ((ownerLease.kind === 'heartbeat' || startEnded()) && ownerAbsent(awake)) { void abandonOwnerless(); return; }
     const next = patience.tick(awake, Boolean(verification));
     if (next === 'check') void verify().catch(() => {});

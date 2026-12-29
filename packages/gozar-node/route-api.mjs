@@ -17,6 +17,7 @@ import { peekConsentGrant } from './consent-token.mjs';
 import { projectExternal } from './route-view.mjs';
 import { resolveClientAddress } from './ingress.mjs';
 import { gozarError, normalizeError } from './error-normalizer.mjs';
+import { networkFailure } from './faults.mjs';
 import { registryIdentity } from './registry-identity.mjs';
 import { createEmbeddingServices, publicMigrationDetails } from './embedding-services.mjs';
 import { bundledLineage } from './registry-lineage.mjs';
@@ -99,7 +100,7 @@ export function createRouteApi(deps = {}) {
       const review=setupConsentReview({registryId:resolved.registryId,adapter,providerId:adapter.id,configuration,draftId,action,facts:catalogFactsFor(inspection&&inspection.live!==false?inspection:{adapter})});
       return {...safeSetupAction(action),consent:consentSnapshot(review),...(!needsSetupOperation(action)&&{review:{canonicalInput:review.canonicalInput}})};
     } }); };
-  const publicError=cause=>{const normalized=normalizeError(cause),error=gozarError(normalized.code,normalized.message,normalized.nextAction?(needsSetupOperation(normalized.nextAction)?safeSetupAction(normalized.nextAction):structuredClone(normalized.nextAction)):null);if(normalized.route)error.route=structuredClone(normalized.route);if(['ended-outside','other-account'].includes(normalized.reason))error.reason=normalized.reason;if(cause?.code==='configuration_migration_required'){const migration=publicMigrationDetails(cause.migration);if(migration){error.reason=migration.reason;error.migration=migration;}}return error;};
+  const publicError=cause=>{const normalized=normalizeError(cause),error=gozarError(normalized.code,normalized.message,normalized.nextAction?(needsSetupOperation(normalized.nextAction)?safeSetupAction(normalized.nextAction):structuredClone(normalized.nextAction)):null);if(normalized.route)error.route=structuredClone(normalized.route);if(['ended-outside','other-account'].includes(normalized.reason))error.reason=normalized.reason;else if(networkFailure(cause))error.reason='network';if(cause?.code==='configuration_migration_required'){const migration=publicMigrationDetails(cause.migration);if(migration){error.reason=migration.reason;error.migration=migration;}}return error;};
   const guard = async action => { try { return structuredClone(await action()); } catch (error) { throw publicError(error); } };
   const setupDeps=async request=>{
     const context=await shared(request);

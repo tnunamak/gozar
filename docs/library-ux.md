@@ -226,13 +226,37 @@ observation doesn't rewrite the first cause. After two failed proof checks Gozar
 removes the route, confirms removal and opens a replacement under the same approval. It
 turns `on` only once the replacement is proven.
 
+The check of a session route ends at Gozar's own gate, so it does not say whether the app behind it still
+listens. Gozar therefore also looks every 5 seconds whether something accepts a connection on the app's port. While
+the port refuses, visitors get an error 502 and the route is `down` with `down.cause: 'app-not-listening'`. Gozar only shows
+this: it keeps the route, removes and opens nothing, and the same address is `on` again when the app listens
+on that port again. Another program that takes the port is not noticed.
+
 While the app wants the route (its intent is on), Gozar does not give up: a lost route is retried
-until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. When
-the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
+until it is back, with `down.since` kept from the start of the outage and `down.retrying: true`. The same
+holds for a start that brings back an approved route that was on, or was being retried, when the app or the
+computer ended: until it succeeds the route is `down`, not `off`. The removal of the earlier route is retried in the
+same way while it gets no answer. A start of a route that was never on ends with `error`.
+
+Such a start waits only for a fault that can pass by itself. Any other ends the wait: the route is `off` with
+`error`, as at a first start, and the approval stays for the next `forward.start`. Once the route has been on in this
+process, no fault ends the retrying. `down.words` then says what is wrong when only a person can end it, or when a helper
+process does not end; show them. Examples are an approved service
+that can no longer give what the app needs (`requirements_unsatisfied`), a service that needs a sign-in
+(`setup_required`), another program that holds the address (`route_conflict`) and a refused approval
+(`consent_mismatch`).
+
+When the computer wakes from sleep, or its clock jumps, the proof taken before is dropped and the route is
 proven again at once (`down.cause: 'sleep'` meanwhile); when its network interfaces change, the route
 is proven again at once too (`down.cause: 'network'` if that check fails). With no usable network at all,
 or while every check fails on the network, the route is `down` with `down.cause: 'network'`; Gozar
-removes and opens nothing then, and proves the route again when the network is back. After the computer
+removes and opens nothing then, and proves the route again when the network is back. A check fails on the
+network when this computer has no path out or cannot reach the name server. A name server that answers was
+reached, so a name it does not know still counts against the route. The name server that a public check asks is a fixed one (`1.1.1.1`). When that one is out of reach, Gozar also asks the
+name server of this computer for the address, and for `example.com` to see whether it works. This second look never
+proves the route. It counts against the route only when it shows that the network works and the address is gone: the
+name does not exist, or something other than the app answers there with a valid certificate.
+Calls of the route API that fail for this cause carry `reason: 'network'` on the error. After the computer
 restarts, a session route from before the restart ended with it: the next start does not wait for it or
 take it back. It asks the library to remove it, which finishes the removal from the saved record, and opens
 a new route as soon as that removal is confirmed. When the library still reports cleanup it could not
@@ -335,14 +359,18 @@ Who holds the route after `release()` depends on its kind:
 
 - A session route that reaches the app through Gozar's gate is tied to the app by a lease. Its
   controller keeps the route for a grace period of about 20 seconds of awake time after the app's
-  last beat, then removes it by itself, unless the next `forward.start` takes the lease back first.
+  last beat, then removes it by itself, unless `forward.start` takes the route back first. Only the program
+  run that opened the route can do that, with the same route API: after `release()`, for example. A restarted program can
+  take back the lease, but not prove the route again, so its session route is removed and another one opened under the same approval, so the address may change
+  (`change`). [Why, and what taking it back would need](design/session-route-after-restart.md).
 - A lasting route, and an address the person runs themselves, stay until `stop()` or
   `settle({ app, intent: 'off' })`.
 
 Until a process manages the app again, `exposure` is `'unknown'`, because the saved record still
-names the route. The next `forward.start` takes the route back when it still qualifies, or confirms
-that it was removed; a removal it cannot confirm is shown as cleanup owed (`cleanup-unconfirmed`), and
-nothing new opens beside it. `settle({ app, intent: 'off' })` removes the route without starting it.
+names the route. The next `forward.start` takes the route back when it still qualifies (a session route only
+within the same program run, as above), or removes it and confirms that before it opens another; a
+removal it cannot confirm is shown as cleanup owed (`cleanup-unconfirmed`), and nothing new opens beside it.
+`settle({ app, intent: 'off' })` removes the route without starting it.
 
 `owner` makes the route use the provider settings and credentials the app saved under that
 owner (through the configuration calls), so the host does not admit a second owner for `forward`.

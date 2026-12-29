@@ -281,7 +281,7 @@ export interface ProofFailure {
   step: 'name-server' | 'connect' | 'tls' | 'request' | 'answer' | 'check';
   /** Which request of the proof was out; `null` before the first and for a step that is no request. */
   request: 'identity' | 'stream' | 'application' | null;
-  /** A system error code or Gozar's own word for it, such as `ECONNREFUSED`, `TIMEOUT`, `HTTP_502` or `DNS_NO_ADDRESS`. Not a `GozarErrorCode`. */
+  /** A system error code or Gozar's own word for it, such as `ECONNREFUSED`, `TIMEOUT`, `HTTP_502`, `DNS_NO_ADDRESS` or `HOST_UNREACHABLE` (the name server answered, but nothing leads to the host). Not a `GozarErrorCode`. */
   reason: string;
   elapsedMs: number;
   /** The time limit that ended it: one request's, the probe's, or the whole proof's. */
@@ -337,15 +337,16 @@ export type GozarErrorCode =
   | 'provider_unavailable' | 'cleanup_debt' | 'unsupported' | 'ambiguous_route' | 'busy' | 'internal_error'
   | 'configuration_stale'|'configuration_in_use'|'secret_in_use'|'secret_backend_locked'|'secret_backend_unavailable'
   | 'host_policy_denied'|'artifact_integrity_failed'|'configuration_migration_required'|'proof_refresh_unsupported'|'operation_conflict'|'step_changed';
-// 'busy': a lock is held; retry after a pause. 'internal_error': an unexpected Gozar fault.
+// 'busy': a lock is held, or the helper process of an earlier session on the same port is still ending; retry after a pause. 'internal_error': an unexpected Gozar fault.
 
 export type GozarError = { schemaVersion: 1; error: { code: GozarErrorCode; message: string; nextAction: Action | null } };
 
 /** What JS callers catch: `.code` and `.nextAction` carry the same data as the CLI GozarError envelope. */
 export interface GozarThrownError extends Error { code: GozarErrorCode; nextAction: Action | null;route?:RouteView;
   /** With `stopped_by_user`: 'ended-outside' when somebody ended or changed the address outside Gozar; absent for a stop by the user.
-   * With `provider_unavailable`: 'other-account' when the provider is signed in to another account than the one the address was made with. */
-  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside'|'other-account';migration?:import('./embedding-contract.js').ConfigurationMigration }
+   * With `provider_unavailable`: 'other-account' when the provider is signed in to another account than the one the address was made with.
+   * 'network' when the call failed because this computer has no network path: it says nothing about the route. */
+  reason?:import('./embedding-contract.js').ConfigurationMigrationReason|'ended-outside'|'other-account'|'network';migration?:import('./embedding-contract.js').ConfigurationMigration }
 
 // --- Results and records ------------------------------------------------------------------------
 
@@ -906,7 +907,8 @@ export type RouteSnapshot = {
   way: null | { id: string; kind: 'durable' | 'session' | 'attached'; lifetime: 'lasting' | 'session'; words: { name: string }; provider: ForwardProvider };
   step: RouteStep | null;
   progress: null | { stage: 'checking' | 'opening' | 'proving'; words: string };
-  down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'unknown'; retrying: boolean; words: string };
+  /** 'app-not-listening': the route stands, but nothing listens on the app's own port, so every visitor gets an error. */
+  down: null | { since: string | null; cause: 'network' | 'provider' | 'sleep' | 'address-changed' | 'app-not-listening' | 'unknown'; retrying: boolean; words: string };
   /** 'unconfirmed' with `next` while an earlier route's removal is unconfirmed after its provider withdrew it. */
   cleanup: { state: 'none' | 'unconfirmed' | 'confirmed'; next: null | { words: string; retrying: boolean } };
   protection: RouteProtection;

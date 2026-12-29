@@ -19,9 +19,11 @@ import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { stopController } from '../../packages/gozar-node/controller-start.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
 import { acquireProcessLock } from '../../packages/gozar-node/process-lock.mjs';
+import { processIdentity } from '../../packages/gozar-node/process-identity.mjs';
 import { createForward, exposureOf, ManagedRun, mayTreatAsLocal, readExposure, sendRefusal } from '../../packages/gozar-node/forward.mjs';
 import { createGozar } from '../../packages/gozar-node/api.mjs';
 import { consentReview } from '../../packages/gozar-node/consent-facts.mjs';
+import { verification } from '../../packages/gozar-node/service-state.mjs';
 import { steppedRegistry, candidate, setupAction, routeView } from './forward-managed-fixture.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -972,12 +974,12 @@ test('settle with intent off turns off a route the app left on, without starting
 });
 
 /** A real detached session controller with fixture transport effects; optionally a host's acknowledgment. */
-async function sessionWorld(t, { acknowledge = false, lineage, facts = [] } = {}) {
+async function sessionWorld(t, { acknowledge = false, lineage, facts = [], port: given } = {}) {
   // Registered first, so it runs first: a route still running would write into the scratch home being removed.
   const routes = [];
   t.after(async () => { for (const route of routes) await route.stop().catch(() => {}); });
   const home = await scratch(t);
-  const port = await loopbackApp(t);
+  const port = given ?? await loopbackApp(t);
   // Another registry of the same provider: other provider files (so another registry id) and, with other facts, another approval.
   const registryWith = async ({ facts = [] } = {}) => {
     const made = await fakeRegistry({ id: 'fw-live-session', kinds: ['attached', 'session'], reach: 'internet', transport: 'https', protocols: [], facts });
@@ -1092,6 +1094,40 @@ test('an address the relay drops while the provider stays up is down at the firs
   const off = await route.stop();
   assert.equal(off.cleanup.state, 'confirmed');
   assert.equal(w.transports.size, 0);
+});
+
+test('an app that stops listening behind its address is shown as down, and nothing is removed: the same address is back when it listens again', async t => {
+  let app;
+  const listen = port => new Promise(resolve => { app = http.createServer((req, res) => res.end('fixture-app')); app.listen(port, '127.0.0.1', resolve); });
+  const leave = () => new Promise(resolve => { app.closeAllConnections(); app.close(resolve); });
+  await listen(0);
+  t.after(() => app.listening && leave());
+  const w = await sessionWorld(t, { port: app.address().port });
+  let checked = 0;
+  const api = { ...w.api, routeStatus: async request => { const view = await w.api.routeStatus(request); if (view.verification?.status === 'verified') checked++; return view; } };
+  const route = createForward(api, { home: w.home, pollMs: 200 }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  invariant(route, { get at() { return Date.now(); } });
+  const events = [];
+  for (const type of ['down', 'back', 'change']) route.on(type, () => events.push(type));
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'off', 30000);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  assert.ok(on, 'published');
+  await leave();
+  checked = 0;
+  const down = await until(route, x => x.status === 'down', 3000);
+  assert.ok(down, `still ${route.snapshot().status} while every visitor gets an error`);
+  assert.deepEqual([down.down.cause, down.down.retrying, down.exposure, down.error], ['app-not-listening', true, 'published', null]);
+  // The address itself stays proven through the gate, past the first proof's validity.
+  assert.ok(await waitFor(() => checked >= 2, 30000), 'the address is still checked');
+  const later = route.snapshot();
+  assert.deepEqual([later.status, later.down.since, later.address], ['down', down.down.since, null], 'a check of the address does not turn it on');
+  assert.equal(w.transports.size, 1, 'nothing is removed or opened');
+  await listen(w.port);
+  const back = await until(route, x => x.status === 'on', 5000);
+  assert.equal(back?.address.url, on.address.url, 'the same address');
+  assert.deepEqual(events, ['down', 'back']);
 });
 
 // --- Ways: what the app needs, the plan, a chosen way --------------------------------------------------------
@@ -1399,6 +1435,67 @@ test('an address the relay drops whose removal cannot be confirmed blocks a new 
   await route.stop();
 });
 
+/** The first close leaves the helper process of the removed session alive for `ms`, as on a slow computer. Its place is taken by a process of this test. */
+function slowToEnd(t, w, ms) {
+  const control = join(w.home, `port-${w.port}`, 'control.json');
+  let once = false;
+  return { ...w.api, closeRoute: async request => {
+    const saved = JSON.parse(await readFile(control, 'utf8')), closed = await w.api.closeRoute(request);
+    if (once || closed.cleanup?.state !== 'confirmed') return closed;
+    once = true;
+    assert.ok(await waitFor(async () => await processIdentity(saved.pid) !== saved.startIdentity, 10_000), 'the real one has ended');
+    const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${ms})`], { stdio: 'ignore' });
+    t.after(() => { child.kill('SIGKILL'); });
+    await writeFile(control, JSON.stringify({ ...saved, pid: child.pid, startIdentity: await processIdentity(child.pid) }), { mode: 0o600 });
+    return closed;
+  } };
+}
+
+// Longer than one open waits for it, and shorter.
+for (const ms of [14_000, 2_000]) test(`a lost address is replaced although the helper process of the earlier one needs ${ms / 1000} s more to end`, async t => {
+  const w = await sessionWorld(t);
+  const route = createForward(slowToEnd(t, w, ms), { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 30000)).step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  w.dropped.add(new URL(on.address.url).origin);
+  assert.ok(await until(route, x => x.status === 'down', 30000), 'down');
+  const next = await until(route, x => x.status === 'off' || x.status === 'on' && x.address.url !== on.address.url, 60000);
+  assert.deepEqual([next?.status, next?.error ?? null], ['on', null], JSON.stringify(route.snapshot()));
+});
+
+test('an address turned off and on again at once opens, although the helper process of the earlier one is still ending', async t => {
+  const w = await sessionWorld(t);
+  const gozar = createForward(slowToEnd(t, w, 2_000), { home: w.home });
+  const first = gozar.start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(first);
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you', 30000)).step));
+  await until(first, x => x.status === 'on', 30000);
+  await first.stop();
+  const again = gozar.start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(again);
+  const next = await until(again, x => ['on', 'off', 'needs-you'].includes(x.status), 30000);
+  assert.deepEqual([next?.status, next?.error ?? null], ['on', null], JSON.stringify(again.snapshot()));
+});
+
+test('a real removal that is confirmed but could not be saved is confirmed again, and then the route comes back', async t => {
+  const w = await sessionWorld(t);
+  const { fault, openState } = faultyState();
+  const route = createForward(w.api, { home: w.home, openState }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  w.routes.push(route);
+  const asked = await until(route, x => x.status === 'needs-you', 30000);
+  await route.answer(answerOf(asked.step));
+  const on = await until(route, x => x.status === 'on', 30000);
+  const { handle } = (await openForwardState({ home: w.home, app: 'faravan' }).read()).run;
+  fault.when = next => next.run.id && !next.run.handle && fault.hits < 2;
+  w.dropped.add(new URL(on.address.url).origin);
+  const back = await until(route, x => x.status === 'on' && x.address.url !== on.address.url, 60000);
+  assert.ok(back, `back on a new address: ${JSON.stringify(route.snapshot())}`);
+  assert.equal(fault.hits, 2);
+  assert.notDeepEqual((await openForwardState({ home: w.home, app: 'faravan' }).read()).run.handle, handle);
+  await route.stop();
+});
+
 // --- Staying up ----------------------------------------------------------------------------------------------
 
 test('a lost route the app still wants is retried until it is back: down stays retrying from the same moment', async t => {
@@ -1426,6 +1523,147 @@ test('a lost route the app still wants is retried until it is back: down stays r
   const back = await until(route, x => x.status === 'on', 15000);
   assert.ok(back, 'back once the provider answers');
   assert.equal(refusals, 8);
+});
+
+/** A state store whose commits fail like a full disk while `fault.when` says so. */
+function faultyState() {
+  const fault = { when: () => false, hits: 0 };
+  const openState = scope => { const real = openForwardState(scope); return { ...real,
+    commit: async (next, options) => {
+      if (fault.when(next)) { fault.hits++; throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }
+      return real.commit(next, options);
+    } }; };
+  return { fault, openState };
+}
+
+for (const [label, breakIt] of [
+  ['the library fails in the removal', (s, state) => {
+    const close = s.w.api.closeRoute;
+    s.w.api.closeRoute = async request => { if (!state.broken) return close(request); state.hits++; throw Object.assign(new Error('fixture fault'), { code: 'internal_error' }); };
+  }],
+  ['the state cannot be saved', (s, state) => { state.fault.when = () => { if (state.broken) state.hits++; return state.broken; }; }],
+]) test(`a fault while a lost address is removed does not end the retrying: ${label}`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  invariant(route, s.clock);
+  const halted = [];
+  route.on('halted', event => halted.push(event));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const state = { broken: true, hits: 0, fault };
+  breakIt(s, state);
+  const [lost] = s.w.routes.keys();
+  s.w.statusScript = async request => { if (request.handle.id === lost) throw Object.assign(new Error('gone'), { code: 'route_not_found' }); return null; };
+  await until(route, x => x.status === 'down');
+  await waitFor(() => state.hits >= FAST.attempts + 2 || halted.length, 5000);
+  const during = route.snapshot();
+  assert.deepEqual([halted.map(x => x.code), during.status, during.intent, during.down?.retrying], [[], 'down', 'on', true], 'it goes on trying');
+  assert.equal(s.count('expose'), 1, 'nothing opens before the lost route is settled');
+  state.broken = false;
+  assert.ok(await until(route, x => x.status === 'on', 5000), `on again once the fault is over: ${JSON.stringify(route.snapshot())}`);
+  assert.deepEqual([s.count('expose'), s.w.routes.size, s.w.routes.has(lost)], [2, 1, false], 'the lost route is gone and one new one is open');
+});
+
+test('a lost address that somebody ended is not opened again without asking, also when that could not be saved at first', async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const [lost] = s.w.routes.keys();
+  // The library says once who ended it, with the removal; a repeated removal has only the confirmed cleanup to report.
+  let told = false;
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); s.w.routes.delete(request.handle.id);
+    const reason = told ? {} : { reason: 'ended-outside' }; told = true; return { cleanup: { state: 'confirmed' }, handle: request.handle, ...reason }; };
+  fault.when = next => told && !!next.approval?.endedAt && fault.hits < 3;
+  s.w.routes.delete(lost);
+  const asked = await until(route, x => x.status === 'needs-you' || x.status === 'on' && s.count('expose') > 1, 15000);
+  assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 1], JSON.stringify(route.snapshot()));
+  assert.equal(fault.hits, 3);
+});
+
+// One write that fails around the opening of a route: the one that keeps its handle, and the one after it that keeps its origin.
+const ONE_LOST_WRITE = [
+  ['its handle', next => next.run.phase === 'active' && !!next.run.handle && !next.origin?.url.includes('two')],
+  ['its origin', next => !!next.origin?.url.includes('two')],
+];
+/** The library's own journal names what each operation opened. */
+const journalled = s => { s.w.api.listRoutes = async () => ({ routes: [...s.w.routes].map(([id, route]) =>
+  ({ handle: { kind: 'session', id, generation: 1 }, operationId: route.operationId, cleanup: { state: 'none' } })) }); };
+
+for (const [label, lostWrite] of ONE_LOST_WRITE) test(`one failed write of ${label} just after a new address opened does not block the later tries, and leaves no second route`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  journalled(s);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  s.w.url = 'https://two.fixture.example';
+  fault.when = next => s.count('expose') === 2 && fault.hits < 1 && lostWrite(next);
+  s.w.routes.clear();
+  const back = await until(route, x => x.status === 'on' && x.address.url.includes('two'), 15000);
+  assert.equal(fault.hits, 1, 'the write failed');
+  assert.ok(back, `on again after one failed write: ${JSON.stringify(route.snapshot())}`);
+  assert.equal(s.w.routes.size, 1, 'the route whose write failed is removed');
+  assert.equal(s.count('expose'), 3);
+});
+
+for (const [label, lostWrite] of ONE_LOST_WRITE) test(`a first start that ends because ${label} could not be saved leaves no route open`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { url: 'https://two.fixture.example', options: { openState } });
+  journalled(s);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  fault.when = next => s.count('expose') === 1 && fault.hits < 1 && lostWrite(next);
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const off = await until(route, x => !!x.error);
+  assert.equal(fault.hits, 1, 'the write failed');
+  assert.deepEqual([off?.status, off?.exposure, s.w.routes.size], ['off', 'none', 0], JSON.stringify(route.snapshot()));
+  // The approval stays: the next start opens the address without asking.
+  await route.release({ deadlineMs: 1000 });
+  const again = s.start();
+  t.after(() => again.stop().catch(() => {}));
+  assert.equal((await until(again, x => ['on', 'needs-you', 'off'].includes(x.status)))?.status, 'on');
+});
+
+test('a first start whose route could not be saved, nor its removal, says that the route may still be open', async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  journalled(s);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  fault.when = next => s.count('expose') === 1 && (fault.hits > 0 || (next.run.phase === 'active' && !!next.run.handle));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  const shown = await until(route, x => !!x.error);
+  assert.equal(s.w.routes.size, 1, 'it is still open');
+  assert.deepEqual([shown?.status, shown?.exposure, shown?.cleanup.state], ['cleanup-unconfirmed', 'unknown', 'unconfirmed'], JSON.stringify(shown));
+  // Once it can be saved again, turning it off removes the route.
+  fault.when = () => false;
+  await route.release({ deadlineMs: 1000 }).catch(() => {});
+  assert.equal((await s.engine().settle({ app: 'faravan', intent: 'off' })).status, 'off');
+  assert.equal(s.w.routes.size, 0);
+});
+
+test('a route that is still held on its older proof while the network is missing keeps its address', async t => {
+  const s = await scripted(t, { validMs: 2000, options: { pollMs: 20 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const [id] = s.w.routes.keys(), held = await s.w.api.routeStatus({ handle: { kind: 'session', id, generation: 1 } });
+  // The first check says that the address did not answer; the next ones that the network is missing. The older proof has ended.
+  let first = true;
+  s.w.statusScript = () => first ? (first = false, { ...held, state: 'unverified', published: null, verification: { status: 'unverified',
+    failure: { step: 'connect', request: 'identity', reason: 'TIMEOUT', elapsedMs: 0, limit: null } } }) : ({ ...held, verification: { ...held.verification, validUntil: new Date(0).toISOString(),
+    failure: { step: 'name-server', request: null, reason: 'EAI_AGAIN', elapsedMs: 0, limit: null } } });
+  const checks = s.count('routeStatus'), down = await until(route, x => x.status === 'down', 15000);
+  assert.ok(down, 'down');
+  await waitFor(() => s.count('routeStatus') >= checks + 8 || s.count('closeRoute'), 15000);
+  assert.deepEqual([route.snapshot().status, s.count('closeRoute'), s.count('expose')], ['down', 0, 1]);
 });
 
 test('after the computer sleeps the earlier proof is dropped and the route is proven again at once', async t => {
@@ -1857,6 +2095,316 @@ test('fromOtherBoot: a session route recorded in another boot that the library n
   assert.equal(record.cleanup.certainty, 'settled');
 });
 
+test('after the computer restarts with the provider out of reach, an approved session route is retried like a lost one, also by the start after that', async t => {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { bootId: async () => boot } });
+  const expose = s.w.api.expose;
+  let refusing = true, refusals = 0;
+  s.w.api.expose = async request => { if (refusing) { refusals++; throw Object.assign(new Error('no network yet'), { code: 'provider_unavailable' }); } return expose(request); };
+  // A start that never had an address still ends with its error.
+  const never = s.start();
+  await never.answer(answerOf((await until(never, x => x.status === 'needs-you')).step));
+  assert.equal((await until(never, x => x.status === 'off'))?.error?.code, 'provider_unavailable');
+  assert.equal(refusals, 1);
+  await never.release({ deadlineMs: 1000 });
+  refusing = false;
+  const first = s.start();
+  await until(first, x => x.status === 'on');
+  await first.release({ deadlineMs: 1000 });
+
+  boot = 'boot-b';
+  refusing = true;
+  refusals = 0;
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  invariant(second, s.clock);
+  await waitFor(() => refusals >= FAST.attempts + 2 || second.snapshot().status === 'off', 5000);
+  const waiting = second.snapshot();
+  assert.deepEqual([waiting.status, waiting.intent, waiting.down?.retrying, waiting.error?.code ?? null], ['down', 'on', true, null], 'an address that was on is waited for');
+  assert.equal(s.w.routes.size, 0, 'the route of the earlier boot is removed');
+  await second.release({ deadlineMs: 1000 });
+
+  // The computer restarts once more during the outage: the record holds no route now, and the address is still owed.
+  boot = 'boot-c';
+  refusals = 0;
+  const third = s.start();
+  t.after(() => third.stop().catch(() => {}));
+  const seen = invariant(third, s.clock);
+  await waitFor(() => refusals >= FAST.attempts + 2 || third.snapshot().status === 'off', 5000);
+  assert.deepEqual([third.snapshot().status, third.snapshot().down?.retrying], ['down', true]);
+  refusing = false;
+  assert.ok(await until(third, x => x.status === 'on', 5000), 'on once the provider answers');
+  assert.ok(!seen.some(x => x.status === 'needs-you'), 'under the saved approval');
+  assert.equal(s.w.routes.size, 1);
+});
+
+/** An approved address that was on, then a restart of the computer: `before` changes the world in between. */
+async function restarted(t, before, { options = {}, start = {} } = {}) {
+  let boot = 'boot-a';
+  const s = await scripted(t, { options: { ...options, bootId: async () => boot } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  await first.release({ deadlineMs: 1000 });
+  boot = 'boot-b';
+  await before(s);
+  const route = s.start(start);
+  t.after(() => route.stop().catch(() => {}));
+  return { s, route };
+}
+const refusesToOpen = code => s => { s.w.api.expose = async request => { s.w.calls.push(['expose', request]); throw Object.assign(new Error('fixture refusal'), { code }); }; };
+
+for (const [label, code, before, start] of [
+  ['no way gives what the app needs now', 'requirements_unsatisfied', () => {}, { needs: { reach: 'tailnet' } }],
+  ['another program holds the address', 'route_conflict', refusesToOpen('route_conflict')],
+  ['the service refuses until somebody does a step', 'setup_required', refusesToOpen('setup_required')],
+  ['the saved approval is refused', 'consent_mismatch', refusesToOpen('consent_mismatch')],
+  ['the address is being handed back', 'handing_back', refusesToOpen('handing_back')],
+  ['the service gave another address', 'address_changed', refusesToOpen('address_changed')],
+  ['a fault that Gozar does not know', 'internal_error', refusesToOpen('EACCES')],
+]) test(`after a restart, a fault that only a person can end is told, not waited for: ${label}`, async t => {
+  const { route } = await restarted(t, before, { start });
+  const told = await until(route, x => !!x.error, 4000);
+  assert.deepEqual([told?.status, told?.intent, told?.error?.code], ['off', 'on', code], JSON.stringify(route.snapshot()));
+});
+
+for (const code of ['route_conflict', 'setup_required', 'EACCES']) test(`while a lost address is replaced, no fault ends the retrying, and the address is back by itself: ${code}`, async t => {
+  const s = await scripted(t);
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  const expose = s.w.api.expose;
+  refusesToOpen(code)(s);
+  s.w.routes.clear();
+  await waitFor(() => s.count('expose') >= FAST.attempts + 2 || route.snapshot().error, 12000);
+  assert.deepEqual([route.snapshot().status, route.snapshot().down?.retrying, route.snapshot().error], ['down', true, null]);
+  s.w.api.expose = expose;
+  assert.equal((await until(route, x => ['on', 'needs-you', 'off'].includes(x.status), 5000))?.status, 'on', JSON.stringify(route.snapshot()));
+});
+
+const fails = code => async () => { throw Object.assign(new Error('fixture fault'), { code }); };
+for (const [label, before] of [
+  ['what a failed opening left cannot be told', s => { refusesToOpen('provider_unavailable')(s); s.w.api.listRoutes = fails('ambiguous_route'); }],
+  ['a setup step of the earlier run cannot be read', async s => {
+    await rewrite(s.home, content => ({ ...content, run: { ...content.run, setup: { operationId: randomUUID(), provider: content.run.provider } } }));
+    s.w.api.readSetupOperation = fails('ambiguous_route'); }],
+  ['the removal gets no answer at first, and is then refused', s => { let asked = 0;
+    s.w.api.closeRoute = async () => fails(++asked < 3 ? 'provider_unavailable' : 'cleanup_debt')(); }],
+]) test(`after a restart, cleanup that only a person can end is told, not waited for: ${label}`, async t => {
+  const { s, route } = await restarted(t, before);
+  const told = await until(route, x => !!x.error, 4000);
+  assert.deepEqual([told?.status, told?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(route.snapshot()));
+  assert.ok(s.count('expose') <= 2 && s.w.routes.size <= 1, 'nothing opens beside it');
+});
+
+test('a start that finds the saved state busy says so, and leaves the lasting address that stands alone', async t => {
+  let busy = false, hits = 0;
+  const openState = scope => { const real = openForwardState(scope); return { ...real, commit: async (next, options) => {
+    if (busy) { hits++; throw Object.assign(new Error('fixture lock'), { code: 'busy' }); }
+    return real.commit(next, options);
+  } }; };
+  const s = await scripted(t, { kind: 'durable', options: { openState } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await first.release({ deadlineMs: 1000 });
+  busy = true;
+  s.w.url = 'https://two.fixture.example';
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  await waitFor(() => hits > 0, 4000);
+  busy = false;
+  const told = await until(second, x => x.error || x.status === 'on', 5000);
+  assert.deepEqual([told?.error?.code, s.count('closeRoute'), s.count('expose')], ['busy', 0, 1], JSON.stringify(second.snapshot()));
+  assert.deepEqual((await s.state()).run.handle, handle);
+});
+
+test('an address that turns out to be ended by somebody only when it is opened again is asked for, not tried without end', async t => {
+  const { s, route } = await restarted(t, async s => {
+    await rewrite(s.home, content => ({ ...content, downSince: iso(Date.now()), run: { ...content.run, phase: 'starting', handle: null, operationId: null } }));
+    s.w.api.expose = async request => { s.w.calls.push(['expose', request]); throw Object.assign(new Error('ended'), { code: 'stopped_by_user', reason: 'ended-outside' }); };
+  });
+  const asked = await until(route, x => ['needs-you', 'on', 'off'].includes(x.status), 4000);
+  assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 2], JSON.stringify(route.snapshot()));
+});
+
+test('while the network is missing the looks get rarer, and the address is back with the network', async t => {
+  const s = await scripted(t, { validMs: 600, reconnect: { attempts: 3, baseMs: 100, capMs: 60000 } });
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  let offline = true;
+  s.w.statusScript = async () => { if (offline) throw Object.assign(new Error('offline'), { code: 'provider_unavailable', reason: 'network' }); return null; };
+  await until(route, x => x.status === 'down');
+  const looked = s.count('routeStatus');
+  await sleep(3000);
+  assert.ok(s.count('routeStatus') - looked <= 6, `${s.count('routeStatus') - looked} looks in 3 s`);
+  offline = false;
+  assert.ok(await until(route, x => x.status === 'on', 8000), JSON.stringify(route.snapshot()));
+  assert.deepEqual([s.count('expose'), s.count('closeRoute')], [1, 0]);
+});
+
+/** A managed address of `s` that somebody approved and that is on. */
+async function turnedOn(t, s) {
+  const route = s.start();
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
+  await until(route, x => x.status === 'on');
+  return route;
+}
+
+test('while a lost address is replaced, a list of open addresses that cannot be read does not end the retrying', async t => {
+  const s = await scripted(t);
+  const route = await turnedOn(t, s);
+  const { expose, listRoutes } = s.w.api;
+  let unread = 0;
+  refusesToOpen('provider_unavailable')(s);
+  s.w.api.listRoutes = async () => { unread++; return fails('ambiguous_route')(); };
+  s.w.routes.clear();
+  await waitFor(() => unread >= 3, 12000);
+  assert.deepEqual([route.snapshot().status, route.snapshot().down?.retrying, route.snapshot().error], ['down', true, null]);
+  Object.assign(s.w.api, { expose, listRoutes });
+  assert.equal((await until(route, x => x.status === 'on', 5000))?.status, 'on', JSON.stringify(route.snapshot()));
+});
+
+for (const passing of [1, 2, 3]) test(`after a restart, a setup step that cannot be read is told also when that shows only later: after ${passing}`, async t => {
+  const { route } = await restarted(t, async s => {
+    await rewrite(s.home, content => ({ ...content, run: { ...content.run, setup: { operationId: randomUUID(), provider: content.run.provider } } }));
+    let asked = 0;
+    s.w.api.readSetupOperation = async () => fails(++asked <= passing ? 'provider_unavailable' : 'ambiguous_route')();
+  });
+  const told = await until(route, x => !!x.error || x.status === 'off', 4000);
+  assert.deepEqual([told?.status, told?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(route.snapshot()));
+});
+
+test('a lasting address that somebody ended opens again after one answer', async t => {
+  const w = await durableWorld(t, 'fw-ended');
+  const openings = [];
+  const api = { ...w.api, ensureRoute: async request => {
+    try { const view = await w.api.ensureRoute(request); openings.push('open'); return view; }
+    catch (error) { openings.push(error.reason ?? error.code); throw error; }
+  } };
+  const start = () => createForward(api, { home: w.home, reconnect: FAST }).start({ app: 'faravan', port: w.port });
+  const first = start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you', 15000)).step));
+  const before = await until(first, x => x.status === 'on', 15000);
+  await first.release({ deadlineMs: 5000 });
+  // The app ended while it opened the address again, and somebody took the address away: only the opening can find that.
+  const path = join(w.home, 'registry', 'providers', w.id, 'store.json');
+  await writeFile(path, JSON.stringify({ ...await w.store(), entries: {} }));
+  await rewrite(w.home, content => ({ ...content, downSince: iso(Date.now()), run: { ...content.run, phase: 'starting', handle: null, operationId: null } }));
+  const second = start();
+  t.after(() => second.stop().catch(() => {}));
+  const asked = new Set();
+  second.on('snapshot', x => { if (x.step) asked.add(x.step.id); });
+  const step = (await until(second, x => x.status === 'needs-you', 15000))?.step;
+  assert.equal(step?.reason, 'approval-ended', JSON.stringify(second.snapshot()));
+  assert.deepEqual((await w.store()).entries, {}, 'nothing opens before the answer');
+  await second.answer(answerOf(step));
+  const after = await until(second, x => x.status === 'on' || x.status === 'off' || x.step && x.step.id !== step.id, 15000);
+  assert.equal(after?.status, 'on', JSON.stringify(second.snapshot()));
+  assert.equal(after.address.url, before.address.url);
+  assert.equal(asked.size, 1, 'asked once');
+  assert.deepEqual(openings, ['open', 'ended-outside', 'open'], 'the first try finds who ended it, and the one after the answer opens it');
+});
+
+for (const [label, code, breakIt] of [
+  ['opening the new one needs a step', 'setup_required', refusesToOpen('setup_required')],
+  ['another program holds the new one', 'route_conflict', refusesToOpen('route_conflict')],
+  ['a helper process does not end', 'busy', refusesToOpen('busy')],
+  ['the earlier one is not removed', 'cleanup_debt', s => { s.w.api.closeRoute = fails('cleanup_debt'); }],
+]) test(`an address that is down says what the person can do, while Gozar keeps trying: ${label}`, async t => {
+  const s = await scripted(t);
+  const route = await turnedOn(t, s);
+  const { expose, closeRoute } = s.w.api;
+  breakIt(s);
+  s.w.routes.clear();
+  const down = await until(route, x => /fixture (refusal|fault)/.test(x.down?.words), 12000);
+  assert.ok(down, `${code}: ${JSON.stringify(route.snapshot())}`);
+  assert.match(down.down.words, /Gozar keeps trying/);
+  assert.deepEqual([down.down.retrying, down.error], [true, null]);
+  // A later fault that passes by itself takes the words away, and so does the address that is back.
+  Object.assign(s.w.api, { closeRoute });
+  refusesToOpen('provider_unavailable')(s);
+  assert.ok(await until(route, x => x.down?.words === 'Not reachable right now. Gozar keeps trying.', 5000), JSON.stringify(route.snapshot()));
+  s.w.api.expose = expose;
+  assert.equal((await until(route, x => x.status === 'on', 5000))?.status, 'on', JSON.stringify(route.snapshot()));
+  s.clock.at += 3_600_001;
+  assert.equal(route.snapshot().down?.words, 'Not reachable right now. Gozar keeps trying.');
+});
+
+test('after a restart, a service that cannot be read yet is waited for, although no way is usable meanwhile', async t => {
+  let unread = true;
+  const { s, route } = await restarted(t, s => {
+    const listed = s.w.api.catalogRoutes;
+    s.w.api.catalogRoutes = async query => { const { candidates } = await listed(query);
+      return { candidates: unread ? candidates.map(row => ({ ...row, eligible: false, candidateToken: null, setup: { state: 'unknown', actions: [] } })) : candidates }; };
+  });
+  await waitFor(() => s.count('catalogRoutes') > 12 || route.snapshot().error, 5000);
+  assert.deepEqual([route.snapshot().status, route.snapshot().down?.retrying, route.snapshot().error], ['down', true, null]);
+  unread = false;
+  assert.ok(await until(route, x => x.status === 'on', 5000), JSON.stringify(route.snapshot()));
+});
+
+for (const [label, answer] of [
+  ['the service is out of reach', () => { throw Object.assign(new Error('no network yet'), { code: 'provider_unavailable' }); }],
+  ['the removal did not go through', request => ({ handle: request.handle, cleanup: { state: 'unconfirmed' } })],
+]) test(`after a restart without network, an old address whose removal cannot be confirmed yet is waited for: ${label}`, async t => {
+  let offline = true, asked = 0;
+  const { s, route } = await restarted(t, s => {
+    const close = s.w.api.closeRoute;
+    s.w.api.closeRoute = async request => { if (!offline) return close(request); asked++; return answer(request); };
+  });
+  const handle = (await s.state()).run.handle;
+  await waitFor(() => asked >= FAST.attempts + 2 || route.snapshot().error, 5000);
+  const waiting = route.snapshot();
+  assert.deepEqual([waiting.status, waiting.intent, waiting.down?.retrying, waiting.error, waiting.cleanup.state], ['down', 'on', true, null, 'unconfirmed'], JSON.stringify(waiting));
+  assert.equal(s.count('expose'), 1, 'nothing opens beside it');
+  assert.deepEqual((await s.state()).run.handle, handle, 'the exact address is kept for the removal');
+  offline = false;
+  assert.ok(await until(route, x => x.status === 'on', 5000), JSON.stringify(route.snapshot()));
+  assert.deepEqual([s.count('expose'), s.w.routes.size], [2, 1]);
+});
+
+test('after a restart, an address that somebody ended is not opened without asking, also when that could not be saved before', async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { options: { openState } });
+  const first = s.start();
+  await first.answer(answerOf((await until(first, x => x.status === 'needs-you')).step));
+  await until(first, x => x.status === 'on');
+  const [lost] = s.w.routes.keys();
+  // As the library does: its record of the removed address goes on saying who ended it.
+  s.w.api.closeRoute = async request => { s.w.calls.push(['closeRoute', request]); s.w.routes.delete(request.handle.id);
+    return { cleanup: { state: 'confirmed' }, handle: request.handle, ...(request.handle.id === lost ? { reason: 'ended-outside' } : {}) }; };
+  fault.when = next => !!next.approval?.endedAt;
+  s.w.routes.delete(lost);
+  await waitFor(() => fault.hits >= 2, 15000);
+  await first.release({ deadlineMs: 1000 });
+  fault.when = () => false;
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  const asked = await until(second, x => ['needs-you', 'on', 'off'].includes(x.status), 5000);
+  assert.deepEqual([asked?.status, s.count('expose')], ['needs-you', 1], JSON.stringify(second.snapshot()));
+});
+
+for (const [label, lostWrite] of ONE_LOST_WRITE) test(`await forward(): one failed write of ${label} after a lost address was replaced leaves no second route`, async t => {
+  const { fault, openState } = faultyState();
+  const s = await scripted(t, { validMs: 4000, options: { openState }, reconnect: { ...FAST, attempts: 4 } });
+  journalled(s);
+  const resource = await s.engine()({ app: 'faravan', port: s.port, onAction: async () => ({ approve: true }) });
+  t.after(() => resource.close().catch(() => {}));
+  s.w.url = 'https://two.fixture.example';
+  fault.when = next => s.count('expose') === 2 && fault.hits < 1 && lostWrite(next);
+  s.w.routes.clear();
+  assert.ok(await waitFor(() => s.count('expose') >= 3, 15000), 'opened again');
+  await sleep(300);
+  assert.equal(fault.hits, 1, 'the write failed');
+  assert.equal(s.w.routes.size, 1, 'the route whose write failed is removed');
+});
+
 const referenceOwed = request => { throw Object.assign(new Error('Resource removal is confirmed but configuration reference release is unconfirmed'),
   { code: 'cleanup_debt', route: { handle: request.handle, state: 'uncertain', cleanup: { state: 'unconfirmed', nextAction: { id: 'retry-reference-release' } } } }); };
 for (const [label, answer] of [
@@ -1876,8 +2424,17 @@ for (const [label, answer] of [
   const second = s.start();
   t.after(() => second.stop().catch(() => {}));
   // The owed cleanup is saved (and shown) a moment before the run reports its error: wait for both.
-  const blocked = await until(second, x => !['starting', 'down', 'cleanup-unconfirmed'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 5000);
-  assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
+  // An answer that the removal is only not confirmed yet can change by itself, so it is asked again.
+  if (answer !== referenceOwed) {
+    assert.ok(await waitFor(() => s.count('closeRoute') >= 3, 5000), 'the removal is asked again');
+    const waiting = second.snapshot();
+    assert.deepEqual([waiting.status, waiting.error ?? null, waiting.down?.retrying], ['down', null, true], JSON.stringify(waiting));
+    assert.deepEqual((await s.state()).run.handle, handle, 'the exact route is kept for the retry');
+    await assert.rejects(second.stop(), { code: 'cleanup_debt' });
+  } else {
+    const blocked = await until(second, x => !['starting', 'down', 'cleanup-unconfirmed'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 5000);
+    assert.deepEqual([blocked?.status, blocked?.error?.code], ['cleanup-unconfirmed', 'cleanup_debt'], JSON.stringify(blocked));
+  }
   assert.equal(s.count('expose'), 1, 'no route is opened beside the owed one');
   let record = await s.state();
   assert.deepEqual([record.run.phase, record.cleanup.certainty], ['stopped', 'unconfirmed']);
@@ -1923,6 +2480,66 @@ test('offline: with no usable network the route is down for the network, nothing
   assert.deepEqual([s.count('expose'), s.count('closeRoute')], [exposes, closes]);
   s.w.statusScript = null;
   assert.ok(await until(route, x => x.status === 'on', 3000), 'on again once the checks pass');
+});
+
+/** A lasting route over the real route API and the real challenge check, whose requests meet a network that a test can take away. */
+async function challengedWorld(t, { id }) {
+  const home = await scratch(t);
+  const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry') });
+  t.after(registry.cleanup);
+  const port = await loopbackApp(t);
+  const w = { home, port, missing: null, throws: null, checks: 0, removed: 0 };
+  const engine = createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }), verify: async request => {
+    w.checks++;
+    if (w.throws) throw w.throws();
+    if (w.missing) return verification({ ...request, verifyCmd: null }, { fetch: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: w.missing } }); } });
+    return { method: 'challenge', status: 'verified', error: null, scope: 'controller-origin', checkedAt: new Date().toISOString() };
+  } });
+  let interfaces = 0;
+  w.api = { ...engine, closeRoute: request => { w.removed++; return engine.closeRoute(request); } };
+  // An interface that is up without a way out (a VPN, a container bridge), whose address can change: the route is checked at once.
+  w.moved = () => { interfaces++; };
+  w.forward = createForward(w.api, { home, reconnect: FAST, pollMs: 20,
+    networkInterfaces: () => ({ bridge0: [{ address: `172.17.0.${interfaces + 1}`, family: 'IPv4', internal: false }] }) });
+  return w;
+}
+
+for (const [label, take] of [
+  ['the check says that the name server is out of reach', w => { w.missing = 'EAI_AGAIN'; }],
+  ['the check says that there is no way to the network', w => { w.missing = 'ENETUNREACH'; }],
+  ['the check says that nothing leads to the host', w => { w.missing = 'EHOSTUNREACH'; }],
+  ['the check says that this computer has no address now', w => { w.missing = 'EADDRNOTAVAIL'; }],
+  ['the check itself fails on the network', w => { w.throws = () => Object.assign(new Error('connect ENETUNREACH 192.0.2.1:443'), { code: 'ENETUNREACH' }); }],
+]) test(`a missing network is not a lost address, through the real route API: ${label}`, async t => {
+  const w = await challengedWorld(t, { id: 'fw-no-way-out' });
+  const route = w.forward.start({ app: 'faravan', port: w.port });
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 15000)).step));
+  const on = await until(route, x => x.status === 'on', 15000);
+  assert.ok(on);
+  take(w);
+  w.moved();
+  const down = await until(route, x => x.status === 'down', 25000);
+  assert.equal(down?.down.cause, 'network');
+  const checks = w.checks;
+  assert.ok(await waitFor(() => w.checks >= checks + 6 || w.removed, 15000), 'checked again and again');
+  assert.equal(w.removed, 0, 'the address is not removed');
+  assert.deepEqual([route.snapshot().status, route.snapshot().down.retrying], ['down', true]);
+  w.missing = w.throws = null;
+  const back = await until(route, x => x.status === 'on', 15000);
+  assert.equal(back?.address.url, on.address.url, 'the same address, proven again');
+  assert.equal(w.removed, 0);
+});
+
+test('an address that answers wrongly while the network is there still counts as lost', async t => {
+  const w = await challengedWorld(t, { id: 'fw-refused' });
+  const route = w.forward.start({ app: 'faravan', port: w.port });
+  t.after(() => route.stop().catch(() => {}));
+  await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 15000)).step));
+  await until(route, x => x.status === 'on', 15000);
+  w.missing = 'ENOTFOUND';  // the name server answered: it does not know the name
+  w.moved();
+  assert.ok(await waitFor(() => w.removed, 25000), 'removed and replaced');
 });
 
 // --- A route left on across an upgrade of the library in the same boot -------------------------------------------

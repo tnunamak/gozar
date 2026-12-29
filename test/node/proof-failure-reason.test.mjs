@@ -59,7 +59,7 @@ async function publicProbe(t, { timeoutMs = 300, probeWaitMs = 20_000, during = 
   t.after(() => gate.close());
   driver.targetPort = gate.port;
   driver.origin = origin;
-  await prepareHost(driver, { bindings: {} }, { gate, probeExecutor: new PublicRelayVerifier() });
+  await prepareHost(driver, { bindings: {} }, { gate, probeExecutor: new PublicRelayVerifier({ nameServer: async () => null }) });
   driver.probeWaitMs = probeWaitMs;
   const running = driver.probe({ url: origin, vantage: 'public', probe: { ...driver.host.probe }, sse: true, timeoutMs });
   during(driver);
