@@ -2734,7 +2734,7 @@ export class ManagedRun {
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           const removed = await this.removeRoute(handle);
-          this.waitWords = personWords(removed?.fault);
+          this.waitWords = personWords(removed?.fault, attempt);
           if (!await this.removalOwed(removed, record)) break;
           if (this.managed ? this.resumes && removed.refused : attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
           if (!this.removing) this.removing = true;

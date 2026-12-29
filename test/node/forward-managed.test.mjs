@@ -3147,3 +3147,16 @@ test('a running address reports the refusal that blocks setup cleanup', async ()
   f.run.resumes = true;
   await rejects(f.run.releaseSetup({ retry: true }), 'cleanup_debt');
 });
+
+test('a busy removal names the helper from the third try', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle), api: { closeRoute: fails('busy') } });
+  const words = [];
+  f.run.backoff = () => 0;
+  f.run.nap = async () => {
+    words.push(f.run.waitWords);
+    if (words.length === 3) f.run.api.closeRoute = async () => ({ cleanup: { state: 'confirmed' } });
+  };
+  await f.run.settleLost();
+  assert.deepEqual(words.slice(0, 2), [null, null]);
+  assert.match(words[2] ?? '', /fixture fault/);
+});
