@@ -2926,7 +2926,24 @@ for (const [name, answer] of Object.entries({
   assert.equal(s.w.calls.find(([call]) => call === 'closeRoute')[1].keepIfEnded, true);
 });
 
-test('a lasting address whose provider stopped is not called removed: the removal is tried again until it is confirmed', async t => {
+test('a lasting address waits for the stopped provider without starting a removal', async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const route = await turnedOn(t, s);
+  const handle = (await s.state()).run.handle;
+  s.w.statusScript = unread(s, 'PROVIDER_NOT_RUNNING');
+  s.clock.at += 3_600_000;
+  const down = await until(route, x => x.status === 'down');
+  assert.equal(down.down.retrying, true);
+  const looks = s.count('routeStatus');
+  assert.ok(await waitFor(() => s.count('routeStatus') >= looks + 4 || s.count('closeRoute')));
+  assert.equal(s.count('closeRoute'), 0);
+  s.w.statusScript = null;
+  assert.equal((await until(route, x => x.status === 'on')).status, 'on');
+  assert.deepEqual((await s.state()).run.handle, handle);
+  assert.equal(s.count('expose'), 1);
+});
+
+test('a lasting address lost before its provider stopped is not called removed until removal is confirmed', async t => {
   const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
@@ -2935,7 +2952,8 @@ test('a lasting address whose provider stopped is not called removed: the remova
   const { closeRoute } = s.w.api;
   let refused = 0;
   s.w.api.closeRoute = async () => { refused++; throw Object.assign(new Error('fixture provider not running'), { code: 'setup_required' }); };
-  s.w.statusScript = unread(s, 'PROVIDER_NOT_RUNNING');
+  // Loss is known. A stopped provider still cannot confirm the requested removal.
+  s.w.statusScript = silent(s, 'HTTP_502', { state: 'lost' });
   s.clock.at += 3_600_000;
   const owed = await until(route, x => refused > 1 && x.cleanup.state === 'unconfirmed');
   assert.equal(owed.down.retrying, true, JSON.stringify(owed));

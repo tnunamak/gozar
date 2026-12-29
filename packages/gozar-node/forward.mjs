@@ -2623,10 +2623,13 @@ export class ManagedRun {
   startWatch() {
     if (this.closing || this.stopped) return;
     const controller = new AbortController();
-    this.watcher = { controller, done: this.watchLoop(this.handle, controller) };
+    // One reader owns the status, pause and resume decisions for a lasting rule.
+    // A second watch could otherwise race a pause with a terminal observation.
+    const lasting = this.keepsLasting();
+    this.watcher = { controller, done: lasting ? Promise.resolve() : this.watchLoop(this.handle, controller) };
     // A proof with a validity is kept current; one without (it never expires by time) has nothing to renew. A route taken back in
     // doubt has no proof, and the watch may report nothing when only the doubt ends: look until a check says yes or no.
-    if (this.downSince || Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
+    if (lasting || this.downSince || Number.isFinite(Date.parse(this.proof?.validUntil ?? ''))) this.refresher = this.refreshLoop(this.handle, controller);
     if (this.managed) this.monitor = this.monitorLoop(this.handle, controller);
   }
 
@@ -2683,6 +2686,7 @@ export class ManagedRun {
   /** Prove the route now: wake the refresh loop, or ask for one fresh status when no loop runs. */
   async checkNow(handle, controller) {
     if (this.wake) return this.wake();
+    if (this.keepsLasting()) return; // A fresh read is already in flight.
     try {
       const view = await this.api.routeStatus({ home: this.home, handle });
       if (controller.signal.aborted || this.handle !== handle) return;
@@ -2715,6 +2719,23 @@ export class ManagedRun {
       // Offline (no usable interface, or the check failed on the network): down for the network, and the route
       // is neither counted unproven nor replaced; a returning interface wakes this loop to prove it again.
       if (this.offline()) { try { await this.markDown('network'); } catch { /* retried next tick */ } continue; }
+      if (this.keepsLasting()) {
+        try {
+          const held = await this.keepLasting({ refresh: true });
+          if (signal.aborted || this.closing) return;
+          if (!held) { controller.abort(); return this.reestablish(); }
+          if (held.candidate) { controller.abort(); return await this.adoptPublication(held); }
+          await this.observeView(held.view, 'snapshot');
+        } catch (error) {
+          if (this.closing) return;
+          controller.abort();
+          const failure = await this.fail(error);
+          this.failure = publicFailure(failure);
+          this.touch();
+          return;
+        }
+        continue;
+      }
       let view = null, lost = false, network = false, seen = null;
       try { view = await this.api.routeStatus({ home: this.home, handle }); }
       catch (error) { lost = normalizeError(error).code === 'route_not_found'; network = this.managed && networkFailure(error); }
@@ -2729,6 +2750,7 @@ export class ManagedRun {
       if (seen === 'doubt' || away) continue;
       if (!lost && this.proof) { this.unproven = 0; continue; }
       if (!lost && !view) { try { await this.markDown(); } catch { /* retried by the next check */ } }
+      if (!lost && this.managed && handle.kind === 'durable') continue;
       if (lost || ++this.unproven >= Math.min(REPROOF_FAILURES, this.retry.attempts)) { controller.abort(); return this.reestablish(); }
     }
   }
@@ -2750,7 +2772,7 @@ export class ManagedRun {
       // url is withdrawn; the watch restarts a bounded number of times, then the route counts as lost.
       // A watch that broke because the network is missing says nothing about the route, so it is not counted.
       try { await this.markDown(network ? 'network' : 'unknown'); } catch { /* the outage observation is retried by the next observation */ }
-      if (network) failures = 1;
+      if (network || (this.managed && handle.kind === 'durable')) failures = 1;
       else if (++failures > this.retry.attempts) { controller.abort(); return this.reestablish(); }
       try { await this.nap(this.backoff(failures - 1)); } catch { return; }
     }
