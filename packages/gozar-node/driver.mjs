@@ -13,7 +13,7 @@ import { basename } from 'node:path';
 import { admitPlanEffect, expandPlan } from './plan.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { performance } from 'node:perf_hooks';
-import { isPublicIp } from './public-relay.mjs';
+import { isPublicIp, PUBLIC_PROBE_MS } from './public-relay.mjs';
 import { safeOrigin } from './catalog.mjs';
 import { selectedInterfaceAddress } from './interfaces.mjs';
 import { loadCore } from './core.mjs';
@@ -635,6 +635,10 @@ export class EffectDriver {
     });
   }
   async verifyProbe(effect) {
+    // The built-in public proof also checks the system resolver. Give the core's
+    // five-second probe two more seconds, both here and inside the verifier.
+    if (this.publicRelay && effect.vantage === 'public' && effect.timeoutMs === 5000)
+      effect = { ...effect, timeoutMs: PUBLIC_PROBE_MS };
     const controller = new AbortController();
     const limitMs = bounded(effect.vantage && effect.vantage !== 'local' ? this.probeWaitMs ?? effect.timeoutMs : effect.timeoutMs, 5000, 600000);
     const deadline = setTimeout(() => controller.abort(new Error('Probe timed out')), limitMs);

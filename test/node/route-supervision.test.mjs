@@ -81,7 +81,7 @@ test('another boot is proved only by two known identities from the same source; 
 
 // --- An in-process controller with stopped clocks ------------------------------------------------------
 
-async function controller(t, { kind = 'attached', ownerLease = false, owner, mark, verify, remove, bootId = 'boot-a', ready = phase => phase === 'usable' } = {}) {
+async function controller(t, { kind = 'attached', ownerLease = false, owner, mark, verify, remove, prove, bootId = 'boot-a', ready = phase => phase === 'usable' } = {}) {
   const scratchHome = await home(t), homePath = scratchHome.directory;
   const id = kind === 'attached' ? 'att_0123456789abcdef' : 'port-18790:lease-fixture';
   const directory = kind === 'attached' ? join(homePath, 'attached', id) : join(homePath, 'port-18790');
@@ -90,7 +90,9 @@ async function controller(t, { kind = 'attached', ownerLease = false, owner, mar
   const clock = { t: Date.parse('2026-12-01T12:00:00Z'), mono: 0 };
   const adapter = stubAdapter('fake-lease');
   const seen = { verifies: 0 };
+  if (prove) adapter.operationalDefinition = { recipes: { create: {} } };
   adapter.verify = async () => { seen.verifies++; return verify ? verify(clock) : { status: 'verified', checkedAt: new Date(clock.t).toISOString() }; };
+  if (prove) adapter.verify = (context, receipt) => context.verifyChallenge(receipt.origin);
   if (remove) { const removeStub = adapter.remove.bind(adapter); adapter.remove = async (...args) => remove(removeStub, ...args); }
   const handle = { kind, id, generation: 1 }, target = '127.0.0.1:18790';
   await writeFile(join(directory, 'bootstrap.json'), JSON.stringify({ schemaVersion: 1, id, home: homePath, platform: process.platform, adapterId: adapter.id, request: { target },
@@ -99,7 +101,7 @@ async function controller(t, { kind = 'attached', ownerLease = false, owner, mar
     identity: { instanceId: 'fixture-instance', bootId: 'fixture-host-boot' },
     ...(kind === 'session' ? { execution: 'generic-session-v1', handle, expiresAtMs: clock.t + 3_600_000, ...(ownerLease ? { ownerLease: true } : {}) } : {}),
     ...(owner ? { owner } : {}), ...(mark ? { ingressMark: mark } : {}) }));
-  const runtime = { adapters: [adapter], effectContext: () => ({}), validation: 'none',
+  const runtime = { adapters: [adapter], effectContext: ({ session }) => { seen.loss = session?.onProviderLoss; return { prove }; }, validation: prove ? 'gate' : 'none',
     readContext: { now: () => clock.t, configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) },
     now: () => clock.t, monotonicNow: () => clock.mono, bootId: () => bootId, ownerLossTeardownMs: 300, ownerLossLocalCloseMs: 30 };
   let settled = false;
@@ -113,7 +115,7 @@ async function controller(t, { kind = 'attached', ownerLease = false, owner, mar
     }
     await scratchHome.dispose();
   });
-  await until(async () => (await json(join(directory, 'state.json')).catch(() => null))?.phase, ready);
+  await until(async () => (await json(join(directory, 'state.json')).catch(() => null))?.phase, ready, prove ? 9000 : 5000);
   // The controller's own view (not the host projection, which also needs a host identity this fixture does not have).
   const status = async () => (await controlAttached(directory, { type: 'status', handleId: id, generation: 1 })).view;
   return {
@@ -570,4 +572,66 @@ test('an answer from something else withdraws the address at once', async t => {
   const c = await doubted(t);
   c.relay.answer = 'WRONG_INSTANCE';
   assert.deepEqual([(await c.look()).state, (await c.status()).published], ['unverified', null]);
+});
+
+test('the session controller allows the public driver to finish a slow proof', async t => {
+  const c = await controller(t, { kind: 'session', prove: async ({ signal }) => {
+    await sleep(5250);
+    signal.throwIfAborted();
+    return { vantage: 'public' };
+  }, ready: phase => ['usable', 'lost', 'released', 'uncertain'].includes(phase) });
+  const state = await json(join(c.directory, 'state.json'));
+  assert.equal(state.phase, 'usable', JSON.stringify([state.lastView.cleanup, await json(join(c.directory, 'failure.json')).catch(() => null)]));
+});
+
+test('a manual end survives owner loss while the controller cannot save', async t => {
+  const c = await controller(t, { kind: 'session', ownerLease: true });
+  c.adapter.endedByHand = async () => true;
+  await chmod(c.directory, 0o500);
+  try {
+    await assert.rejects(c.seen.loss({ exitCode: 1 }), { code: 'EACCES' });
+    await c.awake(EXPIRY_MS + 5 * STEP_MS);
+    assert.equal(c.settled(), false, 'the only witness to the manual end must stay');
+  } finally { await chmod(c.directory, 0o700); }
+  await bounded(c.run, 3000, 'saving the manual end');
+  const { lastView } = await json(join(c.directory, 'state.json'));
+  assert.equal(lastView.reason, 'ended-outside');
+  assert.notEqual(lastView.cleanup.state, 'none');
+  assert.equal(c.adapter.calls.remove, 1);
+});
+
+async function endingSession(t, observe) {
+  const { openAttachedRoute } = await import('../../packages/gozar-node/attached-route.mjs');
+  const root = await scratch(t), directory = join(root, 'port-8799'), handle = { kind: 'session', id: 'port-8799:old', generation: 1 };
+  await mkdir(directory, { mode: 0o700 });
+  const state = join(directory, 'state.json');
+  await writeFile(join(directory, 'bootstrap.json'), JSON.stringify({ execution: 'generic-session-v1', handle }));
+  await writeFile(state, JSON.stringify({ handle, lastView: { cleanup: { state: 'confirmed' } } }));
+  await writeFile(join(directory, 'control.json'), JSON.stringify({ pid: process.pid, startIdentity: await processIdentity(process.pid), bootId: 'before' }));
+  // Stop before the new bootstrap, even if the old state was incorrectly discarded.
+  const redeemed = { get home() { throw Object.assign(new Error('reached the next start'), { code: 'setup_required' }); } };
+  const request = query({ home: root, wait: 'verified', approval: { candidateToken: 'fixture', disclosureRevision: 'shown' } });
+  return { state, open: () => openAttachedRoute(request, { adapters: [], bootId: () => observe(state, handle),
+    sessionExecution: { redeemed, handle: { ...handle, id: 'port-8799:new' }, directory } }) };
+}
+
+test('the last save of an ending session can still report cleanup owed', async t => {
+  let looks = 0;
+  const prior = await endingSession(t, async (state, handle) => {
+    if (++looks === 1) return 'before';
+    await writeFile(state, JSON.stringify({ handle, lastView: { cleanup: { state: 'unconfirmed' } } }));
+    return 'after';
+  });
+  await assert.rejects(prior.open(), { code: 'route_conflict' });
+  assert.equal((await json(prior.state)).lastView.cleanup.state, 'unconfirmed');
+});
+
+test('a failed look at the ending helper waits for the next slow poll', async t => {
+  let first;
+  const prior = await endingSession(t, async () => {
+    if (!first) { first = performance.now(); throw new Error('process lookup failed'); }
+    return 'after';
+  });
+  await assert.rejects(prior.open(), { code: 'setup_required', message: 'reached the next start' });
+  assert.ok(performance.now() - first >= 225);
 });

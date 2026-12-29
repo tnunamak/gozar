@@ -23,6 +23,9 @@ export function assertReleaseClosure(files, pkg, manifest, notices, artifacts = 
   ];
   const missing = [...new Set(required)].filter(path => !files.has(path));
   if (missing.length) throw new Error(`The package archive is missing: ${missing.join(', ')}`);
+  const listed = new Set(['third-party/manifest.json', ...notices.packages.flatMap(pkg=>pkg.files.map(file=>file.path))]);
+  const stale = [...files].filter(path=>path.startsWith('third-party/') && !listed.has(path));
+  if (stale.length) throw new Error('Unlisted packaged third-party notices: ' + stale.join(', '));
 }
 
 async function inventory(directory) {

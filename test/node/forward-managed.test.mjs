@@ -2947,7 +2947,24 @@ for (const [name, answer] of Object.entries({
   assert.equal(s.w.calls.find(([call]) => call === 'closeRoute')[1].keepIfEnded, true);
 });
 
-test('a lasting address whose provider stopped is not called removed: the removal is tried again until it is confirmed', async t => {
+test('a lasting address waits for the stopped provider without starting a removal', async t => {
+  const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
+  const route = await turnedOn(t, s);
+  const handle = (await s.state()).run.handle;
+  s.w.statusScript = unread(s, 'PROVIDER_NOT_RUNNING');
+  s.clock.at += 3_600_000;
+  const down = await until(route, x => x.status === 'down');
+  assert.equal(down.down.retrying, true);
+  const looks = s.count('routeStatus');
+  assert.ok(await waitFor(() => s.count('routeStatus') >= looks + 4 || s.count('closeRoute')));
+  assert.equal(s.count('closeRoute'), 0);
+  s.w.statusScript = null;
+  assert.equal((await until(route, x => x.status === 'on')).status, 'on');
+  assert.deepEqual((await s.state()).run.handle, handle);
+  assert.equal(s.count('expose'), 1);
+});
+
+test('a lasting address lost before its provider stopped is not called removed until removal is confirmed', async t => {
   const s = await scripted(t, { kind: 'durable', reconnect: { attempts: 2, baseMs: 25, capMs: 50 } });
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
@@ -2956,7 +2973,8 @@ test('a lasting address whose provider stopped is not called removed: the remova
   const { closeRoute } = s.w.api;
   let refused = 0;
   s.w.api.closeRoute = async () => { refused++; throw Object.assign(new Error('fixture provider not running'), { code: 'setup_required' }); };
-  s.w.statusScript = unread(s, 'PROVIDER_NOT_RUNNING');
+  // Loss is known. A stopped provider still cannot confirm the requested removal.
+  s.w.statusScript = silent(s, 'HTTP_502', { state: 'lost' });
   s.clock.at += 3_600_000;
   const owed = await until(route, x => refused > 1 && x.cleanup.state === 'unconfirmed');
   assert.equal(owed.down.retrying, true, JSON.stringify(owed));
@@ -3108,4 +3126,133 @@ test(`a ${kind} route taken back in doubt comes back with the same address after
   assert.deepEqual([...new Set(backs)], [4], 'on only after the good check');
   assert.equal(s.count('expose'), 1);
   assert.equal(s.count('closeRoute'), 0);
+});
+
+for (const [method, code] of [['catalogRoutes', 'busy'], ['catalogRoutes', 'verification_failed'], ['routeStatus', 'busy']])
+test(`a passing ${code} from ${method} at restart keeps the exact lasting address`, async t => {
+  const s = await scripted(t, { kind: 'durable' });
+  const first = s.start();
+  const approval = await until(first, x => x.status === 'needs-you' || x.error);
+  assert.ok(approval?.step, JSON.stringify(first.snapshot()));
+  await first.answer(answerOf(approval.step));
+  await until(first, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await first.release();
+  const read = s.w.api[method];
+  s.w.api[method] = async request => { s.w.api[method] = read; return fails(code)(); };
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  assert.ok(await until(second, x => x.status === 'on' || x.error || s.count('closeRoute')));
+  assert.equal(s.count('closeRoute'), 0);
+  assert.equal(second.snapshot().status, 'on');
+  assert.deepEqual((await s.state()).run.handle, handle);
+  assert.equal(s.count('expose'), 1);
+});
+
+for (const phase of ['active', 'starting', 'stopped']) test(`a crash during replacement keeps the outage across restart from ${phase}`, async () => {
+  const record = inertRecord(phase === 'active' ? inertHandle : null);
+  record.run.phase = phase;
+  record.approval = { provider: 'fixture' };
+  record.downSince = phase === 'active' ? null : iso(50);
+  const f = inertManagedRun({ record, api: { closeRoute: async () => ({ cleanup: { state: 'confirmed' } }) } });
+  f.run.qualifiedRecovery = async () => null;
+  f.run.establish = async () => {}; // stop at the last write before opening
+  await f.run.startup();
+  const saved = f.record();
+  assert.equal(saved.run.phase, 'starting');
+  assert.equal(saved.downSince, record.downSince ?? iso(1000));
+  const next = inertManagedRun({ record: saved });
+  next.run.establish = async () => {};
+  await next.run.startup();
+  assert.equal(next.run.resumes, true);
+});
+
+for (const reason of ['HTTP_503', 'DNS_STATUS_2', 'CERT_HAS_EXPIRED', 'BAD_ANSWER', 'DNS_NO_ADDRESS', 'DNS_PRIVATE_ADDRESS'])
+test(`only definite name server answers count against the address: ${reason}`, async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const view = routeView({ handle: inertHandle, state: 'unverified' });
+  view.verification.failure = { step: 'name-server', reason };
+  const verdict = await f.run.observeView(view, 'snapshot');
+  assert.equal(verdict, ['DNS_NO_ADDRESS', 'DNS_PRIVATE_ADDRESS'].includes(reason) ? 'ok' : 'no-network');
+});
+
+test('a running address reports the refusal that blocks setup cleanup', async () => {
+  const record = inertRecord();
+  record.run.setup = { provider: 'fixture', operationId: 'left-over' };
+  const f = inertManagedRun({ record, api: { readSetupOperation: fails('ambiguous_route') } });
+  f.run.rebuilding = true;
+  await rejects(f.run.releaseSetup({ retry: true }), 'ambiguous_route');
+  assert.deepEqual(f.record().run.setup, record.run.setup);
+  f.run.resumes = true;
+  await rejects(f.run.releaseSetup({ retry: true }), 'cleanup_debt');
+});
+
+test('a busy removal names the helper from the third try', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle), api: { closeRoute: fails('busy') } });
+  const words = [];
+  f.run.backoff = () => 0;
+  f.run.nap = async () => {
+    words.push(f.run.waitWords);
+    if (words.length === 3) f.run.api.closeRoute = async () => ({ cleanup: { state: 'confirmed' } });
+  };
+  await f.run.settleLost();
+  assert.deepEqual(words.slice(0, 2), [null, null]);
+  assert.match(words[2] ?? '', /fixture fault/);
+});
+
+for (const code of ['route_releasing', 'configuration_in_use', 'secret_in_use'])
+test(`a restart waits for a previous holder to finish: ${code}`, async t => {
+  const { s, route } = await restarted(t, s => {
+    const open = s.w.api.expose;
+    let held = 2;
+    s.w.api.expose = request => held-- > 0 ? fails(code)() : open(request);
+  });
+  const result = await until(route, x => x.status === 'on' || x.error);
+  assert.equal(result?.status, 'on', JSON.stringify(result?.error));
+  assert.equal(s.w.routes.size, 1);
+});
+
+for (const stage of ['stop', 'confirmation']) test(`an unsaved ${stage} shows the stop is still owed and a retry can finish`, async () => {
+  const record = inertRecord(inertHandle);
+  const f = inertManagedRun({ record, failCommit: true, release: async () => {},
+    api: { closeRoute: async () => ({ cleanup: { state: 'confirmed' } }) } });
+  if (stage === 'confirmation') record.run.phase = 'stopping';
+  f.run.runIdentity = record.run;
+  await assert.rejects(f.run.stop(), { code: 'EIO' });
+  const { status, cleanup, error, exposure } = f.run.snapshot();
+  assert.deepEqual([status, cleanup.state, error?.code, exposure], ['cleanup-unconfirmed', 'unconfirmed', 'cleanup_debt', 'unknown']);
+  assert.deepEqual(f.record().run.handle, inertHandle);
+  f.run.releaseManager = async () => {};
+  const done = await f.run.stop();
+  assert.deepEqual([done.status, done.cleanup.state, done.error], ['off', 'confirmed', null]);
+});
+
+test('an outage is announced once even if its first save fails and the next look retries it', async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle), failCommit: true });
+  const events = [];
+  for (const name of ['down', 'back']) f.run.on(name, event => events.push([name, event.downSince]));
+  await f.run.markDown().catch(error => assert.equal(error.code, 'EIO'));
+  await f.run.markDown();
+  assert.equal(f.record().downSince, iso(1000));
+  await f.run.observeVerified('https://back.fixture.example');
+  await Promise.resolve();
+  assert.deepEqual(events, [['down', iso(1000)], ['back', iso(1000)]]);
+});
+
+test('a failed start shows the next action in its snapshot', async () => {
+  const action = { id: 'fix', kind: 'instructions', instructions: 'Try the fixture again.' };
+  const { run } = inertManagedRun();
+  run.startup = async () => { throw Object.assign(new Error('fixture'), { code: 'setup_required', nextAction: action }); };
+  await rejects(run.begin(), 'setup_required');
+  assert.deepEqual(run.snapshot().error.nextAction, action);
+});
+
+for (const when of ['reconcile', 'settleLost']) test(`an unreadable allocation journal shows cleanup owed during ${when}`, async () => {
+  const record = inertRecord();
+  record.run.operationId = 'opening';
+  const f = inertManagedRun({ record, api: { listRoutes: fails('ambiguous_route') } });
+  f.run.resumes = true;
+  await rejects(f.run[when](record), 'cleanup_debt');
+  assert.equal(f.run.snapshot().status, 'cleanup-unconfirmed');
+  assert.equal(f.record().run.operationId, 'opening');
 });

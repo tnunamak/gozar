@@ -1174,3 +1174,41 @@ test('fixture cleanup destroys owned sockets and removes home despite registry f
  assert.equal(await readFile(f.marker,'utf8'),'registry attempted');
  assert.deepEqual(await readdir(join(f.dir,'.tmp')),[]);
 });
+
+
+test('successful release journey removes only the scratch it made', async t => {
+ const f=await fixture(t), stub=processStub(f);
+ const result=await runInstalledJourney(f.input,{run:stub.run});
+ t.after(()=>rm(result.scratch,{recursive:true,force:true}));
+ assert.equal(result.status,'passed');
+ await assert.rejects(readdir(result.scratch),{code:'ENOENT'});
+ assert.equal(JSON.parse(await readFile(join(f.input.outputDirectory,'result.json'),'utf8')).status,'passed');
+ assert.ok(await readFile(f.input.tarball));
+});
+
+test('notice collector replaces obsolete versions only after a complete replacement', async t => {
+ const f=await noticesFixture(t), manifest=join(f.root,'third-party','manifest.json');
+ await writeFile(f.metadata,JSON.stringify({packages:[{...f.base,name:'fixture',license:'MIT'}]}));
+ assert.equal(f.run(f.collector).status,0);
+ const old=await readFile(manifest,'utf8');
+ const oldNotice=join(f.root,'third-party','rust','fixture-0.1.0','LICENSE');
+ await writeFile(f.metadata,JSON.stringify({packages:[
+  {...f.base,name:'fixture',version:'0.2.0',license:'MIT'},
+  {...f.base,name:'z-bad',license:null,license_file:'missing-LICENSE'},
+ ]}));
+ assert.notEqual(f.run(f.collector).status,0);
+ assert.equal(await readFile(manifest,'utf8'),old);
+ assert.equal(await readFile(oldNotice,'utf8'),f.licence);
+ await assert.rejects(readFile(join(f.root,'third-party','rust','fixture-0.2.0','LICENSE')),{code:'ENOENT'});
+ await writeFile(f.metadata,JSON.stringify({packages:[{...f.base,name:'fixture',version:'0.2.0',license:'MIT'}]}));
+ assert.equal(f.run(f.collector).status,0);
+ await assert.rejects(readFile(oldNotice),{code:'ENOENT'});
+ assert.equal(await readFile(join(f.root,'third-party','rust','fixture-0.2.0','LICENSE'),'utf8'),f.licence);
+});
+
+test('archive closure rejects a stale unlisted third-party notice', async () => {
+ const { assertReleaseClosure } = await import('../../scripts/check-package.mjs');
+ const { pkg, manifest, notices, files } = archiveClosureScenario();
+ files.add('third-party/rust/old-0.1.0/LICENSE');
+ assert.throws(()=>assertReleaseClosure(files,pkg,manifest,notices,['generated/fixture.wasm']), /Unlisted packaged third-party notices/);
+});

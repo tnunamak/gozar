@@ -116,7 +116,7 @@ version with values and choices. Use Ctrl-C to stop it and check the cleanup
 state. To turn off a route while your app isn't running, import `settle` from
 `@tnunamak/gozar` and call `settle({ app, intent: 'off' })` with the app name
 the route was started with.
-[The library guide](docs/library-ux.md) covers snapshots, steps, `plan()` and `needs`.
+[The library guide](https://github.com/tnunamak/gozar/blob/main/docs/library-ux.md) covers snapshots, steps, `plan()` and `needs`.
 
 The rest of this page also covers the **lower-level route API** (`catalogRoutes`, `expose`, `ensureRoute`, `routeStatus`, `closeRoute`): use it when your app must run each step of the route contract itself. `await gozar.forward(request)` with an `onAction` callback is the **compatibility API** from 0.5; it shares the managed record with `forward.start`.
 
@@ -370,7 +370,7 @@ the placeholders with values from that same candidate.
 Run `gozar expose --query-file query.json --approval-file approval.json --json`.
 The token works once and expires after 10 minutes. Keep it out of logs.
 
-`setup` applies a single current action. If the offered action carries a `step`, follow [the setup operation CLI](docs/design/provider-setup.md#cli-and-acceptance) instead.
+`setup` applies a single current action. If the offered action carries a `step`, follow [the setup operation CLI](https://github.com/tnunamak/gozar/blob/main/docs/design/provider-setup.md#cli-and-acceptance) instead.
 
 Exit codes: `0` success; `2` requirements, setup or `unsupported`; `3` missing, stale or unknown approval, or no such route; `1` any other failure. There is no `--yes` for these commands: the approval is the private file that holds the token the catalog issued.
 
@@ -405,7 +405,7 @@ handle only to the trusted host. Setup requires the provider, current revision
 and the offered action's setup approval. Use persisted configuration drafts for
 editing or rotation while an older runtime is retained. Inventory polling can be cold or stale and never probes; request `refresh: true` when you need a fresh provider observation. See [polling reads](docs/embedding-contract.md#cached-polling-reads-052).
 
-For an action with a `step`, use `runSetupAction` to start or advance the approved operation, `readSetupOperation` to see its current step, and `cancelSetupOperation` to stop or reconcile it. See [provider setup](docs/design/provider-setup.md).
+For an action with a `step`, use `runSetupAction` to start or advance the approved operation, `readSetupOperation` to see its current step, and `cancelSetupOperation` to stop or reconcile it. See [provider setup](https://github.com/tnunamak/gozar/blob/main/docs/design/provider-setup.md).
 
 Use `@tnunamak/gozar/testing` to exercise your integration with synthetic providers and local effects. See [testing effects](docs/testing-effects.md).
 
@@ -432,7 +432,7 @@ not additional typed fields. See [the embedding contract](docs/embedding-contrac
 [migration changes](docs/migration-0.4.md), [testing effects](docs/testing-effects.md)
 and the runnable [screen example](examples/remote-access-screen.mjs).
 
-**Packaged hosts (including DataConnect):** declare how optional native modules are supplied. A read-only bundle includes the tested platform-specific dependencies; runtime installation needs an explicit declaration and authorization. See [packaged runtime modules](docs/embedding-contract.md#packaged-runtime-modules-052). The screen is a renderer example, not evidence that an installed host has passed acceptance. For a provider that still needs configuration, see [how to display setup progress, evidence and publication separately](docs/design/provider-setup.md#render-the-current-action).
+**Packaged hosts (including DataConnect):** declare how optional native modules are supplied. A read-only bundle includes the tested platform-specific dependencies; runtime installation needs an explicit declaration and authorization. See [packaged runtime modules](docs/embedding-contract.md#packaged-runtime-modules-052). The screen is a renderer example, not evidence that an installed host has passed acceptance. For a provider that still needs configuration, see [how to display setup progress, evidence and publication separately](https://github.com/tnunamak/gozar/blob/main/docs/design/provider-setup.md#render-the-current-action).
 
 The root exports `createGozar` and the same default factory methods: catalog/detect,
 provider inventory, setup/secret intake, configuration drafts, route start/adopt,

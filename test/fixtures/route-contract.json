@@ -10297,7 +10297,7 @@
       "rule": "plan line 122"
     },
     "route_releasing": {
-      "target": "route_conflict",
+      "target": "busy",
       "source": "durable-route.mjs",
       "rule": "plan line 122"
     },

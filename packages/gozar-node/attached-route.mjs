@@ -12,6 +12,7 @@
 // held lease back with adoptRouteLease. Helpers the detached controller starts end with it (startHelperLifeline).
 import { failedProof, statedFailure } from './proof-failure.mjs';
 import net from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { readFile, unlink, open, rename, rm } from 'node:fs/promises';
@@ -42,6 +43,7 @@ import {currentRouteReview} from './route-consent.mjs';
 import {capabilityPrerequisites} from './embedding-prerequisites.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
 import { awakeClock, bootEnded, currentBoot } from './lease-clock.mjs';
+import { PUBLIC_PROBE_MS } from './public-relay.mjs';
 import { proofPatience } from './proof-patience.mjs';
 
 export const HEARTBEAT_MS = 5_000;
@@ -310,11 +312,21 @@ export async function openAttachedRoute(request, deps = {}) {
         const prior=await readJson(join(directory,'bootstrap.json'));
         if(prior) {
           const state=await readJson(join(directory,'state.json')),control=await readJson(join(directory,'control.json'));
-          const running=async()=>control?.startIdentity&&!await bootEnded(control.bootId,deps.bootId)&&await processIdentity(control.pid)===control.startIdentity;
-          const settled=prior.execution==='generic-session-v1'&&state?.handle?.id===prior.handle?.id&&state?.handle?.generation===prior.handle?.generation&&state?.lastView?.cleanup?.state==='confirmed';
-          let live=await running();
+          const running = async () => {
+            try { return control?.startIdentity && !await bootEnded(control.bootId, deps.bootId) && await processIdentity(control.pid) === control.startIdentity; }
+            catch { return true; } // A failed lookup cannot prove the controller ended.
+          };
+          let settled=prior.execution==='generic-session-v1'&&state?.handle?.id===prior.handle?.id&&state?.handle?.generation===prior.handle?.generation&&state?.lastView?.cleanup?.state==='confirmed';
+          const until = performance.now() + ENDING_MS;
+          let live = await running();
           // A confirmed close is answered before its controller has exited. That controller holds nothing any more: wait for its end.
-          for(const until=performance.now()+ENDING_MS;live&&settled&&performance.now()<until;live=await running())await new Promise(resolve=>setTimeout(resolve,50));
+          while (live && settled && performance.now() < until) {
+            await new Promise(resolve => setTimeout(resolve, Math.min(250, until - performance.now())));
+            if (performance.now() >= until) break;
+            live = await running();
+          }
+          // A final write while the controller was ending can still record cleanup debt.
+          if (settled && !live) settled = isDeepStrictEqual(state, await readJson(join(directory, 'state.json')));
           if(!settled||live){
             const refusal=settled?gozarError('busy','The helper process of the earlier session on this port is still ending; try again in a moment')
               :gozarError('route_conflict','A retained session already owns this directory');
@@ -1082,7 +1094,7 @@ export async function runAttachedController(directory, runtime = {}) {
     ? adapter.definition.capabilities?.protocols?.sse === true && bootstrap.request.requirements?.protocols?.includes('sse') === true
     : adapter.definition.capabilities?.protocols?.sse === true;
   const gateChecked = sse => async origin => {
-    const limitMs = sse ? 15_000 : 5_000, progress = {}, started = performance.now();
+    const limitMs = sse ? 15_000 : recipeSession ? PUBLIC_PROBE_MS : 5_000, progress = {}, started = performance.now();
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), limitMs);
     try {
       // A recipe session is proven through the driver's authorized-vantage probe (exact origin, the vantage the core asked for, this attempt's nonce, SSE,
@@ -1485,7 +1497,8 @@ export async function runAttachedController(directory, runtime = {}) {
     await within(LOCAL_CLOSE_MS, save);
   }
   // Owner loss ends forwarding even when remote removal or reference reconciliation remains uncertain.
-  // Failed journal writes retain the previous record and cannot prevent the detached controller from exiting.
+  // Usually the previous record suffices. Only this controller may know a person ended the address.
+  let retryEndSave = false;
   // The owner is absent once its last beat is older than the expiry in awake time. An explicit close still in flight
   // owns the removal; one that has hung past the teardown bound no longer does.
   function ownerAbsent(awake){
@@ -1508,7 +1521,9 @@ export async function runAttachedController(directory, runtime = {}) {
     } catch {
       lease.state='uncertain';
       lease.cleanup={state:'unconfirmed',message:'Owner-loss cleanup could not be journaled; the previous recovery record was retained'};
-    } finally { finish(); }
+      if (lease.reason === 'ended-outside') { retryEndSave = true; return; }
+    }
+    finish();
   }
 
   let finish;
@@ -1661,7 +1676,13 @@ export async function runAttachedController(directory, runtime = {}) {
   // Every lease kind gets the tick: it is what sees a resume, and what ends a heartbeat lease whose owner is gone.
   const monitor = setInterval(() => {
     const awake = observeClock();
-    if (ownerLost) return;
+    if (ownerLost) {
+      if (retryEndSave) {
+        retryEndSave = false;
+        save().then(finish, () => { retryEndSave = true; });
+      }
+      return;
+    }
     // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
     if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) {
       lastBeat = awake;

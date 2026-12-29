@@ -54,7 +54,7 @@
     "adapter_changed": "route_conflict",
     "origin_changed": "route_conflict",
     "consent_changed": "route_conflict",
-    "route_releasing": "route_conflict",
+    "route_releasing": "busy",
     "route_exists": "route_conflict",
     "reserved": "route_conflict",
     "port_occupied": "route_conflict",
