@@ -208,6 +208,12 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
     }catch{}
    }
   }
+  // A missing approval refuses a new address before allocation. Generation zero alone is not proof:
+  // a failed replacement can still have a provider rule to account for.
+  if(!recovered&&record.view.handle.kind==='durable'&&record.view.handle.generation===0&&!request.approval&&error.code==='consent_required'){
+   recovered=releasedView(record.view,record.view.handle);
+   recovered.cleanup.message='Nothing was opened.';
+  }
   record.view=recovered?{...recovered,operationId:request.operationId}:{...record.view,state:'uncertain',routeState:'cleanup-unconfirmed',cleanup:{state:'unconfirmed',nextAction:null},published:null};
   // A failure whose own view confirms cleanup (a refusal before any resource existed) is settled, not retained as recovery debt.
   if(recovered&&record.view.cleanup?.state==='confirmed')record.phase='terminal';
@@ -409,12 +415,6 @@ export async function retainedOperationView({home,handle,owner}={}){
   matches.push(record);
  }
  if(!matches.length)return null;
- // A refused durable request at generation zero never acquired an address. A start in progress could still acquire one.
- if(handle.kind==='durable'&&handle.generation===0&&matches.every(record=>record.phase==='recovery')){
-  const closed=releasedView(matches.length===1?matches[0].view:null,handle);
-  closed.cleanup.message='Nothing was opened.';
-  return closed;
- }
  // Older releases reused generations. Only an explicit link from a successful ensure to the exact
  // operation that owned this rule lets two requests share a confirmed removal.
  const terminal=record=>record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed';
@@ -424,7 +424,11 @@ export async function retainedOperationView({home,handle,owner}={}){
   receipts.some(receipt=>receipt.owner===record.owner&&receipt.operationId===record.durableOperationId)));
  if(debt)return recoveryHistory(structuredClone(debt.view),'Retained operation has no confirmed provider absence; retry cleanup with the original provider available.');
  // The bare handle cannot tell us which of several old operations the caller meant.
- if(handle.kind==='durable'&&matches.length>1)return releasedView(null,handle);
+ if(handle.kind==='durable'&&matches.length>1){
+  const closed=releasedView(null,handle);
+  if(handle.generation===0)closed.cleanup.message='Nothing was opened.';
+  return closed;
+ }
  return structuredClone(receipts[0].view);
 }
 

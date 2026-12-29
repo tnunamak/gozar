@@ -164,10 +164,10 @@ test('an exact saved confirmation finishes unlinking even after the adapter disa
 
 test('closing a refused request confirms that nothing was opened', async t => {
   const { gozar, request, close, daemon } = await shared(t);
-  const refused = await gozar.ensureRoute({ ...request, operationId: 'refused' }).catch(error => error);
-  assert.equal(refused.code, 'consent_required');
-  assert.equal(refused.route.handle.generation, 0);
-  for (let n = 0; n < 2; n++) {
+  for (const operationId of ['refused', 'refused-again']) {
+    const refused = await gozar.ensureRoute({ ...request, operationId }).catch(error => error);
+    assert.equal(refused.code, 'consent_required');
+    assert.equal(refused.route.handle.generation, 0);
     const view = await close(refused.route.handle);
     assert.equal(view.cleanup.state, 'confirmed');
     assert.equal(view.state, 'released');
