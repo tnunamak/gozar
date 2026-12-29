@@ -4,11 +4,12 @@ import http from 'node:http';
 import net from 'node:net';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,chmod,lstat,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,chmod,lstat,rm,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createGozar} from '@tnunamak/gozar';
 import {createTestingGozar,fakeRegistry} from '@tnunamak/gozar/testing';
 import {loadAdapters} from '../../packages/gozar-node/adapter-runtime.mjs';
+import {releasedView} from '../../packages/gozar-node/route-view.mjs';
 import {listRecordedRoutes} from '../../packages/gozar-node/route-operations.mjs';
 
 // This file uses admitted routes only. No synthetic verified journal, timer override,
@@ -151,6 +152,14 @@ test('generic session cached enumeration preserves real admitted proof and close
    const rows=(await listRecordedRoutes({home:f.home,owner:q.owner},deps)).routes;
    assert.equal(rows.length,1);currentParity(rows[0],status);
   }
+  // A stale release in the saved state cannot override the same live controller.
+  const path=join(f.home,route.handle.id.split(':')[0],'state.json');
+  const saved=await readFile(path);
+  try{
+   await writeFile(path,JSON.stringify({...JSON.parse(saved),phase:'released',lastView:releasedView(status,route.handle)}));
+   const listed=await api.listRoutes({home:f.home,owner:q.owner});
+   currentParity(listed.routes[0],status);
+  }finally{await writeFile(path,saved);}
   // Exact observed interval; an autonomous proof event must be investigated, not hidden.
   assert.deepEqual(await events(),before,'owning enumeration interval adds no start/proof');
   await controls(f.home,q.owner,deps,route.handle);
@@ -231,5 +240,25 @@ test('native cached enumeration uses declared registry facts and withdraws on co
   assert.equal(await probePort(f.appPort),true,'foreign app remains after native close');
   const terminal=(await listRecordedRoutes({home:f.home,owner:q.owner},deps)).routes[0];
   assert.equal(terminal.state,'released');assert.equal(terminal.published,null);
+ });
+});
+
+test('a stale saved release of an attached address does not hide its live controller from the list',async()=>{
+ await fixture(async f=>{
+  const id='observation-'+randomUUID();
+  const registry=await fakeRegistry({id,dir:join(f.home,'registry'),kinds:['attached','session'],reach:'this-device',transport:'tcp',proofProtocol:'echo'});
+  f.setRegistry(registry);
+  const api=createGozar({manifest:registry.manifest,root:registry.root});f.setApi(api);
+  const q={...request(f.home,f.target,'generic-owner',id,'this-device','tcp'),usage:{kind:'attached'}};
+  const candidate=(await api.catalogRoutes(q)).candidates.find(row=>row.providerId===id);
+  const route=await f.expose({...q,wait:'verified',approval:approval(candidate)});
+  assert.equal(route.handle.kind,'attached');
+  const path=join(f.home,'attached',route.handle.id,'state.json'),saved=await readFile(path);
+  try{
+   await writeFile(path,JSON.stringify({...JSON.parse(saved),phase:'released',lastView:releasedView(route,route.handle)}));
+   const listed=(await api.listRoutes({home:f.home,owner:q.owner})).routes;
+   assert.equal(listed.length,1);
+   assert.deepEqual([listed[0].handle,listed[0].state,listed[0].cleanup.state],[route.handle,'usable','none']);
+  }finally{await writeFile(path,saved);}
  });
 });

@@ -7,7 +7,9 @@
 // Exit codes: 0 success; 2 requirements, setup or unsupported; 3 missing, stale or unknown approval, or no such route;
 // 1 everything else (operational, schema, usage).
 import { lstat, readFile } from 'node:fs/promises';
-import { gozarError, normalizeError } from './error-normalizer.mjs';
+import { resolve } from 'node:path';
+import { finished } from 'node:stream';
+import { gozarError, instructionAction, normalizeError } from './error-normalizer.mjs';
 import { defaultHome } from './default-home.mjs';
 import { promptInputRequirement } from './input-requirements.mjs';
 import { sleep } from './route-watch.mjs';
@@ -132,6 +134,25 @@ function untilHeldEnds(stdin, api, ref) {
   });
 }
 
+// A failed journal check can prevent closeRoute from reaching the controller.
+// Ask the exact controller we opened to remove its resource anyway. Only the
+// full close can confirm cleanup, and this command must stop holding the lease.
+async function closeHeldRoute(api, ref) {
+  let closed, failure;
+  try {
+    closed = await api.closeRoute({ ...ref, mode: 'remove' });
+    if (closed.cleanup.state === 'confirmed') return closed;
+  } catch (error) { failure = error; }
+  const { closeAttachedRoute, freeRouteHost } = await import('./attached-route.mjs');
+  try {
+    if (failure) await closeAttachedRoute(ref).catch(() => {});
+  } finally {
+    await freeRouteHost(ref).catch(() => {});
+  }
+  if (failure) throw failure;
+  throw gozarError('cleanup_debt', 'Route cleanup is unconfirmed.', closed.cleanup.nextAction);
+}
+
 const commandsRun = {
   async routes({options,api,out}){out(await api.listRoutes({home:options.home??defaultHome(),...(options.owner?{owner:options.owner}:{})}));return 0;},
   async 'route-status'({options,api,out}){out(await api.routeStatus(await readRef(options)));return 0;},
@@ -193,25 +214,58 @@ const commandsRun = {
     const wait = options.wait ?? 'verified';
     if (!['allocated', 'verified'].includes(wait)) throw gozarError('invalid_input', '--wait must be allocated or verified');
     const request = await readQuery(options);
-    const approval = await readApproval(options, { needed: true });
-    err('Opening the route');
-    const view = await api.expose({ ...request, approval, wait });
+    // Start reading before the approval file so an empty pipe or /dev/null can report EOF
+    // before we spend the token. An open pipe need never send a byte to hold the route.
+    const attached = request.usage?.kind === 'attached';
+    const noHolder = () => gozarError('invalid_input', 'Stdin closed before the attached route was ready. Keep stdin open while you use the route.');
+    let ended = false;
+    const stop = attached && finished(stdin, { writable: false }, () => { ended = true; });
+    let view;
+    try {
+      if (attached) stdin.resume();
+      const approval = await readApproval(options, { needed: true });
+      if (ended) throw noHolder();
+      err('Opening the route');
+      view = await api.expose({ ...request, approval, wait });
+    } finally {
+      if (attached) { stop(); stdin.pause(); }
+    }
+    if (view.handle.kind !== 'attached') { out(view); return 0; }
+    // A saved record must name the same folder from every working directory.
+    const ref = { home: resolve(request.home), handle: view.handle };
+    if (ended) {
+      let closed;
+      try { closed = await closeHeldRoute(api, ref); }
+      catch (cause) {
+        const { recoveryHistory } = await import('./route-view.mjs');
+        const message = 'Stdin closed during startup. Route cleanup is unconfirmed.';
+        // readRef accepts { home, handle }. Keep the path in the file so the
+        // command needs no shell quoting, even when the home contains spaces.
+        const customHome = ref.home !== defaultHome();
+        const retry = instructionAction('retry-close', 'Retry route cleanup', customHome && !options.json
+          ? `Save the following JSON in FILE, then run the command below.\n${JSON.stringify(ref)}\ngozar close --handle-file FILE`
+          : `Save this handle in FILE and run gozar close --handle-file FILE in the same home.\n${JSON.stringify(view.handle)}`);
+        if (customHome && options.json) retry.record = ref;
+        const error = gozarError('cleanup_debt', message, retry, cause);
+        error.route = recoveryHistory(view, message);
+        throw error;
+      }
+      const error = noHolder();
+      error.route = closed;
+      if (!options.json) err(`Closed route ${JSON.stringify(view.handle)}`);
+      throw error;
+    }
     out(view);
-    if (view.handle.kind !== 'attached') return 0;
-    // An attached route lives only while this process does: closing stdin (or a signal) ends it.
     err('The route is held by this process. Close stdin to end it.');
-    const ref = { home: request.home, handle: view.handle };
     const ending = await untilHeldEnds(stdin, api, ref);
     try {
-      // Also after an outside close: closing an ended route removes nothing again, but it confirms the cleanup and frees what this process holds.
-      const closed = await api.closeRoute({ ...ref, mode: 'remove' });
-      if (closed.cleanup.state !== 'confirmed') {
-        err('Route cleanup is unconfirmed. Check the route before trying again.');
-        return 1;
-      }
+      await closeHeldRoute(api, ref);
       if (ending === 'released') err('The route has ended.');
+    } catch (error) {
+      const normalized = normalizeError(error);
+      err(normalized.code === 'cleanup_debt' ? 'Route cleanup is unconfirmed. Check the route before trying again.' : `Closing the route failed: ${normalized.code}`);
+      return exitCodeFor(normalized.code);
     }
-    catch (error) { const normalized = normalizeError(error); err(`Closing the route failed: ${normalized.code}`); return exitCodeFor(normalized.code); }
     return 0;
   },
 
