@@ -392,7 +392,7 @@ export async function retryRecordedReferenceCleanup({home,handle,owner}={},runti
  },{waitSeconds:30});
 }
 
-/** Missing route files are not absence evidence; only exact terminal journals are. */
+/** A missing route file alone proves nothing. Check the matching operations. */
 export async function retainedOperationView({home,handle,owner}={}){
  if(!['durable','attached','session'].includes(handle?.kind))return null;
  let dir;
@@ -409,6 +409,12 @@ export async function retainedOperationView({home,handle,owner}={}){
   matches.push(record);
  }
  if(!matches.length)return null;
+ // A refused durable request at generation zero never acquired an address. A start in progress could still acquire one.
+ if(handle.kind==='durable'&&handle.generation===0&&matches.every(record=>record.phase==='recovery')){
+  const closed=releasedView(matches.length===1?matches[0].view:null,handle);
+  closed.cleanup.message='Nothing was opened.';
+  return closed;
+ }
  // Older releases reused generations. Only an explicit link from a successful ensure to the exact
  // operation that owned this rule lets two requests share a confirmed removal.
  const terminal=record=>record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed';

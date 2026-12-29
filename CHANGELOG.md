@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Retrying a durable close cannot remove an address opened later under the same name. Gozar saves the removal before it forgets the route, even without an operation ID. Retrying after an interruption can finish the close.
+- With one current version and an intact home, retrying a durable close cannot remove an address opened later under the same name. Gozar saves the removal before it forgets the route, even without an operation ID. Retrying after an interruption can finish the close. A completed user stop also counts. If a matching rule comes back after a pause, Gozar leaves it in place and reports that the address is still open.
 - `gozar status`, `stop` and `allow` accept `--home DIR`. Commands printed by `status` keep that folder. A missing folder is reported. If there is no session to stop, Gozar names the port, exits 3 and returns `route_not_found` with `--json`.
 - `gozar status` lists attached addresses until closure is confirmed. If their controller is gone, check and disable any remaining address with the provider.
 - When a check times out or gets an error or redirect, `status` explains that the app may be restarting or visitors may reach another program. In JSON, look for `caution` or `warning`. The old `targetCheck` value `another program is listening` is now `the app's answer could not be checked`.

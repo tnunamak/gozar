@@ -322,6 +322,8 @@ Keep `GOZAR_HOME` separate from `.gozar-route-example`; the latter belongs only 
 - `getRoutePreferences` and `setRoutePreferences` keep the user's provider order as `preferenceRef` values or `providerId` values. `runSetupAction` runs one setup action the user approved. `resolveClientAddress` turns a proven connection into a client address, or says why it cannot.
 - The route functions behave the same on Linux and macOS. On any other platform every candidate is `unsupported`.
 
+Use one Gozar version per home. Older versions can discard the history that keeps a saved handle from closing a newer address. Mixing versions, downgrading or restoring an older or incomplete copy of the home can reuse handle numbers. In those cases, check the current addresses with `gozar status` before you close anything and discard old handles.
+
 For a durable route, suspend before closing the local listener. This removes forwarding while keeping the address and consent for the next start. A crash does not suspend automatically. If the app does not answer the check, it may be restarting or visitors may be reaching another program. Check what is listening on the port. Use the stop command shown by `status` to turn off forwarding. See [Suspend and resume](docs/design/durable-routes.md#suspend-and-resume) for refusal and recovery details.
 
 | Route API | What it does |
@@ -329,7 +331,7 @@ For a durable route, suspend before closing the local listener. This removes for
 | `ensureRoute(query)` | Creates with approval, or resumes the pinned durable route without new approval and verifies it. |
 | `suspendRoute({ home, handle })` | Removes a durable route's rule and retains its reservation. Returns `suspended` with `published: null`. |
 | `routeStatus({ home, handle })` | Reads current state; a suspended route stays suspended. |
-| `closeRoute({ home, handle, mode: 'remove' })` | Releases the route and its reservation. Retrying a confirmed durable close can recover the removal even without an operation ID. A later creation needs approval and gets a new generation. An old handle cannot close it. |
+| `closeRoute({ home, handle, mode: 'remove' })` | Releases the route and its reservation. Retrying a confirmed durable close can recover the latest removal, including a completed `gozar stop --route`, even without an operation ID. A later creation needs approval and gets a new generation. An old handle cannot close it. |
 
 The same requests run from the command line. Each command reads its request from files, prints one JSON envelope on stdout (`watch` prints one event per line) and writes progress to stderr. Files that hold an approval or a secret must be private (mode 0600). In the table, `gozar` stands for `npx --package=@tnunamak/gozar@0.9.2 gozar` (or a global install), and FILE, NAME, ACTION_ID, DIR, N and REF are your values.
 

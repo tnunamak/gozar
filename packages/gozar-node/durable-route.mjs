@@ -335,12 +335,15 @@ async function retired(dir, routeId) {
   try {
     const value = await readRecord(retiredPath(dir, routeId));
     if (value?.routeId !== routeId || !Number.isSafeInteger(value.generation) || value.generation < 1 ||
-        typeof value.owner !== 'string' || typeof value.confirmed !== 'boolean') throw new Error('Invalid retired route generation');
+        typeof value.owner !== 'string' || typeof value.confirmed !== 'boolean' ||
+        (value.confirmedGeneration !== undefined && (value.confirmed || !Number.isSafeInteger(value.confirmedGeneration) ||
+          value.confirmedGeneration < 1 || value.confirmedGeneration >= value.generation))) throw new Error('Invalid retired route generation');
     return value;
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+const confirmedGeneration = last => last?.confirmed ? last.generation : last?.confirmedGeneration;
 async function nextGeneration(dir, routeId, current = 0) {
-  const previous = current || (await retired(dir, routeId))?.generation || 0;
+  const previous = Math.max(current, (await retired(dir, routeId))?.generation ?? 0);
   // Old homes could discard every trace of a closed handle except the permanent lock directory.
   // Leave the low numbers to those handles, including ones that had no operation journal.
   const tracked = (await readdir(join(dir, '.locks'))).includes('generations');
@@ -349,7 +352,13 @@ async function nextGeneration(dir, routeId, current = 0) {
   return next;
 }
 async function drop(dir, { routeId, generation, owner }, confirmed = false) {
-  await atomicWrite(retiredPath(dir, routeId), { routeId, generation, owner, confirmed });
+  const high = Math.max(generation, (await retired(dir, routeId))?.generation ?? 0);
+  // A restored older record can be removed without certifying the higher generation.
+  await atomicWrite(retiredPath(dir, routeId), { routeId, generation: high, owner, confirmed: confirmed && high === generation,
+    ...(confirmed && high !== generation ? { confirmedGeneration: generation } : {}) });
+  await unlinkRecord(dir, routeId);
+}
+async function unlinkRecord(dir, routeId) {
   await removeFile(recordPath(dir, routeId));
   await syncDirectory(dir);
 }
@@ -404,11 +413,12 @@ async function allRecords(dir) {
 async function reserved(home, action) {
   const dir = await routesDirectory(home, true);
   const locks = join(dir, '.locks');
-  // Mark only a newly created lock directory. Every earlier durable allocation took this lock too.
+  // A fresh catalog can already have written consent. Anything else beside a new lock directory may be copied route history.
   const fresh = await mkdir(locks, { recursive: true, mode: 0o700 });
   await trustedDirectory(locks);
   await privateDirectory(locks);
-  if (fresh) await atomicWrite(join(locks, 'generations'), 1);
+  if (fresh && (await readdir(dir)).every(name => name === '.locks' || name === 'consent'))
+    await atomicWrite(join(locks, 'generations'), 1);
   return withExclusiveLock(join(locks, 'reservation'), () => heldReservation.run(dir,()=>action(dir)), { waitSeconds: reservationWaitSeconds })
     .catch(error => { throw error.code === 'busy' ? refuse('busy', 'Another Gozar route operation held the reservation lock for 30 s; retry') : error; });
 }
@@ -1026,25 +1036,26 @@ export async function ensureRoute(request, deps) {
 // and the record stays as visible cleanup debt until the rule is gone or the user dismisses it.
 // The look is part of the removal: who asks for it (a pause, or `keepIfEnded`) learns here that somebody else ended the address, also when
 // that happened a moment ago. `ended` finishes such an ending.
-async function removeListener(dir, record, adapters, ctx, { suspend = false, ended = false, keepIfEnded = false, closingHandle = false } = {}) {
-  const stood = mayStand(record), gone = !record.receipt && ['suspended', 'lost'].includes(record.state);
-  if (!suspend && record.state === 'suspended') {
-    await drop(dir, record, closingHandle);
-    return { removed: true, providerRemoved: false, cleanupDebt: null };
-  }
+async function removeListener(dir, record, adapters, ctx, { suspend = false, ended = false, keepIfEnded = false } = {}) {
+  const stood = mayStand(record) && !record.ruleAlreadyGone;
   const before = record;
   record = { ...record, state: suspend ? 'suspending' : 'releasing' };
+  // Keep this through crashes and retries. An old empty-slot intent cannot claim a rule put back by somebody else.
+  if (['suspended', 'lost'].includes(before.state)) record.ruleAlreadyGone = true;
   // Withdraw publication durably before touching the provider.
   await save(dir, record);
   const pin = record.receipt ?? record.intent;
   const complete = async providerRemoved => {
     const runtime=scopedRuntime.getStore();if(runtime?.embeddingServices&&record.configurationRevision)await releaseRecordedConfigurationUse({registryId:record.consentReview?.canonicalInput.scope.registryId,home:ctx.home,owner:record.owner,providerId:record.adapterId,handle:{kind:'durable',id:record.routeId,generation:1}},runtime);
-    if (suspend) await save(dir, { ...record, state: 'suspended', receipt: null, cleanupDebt: null });
-    else await drop(dir, record, closingHandle);
+    if (suspend) {
+      delete record.ruleAlreadyGone;
+      await save(dir, { ...record, state: 'suspended', receipt: null, cleanupDebt: null });
+    } else await drop(dir, record, true);
     return { removed: true, providerRemoved, cleanupDebt: null };
   };
   const keep = async (reason, providerRemoved = false) => {
     const cleanupDebt = { reason, port: pin?.port ?? null, ...(reason === 'other-account' ? { message: OTHER_ACCOUNT_REMOVAL } : {}) };
+    if (reason === 'rule-still-present') cleanupDebt.message = 'A matching rule is still in place. Gozar cannot tell who put it there and left it untouched.';
     await save(dir, { ...record, cleanupDebt });
     if (suspend) throw refuse(reason === 'address_changed' ? reason : 'uncertain', `Could not confirm the pause (${reason}). The route is no longer shown as available.`);
     return { removed: false, providerRemoved, cleanupDebt };
@@ -1055,8 +1066,6 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   const entry = adapters.find(item => item.id === record.adapterId && item.durable);
   if (!entry) return keep('adapter-unavailable');
   const facet = entry.durable;
-  // Seen gone, or never written: whatever is there now is not ours to remove.
-  if (gone) return complete(false);
   let sent = false;
   const { decision, written } = await compareAndSet(facet, ctx, async observed => {
     sent = false;
@@ -1067,6 +1076,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
     // receipted rule may still sit under the old identity, and an equal rule under the new one is not ours.
     const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
     if (current === null) return { result: 'absent' };
+    if (record.ruleAlreadyGone) return { result: sameEntry(facet, current, pin.rule) ? 'rule-still-present' : 'absent' };
     const same = suspend && !ended ? isDeepStrictEqual : (now, rule) => sameEntry(facet, now, rule);
     if (!record.receipt && !matchesEmptyIntent(record, facet, observed, current))
       return { result: ended && !sameEntry(facet, current, pin.rule) ? 'absent' : 'unattributed-rule' };
@@ -1153,12 +1163,19 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
     const record = await load(dir, routeId);
     // A handle names one generation of a route; a replaced route is not ended by a stale handle.
     if (expectedGeneration !== undefined && record && record.generation !== expectedGeneration) throw refuse('route_conflict', 'The route was replaced; this handle is stale');
-    if (expectedGeneration !== undefined && !record) {
-      // Only a successful close of this handle is a receipt. A stop tombstone alone proves nothing.
+    if (expectedGeneration !== undefined && (!record || record.state === 'releasing')) {
+      // A completed stop also proves removal. The stop request alone proves nothing.
       const last = await retired(dir, routeId);
-      if (mode !== 'remove' || !last?.confirmed || last.generation !== expectedGeneration)
+      if (mode === 'remove' && confirmedGeneration(last) === expectedGeneration && (!record || last.owner === record.owner)) {
+        if (owner !== undefined && owner !== last.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
+        if (record) {
+          await unlinkRecord(dir, routeId);
+          if (await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
+        }
+        return { schemaVersion: 1, routeId, removed: !!record, providerRemoved: false, cleanupDebt: null };
+      }
+      if (!record)
         throw refuse('route_not_found', 'No retained ownership record exists for this route handle');
-      if (owner !== undefined && owner !== last.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
     }
     if (record && owner !== undefined && owner !== record.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
     if (mode === 'hand-back') return handBack(dir, record, routeId);
@@ -1181,7 +1198,7 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
     }
     const adapters = await adaptersOf(deps), ctx = durableContext(home,record.owner);
     if (keepIfEnded && await stopReason(dir, routeId) === 'ended-outside') { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
-    const done = await removeListener(dir, record, adapters, ctx, { keepIfEnded, closingHandle: expectedGeneration !== undefined });
+    const done = await removeListener(dir, record, adapters, ctx, { keepIfEnded });
     // The route is over. A new one needs an approval anyway, so only a stop by the user stays.
     if (done.removed && await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
     return { schemaVersion: 1, routeId, ...done };

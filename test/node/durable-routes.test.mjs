@@ -1929,7 +1929,9 @@ test('who closed it: our exact rule put back by hand is not called closed, is no
   const rule = structuredClone(w.state.config);
   assert.equal((await suspend(w)).result?.route.state, 'suspended');
   w.edit(state => { state.config = structuredClone(rule); });
-  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
+  const release = (await w.run('release', { routeId: 'coordinator' })).result;
+  assert.equal(release.removed, false);
+  assert.equal(release.cleanupDebt.reason, 'rule-still-present');
   assert.deepEqual(w.state.config, rule, 'a release leaves a rule that is not ours');
 });
 
@@ -2023,7 +2025,9 @@ test('another account: an address that Gozar paused is not opened in the other a
   w.edit(home);
   assert.equal((await w.run('suspend', { routeId: 'coordinator' })).result?.route.state, 'suspended');
   w.edit(away());
-  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true, 'nothing of it stands anywhere');
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.cleanupDebt.reason, 'other-account');
+  w.edit(home);
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
 });
 
 test('another account: a stop by the user is finished by the next start in the right account', async t => {
@@ -2744,7 +2748,7 @@ test('41. S8 crashes before and after delete retain the receipt until confirmed;
   }
 });
 
-test('stopped durable tombstone refuses cleanup confirmation without terminal ownership evidence', async t => {
+test('completed user stop confirms only its exact generation, while a stop alone proves nothing', async t => {
   const w = await world(t);
   const created = await w.ensure();
   assert.equal(created.result.route.state, 'usable');
@@ -2754,11 +2758,9 @@ test('stopped durable tombstone refuses cleanup confirmation without terminal ow
   const handle = { kind: 'durable', id: 'coordinator', generation: 1 };
   for (let repeat = 0; repeat < 2; repeat++) {
     assert.equal((await w.run('apiSuspend', { handle })).error?.code, 'stopped_by_user');
-    // A stop tombstone is revocation, not provider absence for this generation: this route has no terminal operation journal,
-    // so a handle names no retained evidence and Gozar claims no confirmed removal (0.4 releaseRoute contract).
     const closed = await w.run('apiClose', { handle, mode: 'remove' });
-    assert.equal(closed.error?.code, 'route_not_found', JSON.stringify(closed));
-    assert.equal(closed.result, undefined);
+    assert.equal(closed.result?.cleanup.state, 'confirmed', JSON.stringify(closed));
+    assert.equal((await w.run('apiClose', { handle: { ...handle, generation: 2 }, mode: 'remove' })).error?.code, 'route_not_found');
     assert.deepEqual((await w.run('release', { routeId: 'coordinator', mode: 'remove' })).result,
       { schemaVersion: 1, routeId: 'coordinator', removed: false, providerRemoved: false, cleanupDebt: null });
     assert.equal((await w.run('ensure', w.request)).error?.code, 'stopped_by_user');
@@ -2769,7 +2771,9 @@ test('stopped durable tombstone refuses cleanup confirmation without terminal ow
   }
   assert.equal(providerState(), before);
   const missing = { ...handle, id: 'never-created' };
-  for (const operation of ['apiSuspend', 'apiClose']) assert.equal((await w.run(operation, { handle: missing, mode: 'remove' })).error?.code, 'route_not_found');
+  assert.equal((await w.run('apiSuspend', { handle: missing })).error?.code, 'route_not_found');
+  await w.gozar('stop', '--route', missing.id);
+  assert.equal((await w.run('apiClose', { handle: missing, mode: 'remove' })).error?.code, 'route_not_found');
   const fresh = await w.mint();
   assert.equal((await w.run('ensure', { ...fresh.query, approval: fresh.approval, reconsent: true })).result?.route.state, 'usable');
   await w.run('release', { routeId: 'coordinator' });

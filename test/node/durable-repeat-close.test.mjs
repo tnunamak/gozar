@@ -87,3 +87,92 @@ test('a refused request cannot close the first address later opened under that n
   assert.equal(daemon.writes(), 1);
   await close(fresh);
 });
+
+async function paths(home) {
+  const dir = join(home, 'routes');
+  const name = (await readdir(dir)).find(name => name.endsWith('.json'));
+  return { record: join(dir, name), retired: join(dir, name.replace(/\.json$/, '.generation')) };
+}
+
+for (const state of ['suspended', 'lost']) {
+  test(`close checks a ${state} rule on every retry without taking it back`, async t => {
+    const { home, gozar, ensure, close, daemon } = await shared(t);
+    const handle = await ensure();
+    const standing = structuredClone(daemon.config);
+    await gozar.suspendRoute({ home, handle });
+    const { record } = await paths(home);
+    if (state === 'lost') await writeFile(record, JSON.stringify({ ...JSON.parse(await readFile(record)), state }));
+    daemon.config = structuredClone(standing);
+    for (let n = 0; n < 2; n++) {
+      const view = await close(handle);
+      assert.equal(view.cleanup.state, 'unconfirmed');
+      assert.match(view.cleanup.message, /rule.*still|still.*rule/i);
+      assert.deepEqual(daemon.config, standing);
+    }
+    daemon.config = {};
+    assert.equal((await close(handle)).cleanup.state, 'confirmed');
+    assert.equal(daemon.writes(), 2);
+  });
+}
+
+for (const action of ['resume', 'close']) {
+  test(`${action} keeps a higher retired generation beside a restored record`, async t => {
+    const { home, gozar, ensure, close, request } = await shared(t);
+    const handle = await ensure();
+    const { retired } = await paths(home);
+    const generation = 2 ** 40 + 8;
+    await writeFile(retired, JSON.stringify({ routeId: handle.id, generation, owner: request.owner, confirmed: false }), { mode: 0o600 });
+    if (action === 'resume') {
+      await gozar.suspendRoute({ home, handle });
+      const resumed = await gozar.ensureRoute(request);
+      assert.equal(resumed.handle.generation, generation + 1);
+      await close(resumed.handle);
+    } else {
+      assert.equal((await close(handle)).cleanup.state, 'confirmed');
+      assert.equal(JSON.parse(await readFile(retired)).generation, generation);
+      assert.equal((await close(handle)).cleanup.state, 'confirmed');
+      await assert.rejects(close({ ...handle, generation }), { code: 'route_not_found' });
+      const fresh = await ensure();
+      assert.equal(fresh.generation, generation + 1);
+      await close(fresh);
+    }
+  });
+}
+
+test('a copied routes directory without locks still reserves legacy generations', async t => {
+  const { home, ensure, close } = await shared(t);
+  const dir = join(home, 'routes');
+  await mkdir(dir, { mode: 0o700 });
+  await writeFile(join(dir, 'a'.repeat(64) + '.stopped'), '{}', { mode: 0o600 });
+  const handle = await ensure();
+  assert.ok(handle.generation > 2 ** 40);
+  await close(handle);
+});
+
+test('an exact saved confirmation finishes unlinking even after the adapter disappears', async t => {
+  const { home, ensure, close, daemon } = await shared(t);
+  const handle = await ensure();
+  const { record } = await paths(home);
+  const before = JSON.parse(await readFile(record));
+  await close(handle);
+  // Crash between syncing the confirmation and unlinking the releasing record.
+  await writeFile(record, JSON.stringify({ ...before, state: 'releasing', adapterId: 'removed-adapter' }), { mode: 0o600 });
+  assert.equal((await close(handle)).cleanup.state, 'confirmed');
+  await assert.rejects(readFile(record), { code: 'ENOENT' });
+  assert.equal(daemon.writes(), 2);
+});
+
+test('closing a refused request confirms that nothing was opened', async t => {
+  const { gozar, request, close, daemon } = await shared(t);
+  const refused = await gozar.ensureRoute({ ...request, operationId: 'refused' }).catch(error => error);
+  assert.equal(refused.code, 'consent_required');
+  assert.equal(refused.route.handle.generation, 0);
+  for (let n = 0; n < 2; n++) {
+    const view = await close(refused.route.handle);
+    assert.equal(view.cleanup.state, 'confirmed');
+    assert.equal(view.state, 'released');
+    assert.equal(view.origin, null);
+    assert.equal(view.cleanup.message, 'Nothing was opened.');
+  }
+  assert.equal(daemon.writes(), 0);
+});
