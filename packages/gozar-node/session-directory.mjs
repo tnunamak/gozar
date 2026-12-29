@@ -49,7 +49,7 @@ export async function attachedInventory(home) {
     let bootstrap = null;
     try {
       bootstrap = await optional(join(folder, id, 'bootstrap.json'));
-      if (!bootstrap) return null;  // the start ended before it recorded anything to open
+      if (!bootstrap) throw new Error('Missing attached address record');
       const view = await observeAttachedRoute({ home, handle }, { asStatus: true });
       if (view.state === 'released' && view.cleanup.state === 'confirmed') return null;
       return { handle, provider: bootstrap.adapterId ?? null, owner: bootstrap.owner ?? null, state: view.state, origin: view.published ?? view.origin ?? null,
@@ -63,7 +63,11 @@ export async function attachedInventory(home) {
 
 /** Closes the one session recorded for a port, through the runtime that owns its record. */
 export async function stopSessionByPort(home, port) {
-  const directory = join(await canonicalHome(home, false), `port-${port}`);
+  const selected = await canonicalHome(home, false).catch(error => {
+    if (error.code === 'ENOENT') throw gozarError('route_not_found', `No recorded session on port ${port}`);
+    throw error;
+  });
+  const directory = join(selected, `port-${port}`);
   const bootstrap = await optional(join(directory, 'bootstrap.json'));
   if (!bootstrap) throw gozarError('route_not_found', `No recorded session on port ${port}`);
   if (bootstrap.execution === 'generic-session-v1') {

@@ -4,7 +4,7 @@
 // Replaces the earlier suites for the human renderer, `expose --port`, `detect`, `health`, the daemon and its entrypoint (matrix in the delivery report).
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -14,6 +14,8 @@ import { parseArgs } from '../../bin/gozar.mjs';
 import { cliCommand } from '../../packages/gozar-node/cli-command.mjs';
 import { loadCatalog } from '../../packages/gozar-node/catalog.mjs';
 import { loadCore } from '../../packages/gozar-node/core.mjs';
+import { startingRoute } from '../../packages/gozar-node/route-operations.mjs';
+import { closeAttachedRoute } from '../../packages/gozar-node/attached-route.mjs';
 import { Journal } from '../../packages/gozar-node/journal.mjs';
 import { fixture } from './helpers.mjs';
 
@@ -161,4 +163,85 @@ test('route-filtered status reports an unreadable home as an inventory error', (
     assert.equal(inventory.schemaVersion, 1);
     assert.equal(typeof inventory.error, 'string');
   }
+});
+
+for (const command of ['status', 'stop']) test(`${command} reports a missing home`, async t => {
+  const { directory } = await fixture(t, {});
+  const home = join(directory, 'missing');
+  const result = spawnSync(process.execPath, [cli, command, '--home', home, '--port', '18765', '--json'], { encoding: 'utf8' });
+  assert.equal(result.status, command === 'stop' ? 3 : 1);
+  const { error } = JSON.parse(result.stdout);
+  if (command === 'stop') {
+    assert.equal(error.code, 'route_not_found');
+    assert.match(error.message, /18765/);
+  } else {
+    assert.match(error, /folder.*does not exist/i);
+    assert.ok(error.includes(home));
+  }
+  assert.deepEqual(await readdir(directory), []);
+});
+
+async function attachedHome(t) {
+  const { directory } = await fixture(t, {});
+  const home = await mkdtemp(join(directory, "other ' $home "));
+  const status = (...args) => {
+    const result = spawnSync(process.execPath, [cli, 'status', '--home', home, ...args],
+      { encoding: 'utf8', env: { ...process.env, GOZAR_HOME: directory } });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return args.includes('--json') ? JSON.parse(result.stdout) : result.stdout;
+  };
+  const record = async (n, phase) => {
+    const id = 'att_' + String(n).padStart(16, '0'), handle = { kind: 'attached', id, generation: 1 };
+    const folder = join(home, 'attached', id);
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const adapterId = 'ngrok-https-edge';
+    const lastView = { ...startingRoute(handle, '127.0.0.1:18765', null), origin: 'https://example.test',
+      cleanup: { state: phase === 'released' ? 'confirmed' : 'none' } };
+    await writeFile(join(folder, 'state.json'), JSON.stringify({ handle, adapterId, phase, lastView, receipt: { generation: 1 } }), { mode: 0o600 });
+    if (phase !== 'missing') await writeFile(join(folder, 'bootstrap.json'), phase === 'corrupt' ? '{' :
+      JSON.stringify({ home, id, owner: 'sample', adapterId, registryId: 'fixture' }), { mode: 0o600 });
+    return handle;
+  };
+  return { home, status, record };
+}
+
+test('status lists attached history and unreadable addresses, but omits confirmed releases', async t => {
+  const { status, record } = await attachedHome(t);
+  const pending = await record(1, 'allocated');
+  await record(2, 'released');
+  const corrupt = await record(3, 'corrupt'), missing = await record(4, 'missing');
+  const rows = status('--json').attachedRoutes;
+  assert.deepEqual(rows.map(r => [r.handle, r.cleanup]), [[pending, 'unconfirmed'], [corrupt, 'unknown'], [missing, 'unknown']]);
+  assert.equal(rows[0].owner, 'sample');
+  assert.equal(rows[0].origin, 'https://example.test');
+  assert.deepEqual(status('--port', '18765', '--json').attachedRoutes.map(r => r.handle), [pending]);
+  assert.deepEqual(status('--port', '18766', '--json').attachedRoutes, []);
+  assert.deepEqual(status('--route', 'other', '--json').attachedRoutes, []);
+});
+
+test('status explains what to do when an attached controller has gone', async t => {
+  const { home, status, record } = await attachedHome(t);
+  const handle = await record(1, 'allocated');
+  const view = await closeAttachedRoute({ home, handle });
+  assert.equal(view.cleanup.state, 'unconfirmed');
+  const text = status();
+  assert.ok(text.includes(handle.id));
+  assert.match(text, /controller.*gone.*provider/i);
+  assert.match(text, /while the controller.*running/i);
+  assert.ok(text.includes("gozar close --handle-file FILE --home '" + home.replaceAll("'", "'\\''") + "'"));
+});
+
+test('allow runs in the quoted home printed by status and leaves the default home stopped', async t => {
+  const { directory } = await fixture(t, {});
+  const home = await mkdtemp(join(directory, "other ' $home "));
+  const env = { ...process.env, GOZAR_HOME: directory };
+  const command = (...args) => spawnSync(process.execPath, [cli, ...args, '--route', 'sample', '--json'], { encoding: 'utf8', env });
+  for (const folder of [home, directory]) command('stop', '--home', folder);
+  const listed = (...args) => JSON.parse(command('status', ...args).stdout).stoppedRoutes;
+  const [{ allow }] = listed('--home', home);
+  const { stdout } = await run('/bin/sh', ['-c', 'gozar() { "$NODE" "$CLI" "$@"; }\n' + allow + ' --yes --json'],
+    { env: { ...env, NODE: process.execPath, CLI: cli } });
+  assert.equal(JSON.parse(stdout).wasStopped, true);
+  assert.deepEqual(listed('--home', home), []);
+  assert.equal(listed().length, 1);
 });

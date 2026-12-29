@@ -16,6 +16,6 @@ test('read-only status shows the documented route flag in the command for a stop
   const fixture = JSON.stringify({ schemaVersion: 1, routeId, stoppedAt: '2026-01-01T00:00:00.000Z' });
   await writeFile(path, fixture, { mode: 0o600 });
   const status = await statusRoutes({ home });
-  assert.equal(status.stoppedRoutes[0].allow, 'gozar allow --route fixture-route');
+  assert.equal(status.stoppedRoutes[0].allow, `gozar allow --route fixture-route --home '${home}'`);
   assert.equal(await readFile(path, 'utf8'), fixture);
 });

@@ -554,6 +554,7 @@ test('one unanswered look keeps a lasting address up in the same process; a wron
   w.app.removeAllListeners('request');
   w.app.on('request', (req, res) => {
     if (req.url.startsWith('/test-mode/')) { mode = req.url.slice('/test-mode/'.length); w.state.relayDown = mode === 'down'; res.end(); return; }
+    if (mode === 'restart') { res.writeHead(503).end(); return; }
     if (mode === 'wrong' || !verifier(req, res)) res.end('another app');
   });
   const before = await w.record(), writes = w.writes();
@@ -562,6 +563,9 @@ test('one unanswered look keeps a lasting address up in the same process; a wron
     assert.ok(reply.result, JSON.stringify(reply));
     return reply.result;
   };
+  const [prior, restart] = await looks('ok', 'restart');
+  assert.equal(restart.state, 'usable');
+  assert.equal(restart.verification.validUntil, prior.verification.validUntil);
   const [good, kept, again, keptAgain, wrong, after] = await looks('ok', 'down', 'ok', 'down', 'wrong', 'down');
   assert.equal(good.state, 'usable');
   assert.equal(kept.state, 'usable');
@@ -1117,7 +1121,8 @@ test('30. an unexpected service reply warns that traffic still goes to this port
   assert.equal(forwardTarget(w.state.config, dnsName, 8443, { publicVantage: true }), `http://${w.target}`);
   const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
   assert.equal(json.targetCheck, "the app's answer could not be checked");
-  assert.equal(json.nextAction, 'gozar stop --route coordinator');
+  assert.equal(json.nextAction, `gozar stop --route coordinator --home '${w.home}'`);
+  assert.ok((await w.gozar('status', '--home', w.home)).stdout.includes(json.nextAction));
   assert.match(json.warning, /may reach another program/);
   const text = (await w.gozar('status')).stdout;
   for (const field of ['owner-run', `forwards to ${w.target} whether or not example-app is running`, "the app's answer could not be checked", 'gozar stop --route coordinator'])
@@ -1132,12 +1137,13 @@ test('30b. an app that is only slow is not called another program, and nobody is
   w.app.on('request', (request, response) => setTimeout(() => answer(request, response), 3300));
   const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
   assert.equal(json.targetCheck, 'no answer in time');
+  assert.match(json.caution, /restarting.*may reach another program/);
   assert.equal(json.warning, undefined);
   assert.equal(json.nextAction, undefined);
   assert.equal(json.state, 'usable');
 });
 
-for (const reply of [404, 503, 'reset']) {
+for (const reply of [302, 404, 503, 'reset']) {
   test(`30c. an app restarting with ${reply} is not mistaken for another program`, async t => {
     const w = await world(t);
     await w.ensure();
@@ -1150,11 +1156,15 @@ for (const reply of [404, 503, 'reset']) {
     const status = async () => (await w.gozar('status', '--json')).json.durableRoutes[0];
     const during = await status();
     assert.equal(during.targetCheck, "the app's answer could not be checked");
+    assert.match(during.caution, /restarting.*may reach another program/);
+    assert.ok((await w.gozar('status')).stdout.includes(during.caution));
     assert.equal(during.warning, undefined);
     assert.equal(during.nextAction, undefined);
     w.app.removeAllListeners('request');
     w.app.on('request', answer);
-    assert.equal((await status()).targetCheck, 'app answering');
+    const recovered = await status();
+    assert.equal(recovered.targetCheck, 'app answering');
+    assert.equal(recovered.caution, undefined);
     assert.equal(w.writes().length, 1);
   });
 }

@@ -20,6 +20,7 @@ import { trustedDirectory, canonicalHome, privateDirectory, readRecord, withExcl
 import { durableCapability, admitRouteEffect, routeAuthority } from './plan.mjs';
 import { loadAdapters, ownershipFor } from './adapter-runtime.mjs';
 import { issueConsentToken,redeemConsentToken, consentBinding, canonicalDigest } from './consent-token.mjs';
+import { statusCommand } from './cli-command.mjs';
 import { defaultHome } from './default-home.mjs';
 import { adoptDisclosureRevision, consentDisclosureRevision } from './adopt-disclosure.mjs';
 import {currentRouteReview} from './route-consent.mjs';
@@ -1359,7 +1360,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   for (const name of (await readdir(dir)).sort()) {
     if (!/^[0-9a-f]{64}\.stopped$/.test(name)) continue;
     const tombstone = await readRecord(join(dir, name));
-    if (routeId === undefined || tombstone.routeId === routeId) stoppedRoutes.push({ routeId: tombstone.routeId, stoppedAt: tombstone.stoppedAt, ...(tombstone.reason ? { reason: tombstone.reason } : {}), allow: `gozar allow --route ${tombstone.routeId}` });
+    if (routeId === undefined || tombstone.routeId === routeId) stoppedRoutes.push({ routeId: tombstone.routeId, stoppedAt: tombstone.stoppedAt, ...(tombstone.reason ? { reason: tombstone.reason } : {}), allow: statusCommand('allow', tombstone.routeId, home) });
   }
   if (!records.length) return { schemaVersion: 1, routes: [], stoppedRoutes };
   const adapters = await adaptersOf(deps), ctx = durableContext(home);
@@ -1378,7 +1379,9 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
     if (record.state === 'suspended' && stoppedRoutes.some(stop => stop.routeId === record.routeId && stop.reason === 'ended-outside')) extra.reason = 'ended-outside';
     if (check === unexpectedReply && record.state !== 'suspended') Object.assign(extra, {
       warning: `The reply from ${record.target} did not match the app. Traffic to this address may reach another program.`,
-      nextAction: `gozar stop --route ${record.routeId}` });
+      nextAction: statusCommand('stop', record.routeId, home) });
+    if ((check === unchecked || check === 'no answer in time') && record.state !== 'suspended')
+      extra.caution = 'The app may be restarting. If you did not expect this, visitors may reach another program. Check what is listening on this port.';
     let entry = null;
     try { entry = durableEntry(adapters, record.adapterId); } catch (cause) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error: { code: cause.code ?? null, message: cause.message } }); continue; }
     const { observed, error } = await observeFor(entry,record);
@@ -1444,7 +1447,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
         present.consentReview?.consentFactsDigest===record.consentReview?.consentFactsDigest &&
         isDeepStrictEqual(present.receipt,record.receipt) && !present.consentChange && !present.cleanupDebt &&
         current.binding?.target?.known===true && current.binding.target.value===record.target &&
-        check!==unexpectedReply && check!==unchecked;
+        check!==unexpectedReply;
       return statusPatience.answer({home:dirname(dir),routeId:record.routeId,generation:record.generation,
         origin:record.origin,target:record.target,owner:record.owner,consentDigest:record.consentReview?.consentFactsDigest},
         current,eligible);
