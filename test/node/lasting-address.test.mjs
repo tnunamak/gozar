@@ -7,6 +7,7 @@ import { createServiceVerifier } from '@tnunamak/gozar/service';
 import { stopRoute } from '../../packages/gozar-node/durable-route.mjs';
 import { join } from 'node:path';
 import { createForward } from '../../packages/gozar-node/forward.mjs';
+import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { fakeReadContext, fakeRegistry } from '../../packages/gozar-node/testing.mjs';
 import { scratch } from './route-schema-check.mjs';
@@ -450,4 +451,152 @@ test('a refused pause while another program answers is retried without giving up
   assert.deepEqual(open(w), []);
   await w.atPort('app');
   assert.equal((await until(route, isOn)).address.url, url);
+});
+
+describe('recovery of a reserved slot', { concurrency: 4 }, () => {
+for (const phase of ['outage', 'recovery']) test(`a failed ${phase} save still leaves a watch that closes the address for another listener`, { timeout: 45000 }, async t => {
+  const { w, route, url } = await onAt8443(t);
+  await route.release({ deadlineMs: 2000 });
+  const failed = Promise.withResolvers();
+  let once = true, down = false;
+  const openState = scope => {
+    const store = openForwardState(scope);
+    return { ...store, commit: (content, options) => {
+      if (content.downSince) down = true;
+      if (once && down && Boolean(content.downSince) === (phase === 'outage')) {
+        once = false;
+        failed.resolve();
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }
+      return store.commit(content, options);
+    } };
+  };
+  const next = w.keep(createForward(w.gozar, { home: w.home, openState, pollMs: 50 }).start(w.request(LASTING)));
+  await until(next, isOn);
+  w.net.away = true;
+  if (phase === 'recovery') {
+    await until(next, isDown);
+    w.net.away = false;
+  }
+  await failed.promise;
+  await w.atPort('other');
+  const closed = await until(next, now => now.error || (isDown(now) && now.exposure === 'none'));
+  assert.deepEqual([closed.error?.code, open(w)], [undefined, []]);
+  w.net.away = false;
+  await w.atPort('app');
+  assert.equal((await until(next, isOn)).address.url, url);
+});
+
+for (const status of [403, 500, 412]) test(`a refused reopen (${status}) retries 8443 even when 443 is free`, async t => {
+  const { w, route, url } = await onAt8443(t);
+  await w.atPort('other');
+  await until(route, now => isDown(now) && now.exposure === 'none');
+  const send = w.daemon.request, attempts = [];
+  const refusals = status === 412 ? 3 : 1;
+  w.daemon.request = request => {
+    if (request.method === 'POST') {
+      attempts.push(Object.keys(request.body.AllowFunnel ?? {}));
+      if (attempts.length <= refusals) return { status, headers: {}, body: '' };
+    }
+    return send(request);
+  };
+  await w.atPort('app');
+  const back = await until(route, now => isOn(now) || asks(now) || now.error);
+  assert.equal(back.address?.url, url);
+  assert.deepEqual(attempts, Array.from({ length: refusals + 1 }, () => [`${HOST}:8443`]));
+});
+
+test('public to private closes the public address before asking about the tailnet', async t => {
+  const { w, route } = await onAt8443(t);
+  await route.release({ deadlineMs: 2000 });
+  const next = w.start({ way: 'tailscale-private:durable', needs: { reach: 'tailnet' } });
+  const asked = await until(next, now => asks(now) || now.error || isOn(now), 10000);
+  assert.deepEqual([asked.step?.disclosures?.reach, open(w)], ['tailnet', []]);
+  await next.answer(asked.step, { approve: true });
+  assert.equal((await until(next, isOn)).address.reach, 'tailnet');
+  assert.deepEqual(open(w), []);
+});
+
+async function pausedAdoption(t) {
+  const w = await world(t, { state: 'Running', caps: CAPS, https: true });
+  const query = { schemaVersion: 1, home: w.home, owner: 'forward:demo', target: `127.0.0.1:${w.port}`,
+    usage: { kind: 'durable', routeId: 'adopted' }, providerId: 'tailscale-funnel',
+    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] } };
+  const [row] = (await w.gozar.catalogRoutes(query)).candidates;
+  const existing = await w.gozar.ensureRoute({ ...query, approval: { kind: 'route', consentFactsDigest: row.consentFactsDigest,
+    candidateToken: row.candidateToken, disclosureRevision: row.disclosure.revision } });
+  assert.equal(existing.operationId, null);
+  const route = w.start({ ...LASTING, adopt: existing.handle });
+  assert.equal((await until(route, now => asks(now) || isOn(now))).address?.url, existing.published);
+  await w.atPort('other');
+  await until(route, now => isDown(now) && now.exposure === 'none');
+  return { w, route, url: existing.published };
+}
+
+for (const when of ['right away', 'after readback']) test(`an adopted address can be stopped ${when} if the reopen applied but answered 500`, { timeout: 45000 }, async t => {
+  const { w, route, url } = await pausedAdoption(t);
+  const send = w.daemon.request, applied = Promise.withResolvers();
+  w.daemon.request = request => {
+    const reply = send(request);
+    if (request.method !== 'POST') return reply;
+    w.daemon.request = send;
+    applied.resolve();
+    return { status: 500, headers: {}, body: '' };
+  };
+  await w.atPort('app');
+  await applied.promise;
+  assert.equal(open(w).length, 1);
+  if (when === 'after readback') {
+    const writes = w.daemon.writes();
+    assert.equal((await until(route, now => asks(now) || isOn(now) || now.error)).address?.url, url);
+    assert.equal(w.daemon.writes(), writes, 'the successful write was never repeated');
+  }
+  const off = await route.stop();
+  assert.deepEqual([off.cleanup.state, open(w)], ['confirmed', []]);
+});
+
+test('exposure during an approved move from a pause includes the new rule before publication', async t => {
+  const { w, route } = await onAt8443(t);
+  await w.atPort('other');
+  await until(route, now => isDown(now) && now.exposure === 'none');
+  await route.release({ deadlineMs: 2000 });
+  let during;
+  const api = { ...w.gozar, ensureRoute: async request => {
+    const result = await w.gozar.ensureRoute(request);
+    during = [open(w).length, next.snapshot().exposure];
+    return result;
+  } };
+  const next = w.keep(createForward(api, { home: w.home }).start(w.request({ ...LASTING, port: await w.another() })));
+  await next.answer((await until(next, asks)).step, { approve: true });
+  await until(next, isOn);
+  assert.equal(during[0], 1);
+  assert.notEqual(during[1], 'none');
+});
+
+test('an adopted address survives a crash between the reopen and its receipt', async t => {
+  const { w, route, url } = await pausedAdoption(t);
+  const send = w.daemon.request, snapshot = new Map();
+  w.daemon.request = async request => {
+    if (request.method === 'POST') {
+      for (const folder of ['routes', 'forward']) {
+        const dir = join(w.home, folder);
+        const file = join(dir, (await readdir(dir)).find(name => name.endsWith('.json')));
+        snapshot.set(file, await readFile(file));
+      }
+    }
+    return send(request);
+  };
+  await w.atPort('app');
+  await until(route, isOn);
+  await route.release({ deadlineMs: 2000 });
+  w.daemon.request = send;
+  assert.equal(snapshot.size, 2);
+  for (const [file, bytes] of snapshot) await writeFile(file, bytes);
+  const writes = w.daemon.writes(), next = w.start(LASTING);
+  const back = await until(next, now => isOn(now) || asks(now) || now.error, 10000);
+  assert.equal(back.address?.url, url);
+  assert.equal(w.daemon.writes(), writes);
+  assert.equal((await next.stop()).cleanup.state, 'confirmed');
+  assert.deepEqual(open(w), []);
+});
 });

@@ -5,6 +5,7 @@
 import { OTHER_ACCOUNT_REMOVAL } from '../../packages/gozar-node/error-normalizer.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createServiceVerifier } from '@tnunamak/gozar/service';
 import { constants as fsConstants } from 'node:fs';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
@@ -40,8 +41,8 @@ async function scratch(t) {
   return home;
 }
 
-async function loopbackApp(t) {
-  const app = http.createServer((req, res) => res.end('fixture-app'));
+async function loopbackApp(t, verify) {
+  const app = http.createServer((req, res) => { if (!verify?.(req, res)) res.end('fixture-app'); });
   await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { app.closeAllConnections?.(); app.close(resolve); }));
   return app.address().port;
@@ -2508,7 +2509,8 @@ async function challengedWorld(t, { id }) {
   const home = await scratch(t);
   const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry') });
   t.after(registry.cleanup);
-  const port = await loopbackApp(t);
+  // The real manager checks the local app separately from the simulated network.
+  const port = await loopbackApp(t, createServiceVerifier());
   const w = { home, port, missing: null, throws: null, checks: 0, removed: 0 };
   const engine = createTestingRouteApi({ manifest: registry.manifest, root: registry.root, readContext: fakeReadContext({ home }), verify: async request => {
     w.checks++;
@@ -2552,15 +2554,23 @@ for (const [label, take] of [
   assert.equal(w.removed, 0);
 });
 
-test('an address that answers wrongly while the network is there still counts as lost', async t => {
+test('a negative name lookup withdraws the address but does not give up the standing rule', async t => {
   const w = await challengedWorld(t, { id: 'fw-refused' });
   const route = w.forward.start({ app: 'faravan', port: w.port });
   t.after(() => route.stop().catch(() => {}));
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you', 15000)).step));
-  await until(route, x => x.status === 'on', 15000);
-  w.missing = 'ENOTFOUND';  // the name server answered: it does not know the name
-  w.moved();
-  assert.ok(await waitFor(() => w.removed, 25000), 'removed and replaced');
+  const on = await until(route, x => x.status === 'on', 15000);
+  w.missing = 'ENOTFOUND';  // The resolver answered. No interface change or missing network.
+  const down = await until(route, x => x.status === 'down', 25000);
+  assert.equal(down?.down.cause, 'provider');
+  assert.equal(down.address, null);
+  const checks = w.checks;
+  assert.ok(await waitFor(() => w.checks >= checks + 6 || w.removed, 15000));
+  assert.equal(w.removed, 0, 'a failed proof cannot authorize a fresh allocation');
+  w.missing = null;
+  const back = await until(route, x => x.status === 'on', 15000);
+  assert.equal(back?.address.url, on.address.url);
+  assert.equal(w.removed, 0);
 });
 
 // --- A route left on across an upgrade of the library in the same boot -------------------------------------------

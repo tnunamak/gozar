@@ -223,8 +223,11 @@ on this computer for a moment count as a check without an answer. The route is `
 `unverified` route status, unless it already has a specific cause such as a network outage.
 A failed check or ended watch without that status can leave the cause `'unknown'`; a later
 observation doesn't rewrite the first cause. After two failed proof checks Gozar normally
-removes the route, confirms removal and opens a replacement under the same approval. It
-turns `on` only once the replacement is proven.
+removes a session route, confirms removal and opens a replacement under the same approval.
+For a managed lasting address, a failed check alone never authorizes replacement. If another
+program answers on the app's port, Gozar pauses forwarding and reserves the address. If Gozar
+stops after removing a public rule but before it saves the pause, it asks again and the
+address may change. The route turns `on` only after a successful check.
 
 The check of a session route ends at Gozar's own gate, so it does not say whether the app behind it still
 listens. Gozar therefore also looks every 5 seconds whether something accepts a connection on the app's port. While

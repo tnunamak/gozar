@@ -150,11 +150,20 @@ function reviewBinding(record,current,handle){
  return {review,binding:{...consentBinding(record.reviewQuery,record.reviewQuery.home,`runtime-review:${review.consentFactsDigest}`,review.consentFactsDigest),handle,subject:record.verification?.subject??null}};
 }
 const reviewAction=()=>instructionAction('review-route-consent','Review changed route consent','Call reviewRouteConsent for this handle and show its current snapshot before approval.');
+// A confirmed pause has no receipt. Its exact intent still identifies the
+// approved slot. Reviewing it must neither claim a rule nor clear a stop.
+async function reviewableConsent(record) {
+  const current = await currentConsent(record);
+  if (!current || !(record.receipt || (record.state === 'suspended' && record.intent && !record.cleanupDebt)))
+    throw refuse('unsupported', 'This route has no current consent authority');
+  return current;
+}
 export async function reviewDurableConsent({home,handle}){
  return reserved(home,async dir=>{
   const record=await load(dir,handle.id);if(!record||record.generation!==handle.generation)throw refuse('route_conflict','This route handle is stale');
-  const current=await currentConsent(record);if(!current||!record.receipt)throw refuse('unsupported','This route has no current consent authority');
-  record.state='unverified';record.consentChange??={reason:'review-requested',nextAction:reviewAction(),oldDigest:record.consentReview.consentFactsDigest,newDigest:current.review.consentFactsDigest};await save(dir,record);
+  const current=await reviewableConsent(record);
+  if (record.state !== 'suspended') record.state = 'unverified';
+  record.consentChange??={reason:'review-requested',nextAction:reviewAction(),oldDigest:record.consentReview.consentFactsDigest,newDigest:current.review.consentFactsDigest};await save(dir,record);
   const {review,binding}=reviewBinding(record,current,handle);
   const issued=await issueConsentToken({home,binding,grant:{adapterId:record.adapterId,planDigest:canonicalDigest(binding),observedResource:record.providerResource}});
   return {...consentSnapshot(review),subject:record.verification?.subject??null,approvalToken:issued.token,expiresAt:issued.expiresAt};
@@ -163,10 +172,18 @@ export async function reviewDurableConsent({home,handle}){
 export async function approveDurableConsent({home,handle,approvalToken,consentFactsDigest}){
  return reserved(home,async dir=>{
   let record=await load(dir,handle.id);if(!record||record.generation!==handle.generation)throw refuse('route_conflict','This route handle is stale');
-  const current=await currentConsent(record);if(!current||!record.receipt)throw refuse('unsupported','This route has no current consent authority');
+  const current=await reviewableConsent(record);
   const {review,binding}=reviewBinding(record,current,handle);
   if(consentFactsDigest!==review.consentFactsDigest)throw refuse('consent_mismatch','Runtime consent changed; request a new review');
   await redeemConsentToken({home,token:approvalToken,binding,providerId:record.adapterId});
+  if (record.state === 'suspended') {
+    // Configuration is held again by ensureRoute, after checking consent
+    // again and before the provider write. Only that call can publish.
+    record = { ...record, consentReview: current.review, configurationRevision: current.configuration.revision };
+    delete record.consentChange;
+    await save(dir, record);
+    return view({ ...record, verification: null });
+  }
   const runtime=scopedRuntime.getStore(),entry=durableEntry(await durableAdapters({adapters:runtime.adapters}),record.adapterId);
   const previousRegistry=record.consentReview.canonicalInput.scope.registryId,use={home,owner:record.owner,providerId:record.adapterId,handle:{kind:'durable',id:record.routeId,generation:1}};
   await runtime.embeddingServices.registerConfigurationUse({...use,revision:current.configuration.revision});
@@ -327,6 +344,21 @@ async function load(dir, routeId) {
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 const save = (dir, record) => atomicWrite(recordPath(dir, record.routeId), record);
+
+// An adopted route can predate operation IDs. Give the forwarder a stable
+// reference before it gives up its old generation. A crash between the two
+// saves leaves that handle valid and the same reference available on retry.
+export async function bindResumeOperation({ home, owner, providerId, handle }) {
+  return reserved(home, async dir => {
+    const record = await load(dir, handle.id);
+    if (!record || record.generation !== handle.generation || record.owner !== owner || record.adapterId !== providerId)
+      throw refuse('route_conflict', 'The lasting address now belongs to a different route');
+    if (record.operationId) return record.operationId;
+    const operationId = randomUUID();
+    await save(dir, { ...record, operationId });
+    return operationId;
+  });
+}
 export async function syncDirectory(dir) { const fd = await open(dir, 'r'); try { await fd.sync(); } finally { await fd.close(); } }
 export async function removeFile(path) { try { await unlink(path); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } }
 // Under the reservation lock, retire the generation before unlinking its only record.
@@ -730,15 +762,19 @@ async function holdConfiguration(record, ctx) {
 
 // Create (or restore) the listener the record pins, by compare-and-set, then read back, write the
 // receipt, verify the pinned origin and only then publish it.
-async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx }) {
+async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false }) {
   const { facet, capability } = entry;
   const intendedRule = facet.expand(record.target);
   let saved = null;
-  const settle = async () => {
-    // Nothing was written: a conflict or a rejected write proves the earlier attempt did not apply.
-    if (saved && firstAllocation) await drop(dir, record);
-    else if (saved) await save(dir, { ...record, state: 'lost' });
-    const runtime=scopedRuntime.getStore();if(firstAllocation&&runtime?.embeddingServices&&record.configurationRevision)await releaseRecordedConfigurationUse({registryId:record.consentReview?.canonicalInput.scope.registryId,home:ctx.home,owner:record.owner,providerId:record.adapterId,handle:{kind:'durable',id:record.routeId,generation:1}},runtime);
+  const settle = async ({ dropFirst = true } = {}) => {
+    // A refused reopen never established a rule that somebody could have
+    // ended. Retain the new generation and the original paused reservation.
+    if (saved && firstAllocation && dropFirst) await drop(dir, record);
+    else if (saved) await save(dir, { ...record, state: reopening ? 'suspended' : 'lost' });
+    const runtime = scopedRuntime.getStore();
+    if (((firstAllocation && dropFirst) || (saved && reopening)) && runtime?.embeddingServices && record.configurationRevision)
+      await releaseRecordedConfigurationUse({ registryId: record.consentReview?.canonicalInput.scope.registryId,
+        home: ctx.home, owner: record.owner, providerId: record.adapterId, handle: { kind: 'durable', id: record.routeId, generation: 1 } }, runtime);
   };
   const { written, decision } = await compareAndSet(facet, ctx, async observed => {
     let slot;
@@ -768,7 +804,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
   }).catch(async error => {
     if(error.code==='provider_conflict')await settle();
     // Refused, or never sent: our rule doesn't stand, and nobody closed it. The approval still counts for the next start.
-    else if(saved&&!error.outcomeUnknown)await save(dir,{...record,state:'lost'});
+    else if (saved && !error.outcomeUnknown) await settle({ dropFirst: false });
     else if(error.code==='provider_failed'&&saved)await save(dir,{...record,state:'uncertain',cleanupDebt:{reason:'write-outcome-unconfirmed',port:record.intent.port}});
     throw error;
   });
@@ -951,7 +987,13 @@ export async function ensureRoute(request, deps) {
       else if (mayStand(record)) {
         const seen = await lookFor(record, entry.facet, ctx);
         if (!renamed(record, seen) && endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId, dirname(dir)); }
-        if (record.state === 'uncertain' && !record.receipt) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
+        if (record.state === 'uncertain' && !record.receipt) {
+          // An error response can follow a successful write. Only the exact
+          // empty-slot intent can stand in for the missing receipt.
+          if (record.cleanupDebt?.reason !== 'write-outcome-unconfirmed' || renamed(record, seen) ||
+              !matchesEmptyIntent(record, entry.facet, seen, ownAt(entry.facet, seen.snapshot, record.intent.port)))
+            throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
+        }
         record = await settled(dir, record, entry.facet, seen);
       }
       if (record.state === 'suspending') {
@@ -1012,9 +1054,10 @@ export async function ensureRoute(request, deps) {
       // An explicit operation takes ownership of this restoration. An omitted
       // operation ID resumes the retained operation; keep its association so a
       // stale operation journal can discover the committed generation.
+      const reopening = record.state === 'suspended';
       record = { ...record, state: 'creating', receipt: null, cleanupDebt: null,
         generation: await nextGeneration(dir, record.routeId, record.generation), operationId: request.operationId ?? record.operationId ?? null };
-      const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx });
+      const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx, reopening });
       return finish(created.record, created.verification);
     }
     // First creation: the grant names the adapter, and what the user approved must still be true.

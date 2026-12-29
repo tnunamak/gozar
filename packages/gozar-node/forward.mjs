@@ -57,7 +57,7 @@ import { adoptRouteLease } from './attached-route.mjs';
 import { observeRouteView, refreshInventory, savedRouteMark } from './ingress-registry.mjs';
 import { awakeClock, currentBoot } from './lease-clock.mjs';
 import { canonicalHome, canonicalAuthority, challengePath, readChallenge } from './service-state.mjs';
-import { managedDurableStatus } from './route-api.mjs';
+import { managedDurableStatus, managedResumeOperation } from './route-api.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
@@ -1716,24 +1716,25 @@ export class ManagedRun {
     return view.reason !== 'ended-outside';
   }
 
-  // Resume only a record the engine still holds. No token, reconsent or new operation:
-  // ensure cannot create a fresh allocation, take over a foreign rule or clear a stop.
+  // No allocation grant or reconsent: a resume cannot take over a foreign rule,
+  // move the address or clear a stop. The operation identifies its current generation.
   async resumeLasting(identity) {
     return this.effect(async () => {
       await this.guardSend({ fingerprint: identity.fingerprint });
-      const { operationId, handle } = this.record.run;
-      // A resume can advance the handle generation. Retain the exact operation across
-      // the write so a crash can recover its current generation from the journal.
-      if (operationId) await this.save(content => ({ ...content, run: { ...content.run, handle: null } }));
-      this.checkFenced();
+      const { handle, provider } = this.record.run;
+      const operationId = this.record.run.operationId ?? await this.api[managedResumeOperation]({
+        home: this.home, owner: this.owner, providerId: provider, handle });
+      await this.save(content => ({ ...content, run: { ...content.run, operationId, handle: null } }));
+      await this.guardSend({ operationId, fingerprint: identity.fingerprint });
       this.paused = false;
+      this.touch();
       try {
         const view = await this.api.ensureRoute({ ...queryFor('durable', this), providerId: identity.provider });
         await this.recordHandle(view.handle, identity.provider, 'active');
         return view;
       } catch (error) {
-        const retained = operationId && await this.recoverOperation(operationId);
-        await this.recordHandle(retained || handle, identity.provider, 'active');
+        const retained = await this.journaledRoute(operationId);
+        if (retained) await this.recordHandle(retained, identity.provider, 'active');
         throw error;
       }
     });
@@ -1765,18 +1766,33 @@ export class ManagedRun {
   /** Keep a lasting rule in custody throughout a restart, a pause or a failed proof.
    * A null result is permission to settle the old rule before allocating another. */
   async keepLasting({ refresh = false } = {}) {
+    const watched = this.handle;
     let silentSince = null;
     for (let attempt = 0; ; attempt++) {
       this.checkFenced();
       // Proof can itself take longer than the previous proof has left. Count silence
       // from the start of the local check, independently of a wake or expiry notice.
       const began = this.at();
-      let wait = null;
+      let wait = null, cause = 'provider';
       try {
+        // A save or inventory read after a reopen can itself fail. Keep
+        // watching through the operation until the current handle is saved.
+        if (!this.record.run.handle) {
+          const retained = await this.journaledRoute(this.record.run.operationId);
+          if (!retained) throw gozarError('route_conflict', 'The service cannot confirm ownership of this address');
+          await this.recordHandle(retained, this.record.run.provider, 'active');
+        }
         let view = await this.readLasting();
         this.checkFenced();
         if (GONE_STATES.has(view.state) || view.reason === 'ended-outside') return null;
         const saved = this.record.approval;
+        // A change of audience or an explicit switch of way cannot be met
+        // by retrying the old provider. Close it before seeking a new offer.
+        if ((view.properties.reach !== 'unknown' && view.properties.reach !== this.needs.reach) ||
+            (this.way && this.way !== wayId(saved.provider, 'durable')) || this.policy.lifetime === 'session') return null;
+        // Durable checks use the system resolver. ENOTFOUND is a negative
+        // lookup, distinct from EAI_AGAIN or a missing network path.
+        if (networkMissing(view.verification?.failure)) cause = 'network';
         const samePort = view.target === this.target;
         const protectionChanged = (saved.protection ?? 'unknown') !== this.protection;
         const listener = await this.listener(view);
@@ -1796,7 +1812,7 @@ export class ManagedRun {
         if (view.state === 'unknown') throw this.notReadyYet(view, saved) ?? gozarError('provider_unavailable', 'The service cannot confirm this address yet');
         if (!['usable', 'unverified', 'creating', 'suspending', 'suspended'].includes(view.state))
           throw gozarError('route_conflict', 'The service cannot confirm ownership of this address');
-        if (refresh && !this.paused && !view.consentChange && !view.verification?.failure &&
+        if (refresh && watched === this.handle && !this.paused && !view.consentChange && !view.verification?.failure &&
             view.consentFactsDigest === saved.factsDigest && listener === 'app answering' && this.viewQualifies(view))
           return { view };
         if (samePort && listener !== 'app answering') {
@@ -1827,6 +1843,8 @@ export class ManagedRun {
           await this.save(content => ({ ...content, approval: savedApproval(identity), step: null }));
         }
         if (!samePort) return null; // This move has now been approved.
+        if (this.paused && (view.consentChange || view.consentFactsDigest !== identity.factsDigest))
+          view = await this.renewLasting(identity);
         if (this.paused || ['creating', 'suspending'].includes(view.state)) view = await this.resumeLasting(identity);
         if (view.consentChange || view.consentFactsDigest !== identity.factsDigest) view = await this.renewLasting(identity);
         if (view.consentFactsDigest === identity.factsDigest && !view.verification?.failure && this.viewQualifies(view)) {
@@ -1845,13 +1863,14 @@ export class ManagedRun {
           throw fault;
         }
         if (fault.code === 'route_not_found') return null;
-        // A refused pause is still our rule. Only losing its recovery reference or
-        // committing a stopped run takes it out of this loop.
-        if (!this.record.run.handle) throw fault;
+        if (!this.record.run.handle && !this.record.run.operationId) throw fault;
+        if (networkFailure(error)) cause = 'network';
         wait = error.waitWords ?? personWords(fault, attempt) ?? this.waitWords;
       }
       this.waitWords = wait;
-      await this.markDown('provider');
+      // The next observation retries the original timestamp. Losing that
+      // write must never lose the watch over a potentially open rule.
+      await this.markDown(cause).catch(() => {});
       await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.backoff(Math.min(attempt, 30)))));
     }
   }
@@ -2298,6 +2317,8 @@ export class ManagedRun {
       return null;
     }
     let view;
+    this.paused = false; // The earlier pause says nothing about this allocation.
+    this.touch();
     this.unserved = true;
     try { view = await (kind === 'durable' ? this.api.ensureRoute(request) : this.api.expose({ ...request, wait: 'verified' })); }
     catch (error) {
@@ -2833,7 +2854,15 @@ export class ManagedRun {
     const changed = this.lastOrigin !== null && this.lastOrigin !== url;
     const outage = this.downSince;
     if (!force && !changed && !outage && this.currentUrl === url) return;
-    await this.save(content => ({ ...content, origin: !force && content.origin?.url === url ? content.origin : { url, observedAt: at }, downSince: null }));
+    try {
+      await this.save(content => ({ ...content, origin: !force && content.origin?.url === url ? content.origin : { url, observedAt: at }, downSince: null }));
+    } catch (error) {
+      // Keep an existing lasting rule under observation until the return can
+      // be saved. A first publication still has to settle its failed start.
+      if (!this.keepsLasting() || this.unserved || this.closing || error.code === 'stopped_by_user') throw error;
+      await this.markDown().catch(() => {});
+      return;
+    }
     if (this.closing || this.stopped) return;
     const oldOrigin = this.lastOrigin;
     this.currentUrl = url;

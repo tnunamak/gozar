@@ -1,103 +1,161 @@
 ---- MODULE LastingAddress ----
 (*
-  One public durable rule, one manager, the original slot and an earlier free slot.
-  Code at 203e149. See test/node/lasting-address.test.mjs. From test/model run
+  One managed public address (8443), one earlier free slot (443), one pause
+  and one successful reopen. See lasting-address.test.mjs. From test/model:
     nice -n 19 npx -y everystate@0.4.2 -workers 4 LastingAddress.tla
-  LastingAddressKeep.cfg checks the stronger same-address promise (fails on main).
-  LastingAddressUnsafe.cfg ignores a stop after a yes (must fail).
+  LastingAddressKeep.cfg checks progress. LastingAddressUnsafe.cfg removes the
+  stop fence. Setting KeepWatching to FALSE simulates a watch that exits
+  on save failure. Rechecked against d5b76d9 and the repair in this change.
 
-  One recovery cycle ends on a new allocation or a refusal. No fairness, account
-  changes, partial provider reads, clock, or proof age. A provider write is the
-  atomic compare-and-set. Crashing before a save also models a failed disk write.
-  "absent" looks identical after our delete and an outside delete. Only our
-  model's history knows which happened. The manager cannot consult that history.
+  The forward record keeps its exact handle until the durable record has an
+  operation ID. Then it saves that ID alone before ensureRoute. Under the
+  reservation lock, ensure saves the next generation's empty-slot intent,
+  writes just that slot, and saves the receipt. A refusal leaves the slot
+  suspended. A lost answer leaves the intent for readback. A change of
+  audience, a move or an outside ending requires approval before allocation.
+  A missing public rule after an interrupted delete is an outside ending.
+
+  The provider step is one conditional write. Reads that can race a write
+  are represented by refusal or outside close. With no running manager a
+  durable rule can stand until restart. No account switch, foreign takeover,
+  concurrent managers, clock, or proof age. Handle 2 means operation only.
+  An open "done" hands off to the next watch. Progress assumes the app returns,
+  successful reads, writes and proof, and no further stop, crash or edit.
+  StopCompletes assumes eventual successful cleanup. The close is ordered
+  after an already applied write, or fences it before it starts. We end at
+  the first successful fresh allocation, without modelling its own failures.
 *)
 EXTENDS Naturals
-CONSTANT StopFence
-VARIABLES phase, record, rule, change, misses, revoked, closed, lostPin, resumed, answered
-vars == <<phase, record, rule, change, misses, revoked, closed, lostPin, resumed, answered>>
-history == <<closed, lostPin, resumed, answered>>
+CONSTANTS StopFence, KeepWatching
+VARIABLES phase, record, rule, change, yes, stop, op, handle, gen, outside, refused
+vars == <<phase, record, rule, change, yes, stop, op, handle, gen, outside, refused>>
+auth == <<change, yes, stop, outside>>
+route == <<record, rule, op, handle, gen>>
+Init == /\ phase = "watch" /\ record = "active" /\ rule = "8443"
+        /\ change \in {"listener","facts","protection","private","move"}
+        /\ yes = FALSE /\ stop = FALSE /\ op \in BOOLEAN /\ handle = 0
+        /\ gen = 0 /\ outside = FALSE /\ refused = FALSE
 
-Init == phase = "held" /\ record = "active" /\ rule = "ours" /\ change = "none"
-        /\ misses = 0 /\ revoked = FALSE /\ closed = FALSE /\ lostPin = FALSE /\ resumed = FALSE /\ answered = FALSE
+\* keepLasting detects a wrong listener, changed protection or a new audience.
+\* A failed markDown or pause-intent save leaves the watch running.
+Down == /\ phase = "watch" /\ phase' = "pause"
+        /\ UNCHANGED <<route,auth,refused>>
+SaveFails == /\ phase \in {"watch","pause","recover","paused"}
+             /\ phase' = IF KeepWatching THEN phase ELSE "abandoned"
+             /\ UNCHANGED <<route,auth,refused>>
+\* While an open rule awaits a decision, guardLasting still watches the port.
+AskOpen == /\ phase = "watch" /\ rule = "8443" /\ change \in {"facts","move"}
+           /\ phase' = "guard" /\ UNCHANGED <<route,auth,refused>>
+Guard == /\ phase = "guard" /\ phase' = "pause" /\ UNCHANGED <<route,auth,refused>>
+OpenAnswer == /\ phase = "guard" /\ rule = "8443" /\ yes' \in BOOLEAN
+              /\ phase' = IF ~yes' THEN "closing" ELSE IF change = "facts" THEN "done" ELSE "pause"
+              /\ UNCHANGED <<route,change,stop,outside,refused>>
+SavePause == /\ phase = "pause" /\ phase' = "delete"
+             /\ record' = IF change = "private" \/ (change = "move" /\ yes) THEN "releasing" ELSE "suspending"
+             /\ UNCHANGED <<rule,op,handle,gen,auth,refused>>
+\* removeListener. On refusal look again. A crash can lose the reply.
+Delete == /\ phase = "delete" /\ rule = "8443" /\ rule' = "absent" /\ phase' = "confirm"
+          /\ UNCHANGED <<record,op,handle,gen,auth,refused>>
+PauseRefused == /\ phase = "delete" /\ rule = "8443" /\ phase' = "watch"
+                /\ UNCHANGED <<route,auth,refused>>
+SavePaused == /\ phase = "confirm"
+              /\ record' = IF record = "releasing" THEN record ELSE "suspended"
+              /\ phase' = IF record = "releasing" THEN "drop" ELSE "paused"
+              /\ UNCHANGED <<rule,op,handle,gen,auth,refused>>
 
-\* refreshLoop: network absence does not count. Two other failed proofs cause replacement.
-Look == phase = "held" /\ rule = "ours" /\ \E result \in {"network","verified","failed"} :
-        /\ misses' = CASE result = "verified" -> 0 [] result = "failed" -> misses + 1 [] OTHER -> misses
-        /\ phase' = IF misses' = 2 THEN "remove" ELSE phase
-        /\ UNCHANGED <<record,rule,change,revoked,history>>
+\* Close outside or restart after delete but before saving the pause.
+Outside == /\ rule = "8443" /\ phase # "done" /\ rule' = "absent"
+           /\ outside' = TRUE /\ yes' = FALSE
+           /\ UNCHANGED <<phase,record,op,handle,gen,change,stop,refused>>
+SeeGone == /\ phase \in {"watch","pause","delete","recover","receipt"} /\ rule = "absent"
+           /\ record # "suspended" /\ phase' = "drop" /\ outside' = TRUE /\ yes' = FALSE
+           /\ UNCHANGED <<route,change,stop,refused>>
+\* Drop only after closing. Ordinary publishFlow asks for the new offer.
+Drop == /\ phase = "drop" /\ rule = "absent" /\ record' = "empty"
+        /\ phase' = IF yes /\ change = "move" THEN "allocate" ELSE "ask"
+        /\ UNCHANGED <<rule,op,handle,gen,auth,refused>>
+Decide == /\ phase = "paused"
+          /\ phase' = CASE change = "private" -> "drop"
+                        [] yes /\ change = "move" -> "drop"
+                        [] yes \/ change = "listener" -> "renew"
+                        [] OTHER -> "ask"
+          /\ UNCHANGED <<route,auth,refused>>
+\* askApproval saves the answer before renewal. A no starts cleanup.
+Answer == /\ phase = "ask" /\ yes' \in BOOLEAN
+          /\ phase' = IF ~yes' THEN "closing" ELSE
+                IF record = "empty" THEN "allocate" ELSE IF change = "move" THEN "drop" ELSE "renew"
+          /\ UNCHANGED <<route,change,stop,outside,refused>>
+\* approveDurableConsent can update a paused pin without opening it.
+Renew == /\ phase = "renew" /\ phase' = "bind" /\ UNCHANGED <<route,auth,refused>>
+\* resumeLasting: bind an adopted route, then journal the operation alone.
+Bind == /\ phase = "bind" /\ op' = TRUE /\ phase' = "journal"
+        /\ UNCHANGED <<record,rule,handle,gen,auth,refused>>
+Journal == /\ phase = "journal" /\ handle' = 2 /\ phase' = "prepare"
+           /\ UNCHANGED <<record,rule,op,gen,auth,refused>>
+\* The two generations abstract old vs current, including repeated refusals.
+Intent == /\ phase = "prepare" /\ gen' = 1 /\ record' = "creating" /\ phase' = "send"
+          /\ UNCHANGED <<rule,op,handle,auth,refused>>
+Put == /\ phase = "send" /\ rule' = "8443" /\ phase' \in {"receipt","recover"}
+       /\ UNCHANGED <<record,op,handle,gen,auth,refused>>
+Refuse == /\ phase = "send" /\ phase' = "undo" /\ refused' = TRUE
+          /\ UNCHANGED <<route,auth>>
+Undo == /\ phase = "undo" /\ record' = "suspended" /\ phase' = "recover"
+        /\ UNCHANGED <<rule,op,handle,gen,auth,refused>>
+\* Exact readback after success, a lost reply or a restart.
+Receipt == /\ phase = "receipt" /\ rule = "8443" /\ record' = "active" /\ phase' = "recover"
+           /\ UNCHANGED <<rule,op,handle,gen,auth,refused>>
+\* reconcile/recordHandle can recover the generation through the operation.
+Recover == /\ phase = "recover" /\ (handle = gen \/ (op /\ handle = 2))
+           /\ (rule = "8443" \/ record = "suspended") /\ handle' = gen
+           /\ phase' = CASE record = "suspended" -> "paused"
+                         [] record = "creating" -> "receipt"
+                         [] gen = 1 -> "done" [] OTHER -> "watch"
+           /\ UNCHANGED <<record,rule,op,gen,auth,refused>>
+Crash == /\ phase \notin {"off","done","closing","stopping","removed"} /\ phase' = "off"
+         /\ UNCHANGED <<route,auth,refused>>
+Restart == /\ phase = "off"
+           /\ phase' = IF record = "empty" THEN "ask" ELSE "recover"
+           /\ UNCHANGED <<route,auth,refused>>
+\* A stop fences a send. A write already applied is cleaned through its intent.
+Stop == /\ phase # "done" /\ ~stop /\ stop' = TRUE
+        /\ UNCHANGED <<phase,route,change,yes,outside,refused>>
+CloseBegin == /\ (stop \/ phase = "closing") /\ phase \notin {"stopping","removed","done"}
+              /\ (handle = gen \/ (op /\ handle = 2))
+              /\ phase' = "stopping" /\ record' = "releasing" /\ handle' = gen
+              /\ UNCHANGED <<op,gen,rule,auth,refused>>
+CloseWrite == /\ phase = "stopping" /\ handle = gen /\ rule' = "absent" /\ phase' = "removed"
+              /\ UNCHANGED <<record,op,handle,gen,auth,refused>>
+CloseSaved == /\ phase = "removed" /\ record' = "empty" /\ phase' = "done"
+              /\ UNCHANGED <<op,handle,gen,rule,auth,refused>>
+Close == CloseBegin \/ CloseWrite \/ CloseSaved
+\* Fresh allocation after the retained rule has gone and a new offer was approved.
+Allocate == /\ phase = "allocate" /\ phase' = "done" /\ record' = "active"
+            /\ rule' = IF change = "private" THEN "tailnet" ELSE "443"
+            /\ UNCHANGED <<op,handle,gen,auth,refused>>
+Progress == SavePause \/ Delete \/ SavePaused \/ SeeGone \/ Drop \/ Decide \/ Answer
+            \/ Renew \/ Bind \/ Journal \/ Intent \/ Put \/ Undo \/ Receipt \/ Recover \/ Restart \/ Allocate
+Next == Stop \/ Close \/ ((~stop \/ ~StopFence) /\ (Progress \/ Down \/ SaveFails \/ AskOpen \/ Guard \/ OpenAnswer \/ Crash \/ Refuse \/ PauseRefused \/ Outside))
 
-\* suspendRoute (explicit API, never called by forward on this revision).
-SavePause == phase = "held" /\ rule = "ours" /\ phase' = "delete" /\ record' = "suspending"
-             /\ UNCHANGED <<rule,change,misses,revoked,history>>
-Delete == phase = "delete" /\ rule = "ours" /\ rule' = "absent" /\ phase' = "confirm"
-          /\ UNCHANGED <<record,change,misses,revoked,history>>
-PauseFails == phase = "delete" /\ rule = "ours" /\ phase' = "off" /\ record' = "debt"
-              /\ UNCHANGED <<rule,change,misses,revoked,history>>
-SavePaused == phase = "confirm" /\ record' = "suspended" /\ phase' = "paused"
-              /\ UNCHANGED <<rule,change,misses,revoked,history>>
-
-\* ensureRoute on the retained handle: save the intent, put the same rule, receipt.
-SaveOpen == phase = "paused" /\ record' = "creating" /\ phase' = "put"
-            /\ UNCHANGED <<rule,change,misses,revoked,history>>
-Put == phase = "put" /\ rule' = "ours" /\ phase' = "receipt"
-       /\ UNCHANGED <<record,change,misses,revoked,history>>
-Receipt == phase = "receipt" /\ record' = "active" /\ phase' = "held" /\ misses' = 0
-           /\ UNCHANGED <<rule,change,revoked,history>>
-
-\* A provider-side close of a standing rule. sendRemoval with keepIfEnded must see this.
-CloseOutside == rule = "ours" /\ phase # "done" /\ rule' = "absent" /\ closed' = TRUE
-                /\ UNCHANGED <<record,phase,change,misses,revoked,lostPin,resumed,answered>>
-SeeGone == phase \in {"held","delete"} /\ rule = "absent" /\ phase' = "remove"
-           /\ UNCHANGED <<record,rule,change,misses,revoked,history>>
-
-\* A manager can restart on either side of a provider write or a saved answer.
-Crash == phase \notin {"off","done"} /\ phase' = "off" /\ misses' = 0
-         /\ UNCHANGED <<record,rule,change,revoked,history>>
-Restart == phase = "off" /\ \E need \in {"none","facts","protection"} :
-           /\ change' = IF change = "none" THEN need ELSE change
-           /\ phase' = IF record = "empty" THEN (IF change' = "none" THEN "allocate" ELSE "asking")
-                       ELSE IF record = "active" /\ rule = "ours" /\ change' = "none" THEN "held" ELSE "remove"
-           /\ UNCHANGED <<record,rule,misses,revoked,history>>
-
-\* startup/qualifiedRecovery or reestablish: settle first, including a paused handle.
-\* If the public rule may have stood and is absent, endApproval precedes dropping the record.
-EndApproval == phase \in {"remove","releasing"} /\ rule = "absent" /\ record # "suspended" /\ change # "ended"
-               /\ change' = "ended" /\ UNCHANGED <<record,phase,rule,misses,revoked,history>>
-SaveRelease == phase = "remove" /\ (rule = "ours" \/ record = "suspended" \/ change = "ended")
-               /\ phase' = (IF record = "suspended" THEN "drop" ELSE "releasing")
-               /\ record' = (IF record = "suspended" THEN record ELSE "releasing")
-               /\ UNCHANGED <<rule,change,misses,revoked,history>>
-Remove == phase = "releasing" /\ (rule = "ours" \/ change = "ended")
-          /\ phase' = "drop" /\ rule' = "absent"
-          /\ UNCHANGED <<record,change,misses,revoked,history>>
-Drop == phase = "drop" /\ record' = "empty" /\ lostPin' = ~closed
-        /\ phase' = (IF change = "none" THEN "allocate" ELSE "asking")
-        /\ UNCHANGED <<rule,change,misses,revoked,closed,resumed,answered>>
-
-\* publishFlow: even a yes for a previously paused address is now for a fresh allocation.
-\* The old rule cannot be deleted from the provider while asked: it is already gone.
-\* stopRoute can still write a stop file while asked or after the answer.
-StopOutside == phase \in {"asking","allocate"} /\ revoked' = TRUE
-               /\ UNCHANGED <<phase,record,rule,change,misses,history>>
-Yes == phase = "asking" /\ phase' = "allocate" /\ change' = "none" /\ answered' = TRUE
-       /\ UNCHANGED <<record,rule,misses,revoked,closed,lostPin,resumed>>
-No == phase = "asking" /\ phase' = "done" /\ UNCHANGED <<record,rule,change,misses,revoked,history>>
-Allocate == phase = "allocate" /\ phase' = "done" /\ resumed' = ~((StopFence \/ ~answered) /\ revoked)
-            /\ rule' = (IF resumed' THEN "new" ELSE "absent")
-            /\ UNCHANGED <<record,change,misses,revoked,closed,lostPin,answered>>
-
-Next == Look \/ SavePause \/ Delete \/ PauseFails \/ SavePaused \/ SaveOpen \/ Put \/ Receipt
-        \/ CloseOutside \/ SeeGone \/ Crash \/ Restart \/ EndApproval \/ SaveRelease \/ Remove \/ Drop
-        \/ StopOutside \/ Yes \/ No \/ Allocate
-
-TypeOK == phase \in {"held","delete","confirm","paused","put","receipt","off","remove","releasing","drop","asking","allocate","done"}
-          /\ record \in {"active","suspending","suspended","creating","debt","releasing","empty"}
-          /\ rule \in {"ours","absent","new"} /\ change \in {"none","facts","protection","ended"}
-          /\ misses \in 0..2 /\ revoked \in BOOLEAN /\ closed \in BOOLEAN /\ lostPin \in BOOLEAN /\ resumed \in BOOLEAN /\ answered \in BOOLEAN
-OutsideNeedsYes == (closed /\ resumed) => answered
-StopWins == ~(revoked /\ resumed)
-ClosedBeforeQuestion == phase = "asking" => rule = "absent"
-PauseKeepsPin == phase \in {"delete","confirm","paused","put","receipt"} => ~lostPin
-SameAddress == ~lostPin
+TypeOK == /\ phase \in {"watch","guard","pause","delete","confirm","paused","ask","renew","bind","journal",
+                         "prepare","send","undo","receipt","recover","off","drop","allocate","closing","stopping","removed","abandoned","done"}
+          /\ record \in {"active","suspending","suspended","creating","releasing","empty"}
+          /\ rule \in {"8443","443","tailnet","absent"} /\ change \in {"listener","facts","protection","private","move"}
+          /\ yes \in BOOLEAN /\ stop \in BOOLEAN /\ outside \in BOOLEAN /\ refused \in BOOLEAN
+          /\ op \in BOOLEAN /\ handle \in {0,1,2} /\ gen \in 0..1
+Watched == rule # "absent" => phase \in {"watch","guard","pause","delete","receipt","recover","off","done","closing","stopping"}
+Recoverable == handle = gen \/ (op /\ handle = 2)
+StopWins == (phase = "done" /\ stop) => rule = "absent"
+ClosedBeforeQuestion == (phase = "ask" \/ (phase = "guard" /\ change = "private")) => rule = "absent"
+NewSlotNeedsYes == rule \in {"443","tailnet"} => yes /\ (outside \/ change \in {"private","move"})
+SameAddress == (phase = "done" /\ yes /\ ~stop /\ ~outside /\ change \in {"facts","protection"}) => rule = "8443"
+RefusalKeepsPin == (refused /\ ~outside /\ ~stop) => record # "empty" /\ rule # "443"
+OutsideNeedsYes == (outside /\ rule # "absent") => yes
+PrivateNeedsYes == (change = "private" /\ phase = "done" /\ rule # "absent") => yes /\ rule = "tailnet"
+StopSpec == Init /\ [][Next]_vars /\ WF_vars(Close)
+StopCompletes == stop ~> (phase = "done" /\ rule = "absent")
+\* With the app back and no new faults, a saved yes can finish at its slot.
+Ready == /\ yes = TRUE /\ outside = FALSE /\ stop = FALSE /\ change \in {"facts","protection"} /\ phase = "renew"
+         /\ record = "suspended" /\ rule = "absent" /\ op \in BOOLEAN /\ handle = 0 /\ gen = 0 /\ refused = FALSE
+RecoverySpec == Ready /\ [][Progress]_vars /\ WF_vars(Progress)
+Back == <>(phase = "done" /\ rule = "8443")
 ====

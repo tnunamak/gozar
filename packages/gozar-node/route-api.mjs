@@ -39,6 +39,7 @@ import {canonicalHome} from './service-state.mjs';
 
 // Internal to the managed forwarder. A route status alone has no local service check.
 export const managedDurableStatus = Symbol('managedDurableStatus');
+export const managedResumeOperation = Symbol('managedResumeOperation');
 
 const lazy = loader => { let loaded; return () => (loaded ??= loader()); };
 const engine = lazy(() => import('./durable-route.mjs'));
@@ -271,6 +272,7 @@ export function createRouteApi(deps = {}) {
 
   const api = {
     [managedDurableStatus]: managedStatus,
+    [managedResumeOperation]: request => guard(async () => (await engine()).bindResumeOperation(request)),
     catalogRoutes: query => guard(()=>verified(async () => (await inventoryHome(query), buildCatalog(query, { ...await shared(query), profileHome: deps.profileHome,
       pinnedAdapterId: async q => q.usage.kind === 'durable' ? (await engine()).durablePin({ home: q.home, routeId: q.usage.routeId }) : null })),query)),
 

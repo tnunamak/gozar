@@ -1814,7 +1814,7 @@ test('who closed it: a start that Tailscale refused, or could not be asked, is n
     refuse(w);
     const failed = first ? await w.ensure(at8443) : await again(w);
     assert.ok(failed.error && failed.error.code !== 'stopped_by_user', `${label}: ${JSON.stringify(failed)}`);
-    assert.equal((await w.record()).state, 'lost', `${label}, first: ${first}`);
+    assert.equal((await w.record()).state, first ? 'lost' : 'suspended', `${label}, first: ${first}`);
     w.state.failure = null;
     assert.equal(await reasonOf(w), undefined);
     const next = await again(w);
