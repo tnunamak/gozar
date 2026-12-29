@@ -3127,3 +3127,12 @@ for (const phase of ['active', 'starting', 'stopped']) test(`a crash during repl
   await next.run.startup();
   assert.equal(next.run.resumes, true);
 });
+
+for (const reason of ['HTTP_503', 'DNS_STATUS_2', 'CERT_HAS_EXPIRED', 'BAD_ANSWER', 'DNS_NO_ADDRESS', 'DNS_PRIVATE_ADDRESS'])
+test(`only definite name server answers count against the address: ${reason}`, async () => {
+  const f = inertManagedRun({ record: inertRecord(inertHandle) });
+  const view = routeView({ handle: inertHandle, state: 'unverified' });
+  view.verification.failure = { step: 'name-server', reason };
+  const verdict = await f.run.observeView(view, 'snapshot');
+  assert.equal(verdict, ['DNS_NO_ADDRESS', 'DNS_PRIVATE_ADDRESS'].includes(reason) ? 'ok' : 'no-network');
+});

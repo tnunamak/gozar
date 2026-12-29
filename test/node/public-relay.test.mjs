@@ -267,3 +267,9 @@ for (const afterMs of [4500, 5250]) test(`the public probe accepts a fixed name 
   const result = await driver.probe({ url: driver.origin, vantage: 'public', probe: driver.host.probe, timeoutMs: 5000 });
   assert.equal(result.probeReceipt.instanceMatched, true);
 });
+
+test('an unusable public DNS answer still checks for independent evidence of loss', async t => {
+  network(t, () => ({ status: 503 }));
+  const verifier = new PublicRelayVerifier({ nameServer: names({ 'service.example': [], 'example.com': ['8.8.4.4'] }) });
+  await assert.rejects(verifier.verify(lostAddress), { proofReason: 'DNS_NO_ADDRESS' });
+});

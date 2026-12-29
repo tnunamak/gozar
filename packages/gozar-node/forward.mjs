@@ -67,6 +67,7 @@ import { portListening } from './target-check.mjs';
 import { gozarError, normalizeError, instructionAction, OTHER_ACCOUNT_LAST_RESORT, OTHER_ACCOUNT_REMOVAL } from './error-normalizer.mjs';
 import { inconclusive } from './proof-patience.mjs';
 import { canPass, networkFailure, networkMissing } from './faults.mjs';
+import { resolverUnavailable } from './public-relay.mjs';
 import { proofAdvice } from './proof-failure.mjs';
 
 // The boot this computer is in: the lease clock's boot identity, else unknown.
@@ -110,6 +111,7 @@ const OTHER_ACCOUNT = `Not reachable right now: the service that carries this ad
  */
 const personWords = (fault, attempt = 0) => !fault || (canPass(fault) && !(fault.code === 'busy' && attempt >= 2)) ? null
   : `Not reachable right now: ${fault.message.replace(/[.\s]+$/, '')}. Gozar keeps trying.`;
+const checkUnavailable = failure => networkMissing(failure) || resolverUnavailable(failure);
 const NO_RETRY = new Set(['stopped_by_user', 'cleanup_debt']);
 // The monitor's cadence, and how far the wall clock may drift from the monotonic clock between two ticks
 // before Gozar treats it as a sleep or a clock change and proves the route again.
@@ -1191,7 +1193,7 @@ export class ManagedRun {
         // The app had this address and still wants it: a start that can't bring it back yet is an outage, not an end.
         // A fault that only a person can end is told, as at a first start.
         const waiting = this.turn;
-        if (networkFailure(error) || networkMissing(error.route?.verification?.failure)) this.causeHint = 'network';
+        if (networkFailure(error) || checkUnavailable(error.route?.verification?.failure)) this.causeHint = 'network';
         const rebuilt = this.reestablish();
         this.turn.promise.then(waiting.resolve, waiting.reject);
         return rebuilt;
@@ -2572,7 +2574,7 @@ export class ManagedRun {
         if (this.downSince || this.currentUrl !== verified ||
             (Number.isFinite(until) && until <= this.at()) ||
             (this.managed && !this.provenAddress())) {
-          const network = this.managed && networkMissing(view.verification.failure);
+          const network = this.managed && checkUnavailable(view.verification.failure);
           await this.markDown(network ? 'network' : 'provider');
           if (network) return 'no-network';
           // The route's own controller still looks, for a bounded time: until its proof ends, the route is not replaced.
@@ -2587,7 +2589,7 @@ export class ManagedRun {
       // The route is still held but its address failed the check through it: the provider side dropped it.
       this.setProof(null);
       // Unless the check never got out of this computer: that says nothing about the address, so it never counts against the route.
-      const network = this.managed && networkMissing(view?.verification?.failure);
+      const network = this.managed && checkUnavailable(view?.verification?.failure);
       await this.markDown(network ? 'network' : view?.state === 'unverified' ? 'provider' : 'unknown');
       if (network) return 'no-network';
       // In another account nothing is known about the route. It stands, and it is back with its account.

@@ -5,7 +5,6 @@ import { Readable, Transform } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { safeOrigin } from './catalog.mjs';
-import { networkMissing } from './faults.mjs';
 import { failedProof, proofError } from './proof-failure.mjs';
 
 export const PUBLIC_PROBE_MS = 7000;
@@ -195,6 +194,10 @@ async function json(response, invalid) {
   try { return await response.json(); } catch (error) { throw error instanceof SyntaxError ? proofError('BAD_ANSWER', invalid) : error; }
 }
 
+// A failed lookup is evidence about the address only when the resolver gave a definite answer.
+export const resolverUnavailable = failure => failure?.step === 'name-server' &&
+  !['DNS_NO_ADDRESS', 'DNS_PRIVATE_ADDRESS'].includes(failure.reason);
+
 export class PublicRelayVerifier {
   constructor({ protocolProbe, nameServer = systemNameServer, now = () => Math.floor(performance.timeOrigin + performance.now()) } = {}) { this.vantages = ['public']; this.protocolProbe = protocolProbe; this.nameServer = nameServer; this.now = now; }
   /** Resolve the address through the pinned resolver. While that is out of reach, look for evidence that the address is gone. */
@@ -215,7 +218,7 @@ export class PublicRelayVerifier {
     try { return await Promise.race([pinned, late]); }
     catch (error) {
       over.abort();
-      if (signal?.aborted || !networkMissing({ step: 'name-server', reason: failedProof(error, { elapsedMs: 0 }).reason })) throw error;
+      if (signal?.aborted || !resolverUnavailable(failedProof(error, { progress, elapsedMs: 0 }))) throw error;
       const lost = await Promise.race([secondLook(), rest(left()).catch(() => null)]);
       throw lost ? tell(lost) : error;
     } finally { looking.abort(); }
