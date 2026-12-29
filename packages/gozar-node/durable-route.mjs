@@ -613,7 +613,10 @@ async function reconcile(record, facet, observed, { verify = true, fence, observ
   return { state: checked.status === 'verified' ? 'usable' : 'unverified', verification: checked,binding };
 }
 
-// Live check of what answers on the target right now, independent of the provider.
+// A 200 response with the wrong challenge is evidence that traffic may go elsewhere.
+// A reset, a timeout or an HTTP error can just as well come from the app restarting.
+const unchecked = "the app's answer could not be checked";
+const unexpectedReply = Symbol('unexpected service reply');
 async function targetCheck(record) {
   const port = targetPort(record.target);
   if (!await portListening(port)) return 'nothing listening';
@@ -625,7 +628,11 @@ async function targetCheck(record) {
     await readChallenge(new URL(`http://${record.target}${challengePath}?nonce=${nonce}`), authority, port, nonce, controller.signal);
     return 'app answering';
   // Silence says nothing about who listens: the owner's own app can be busy.
-  } catch { return controller.signal.aborted ? 'no answer in time' : 'another program is listening'; }
+  } catch (error) {
+    if (controller.signal.aborted) return 'no answer in time';
+    if (error?.code === 'ECONNREFUSED') return 'nothing listening';
+    return error?.proofReason === 'WRONG_IDENTITY' ? unexpectedReply : unchecked;
+  }
   finally { clearTimeout(timer); controller.abort(); }
 }
 
@@ -1333,10 +1340,10 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   for (let record of records) {
     // An observation reads recorded state only and sends no challenge request to the target. Its one write is the defensive consent withdrawal (consentCurrent).
     const check = observing ? null : await targetCheck(record);
-    const extra = observing ? {} : { targetCheck: check };
+    const extra = observing ? {} : { targetCheck: check === unexpectedReply ? unchecked : check };
     if (record.state === 'suspended' && stoppedRoutes.some(stop => stop.routeId === record.routeId && stop.reason === 'ended-outside')) extra.reason = 'ended-outside';
-    if (check === 'another program is listening' && record.state !== 'suspended') Object.assign(extra, {
-      warning: `Another program is listening on ${record.target}; the provider forwards traffic for this route to it.`,
+    if (check === unexpectedReply && record.state !== 'suspended') Object.assign(extra, {
+      warning: `The reply from ${record.target} did not match the app. Traffic to this address may reach another program.`,
       nextAction: `gozar stop --route ${record.routeId}` });
     let entry = null;
     try { entry = durableEntry(adapters, record.adapterId); } catch (cause) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error: { code: cause.code ?? null, message: cause.message } }); continue; }
@@ -1403,7 +1410,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
         present.consentReview?.consentFactsDigest===record.consentReview?.consentFactsDigest &&
         isDeepStrictEqual(present.receipt,record.receipt) && !present.consentChange && !present.cleanupDebt &&
         current.binding?.target?.known===true && current.binding.target.value===record.target &&
-        check!=='another program is listening';
+        check!==unexpectedReply && check!==unchecked;
       return statusPatience.answer({home:dirname(dir),routeId:record.routeId,generation:record.generation,
         origin:record.origin,target:record.target,owner:record.owner,consentDigest:record.consentReview?.consentFactsDigest},
         current,eligible);

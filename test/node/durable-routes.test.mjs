@@ -6,6 +6,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import https from 'node:https';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -15,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
-import { portHolders, reserveSession } from '../../packages/gozar-node/durable-route.mjs';
+import { portHolders, reserveSession, statusRoutes } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
 import { serveListener } from '../../adapters/providers/_shared/tailscale-localapi.mjs';
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
@@ -1100,7 +1101,7 @@ test('29. during hand-back ensure and adopt return handing_back; gozar stop stil
 
 // Owner-run exposure
 
-test('30. another program on the target still receives forwarded traffic, and status says so with gozar stop as the next action', async t => {
+test('30. an unexpected service reply warns that traffic still goes to this port, without guessing who answered', async t => {
   const w = await world(t);
   await w.ensure();
   const port = w.app.address().port;
@@ -1114,11 +1115,11 @@ test('30. another program on the target still receives forwarded traffic, and st
   // The provider rule still forwards: the design does not prevent this.
   assert.equal(forwardTarget(w.state.config, dnsName, 8443, { publicVantage: true }), `http://${w.target}`);
   const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
-  assert.equal(json.targetCheck, 'another program is listening');
+  assert.equal(json.targetCheck, "the app's answer could not be checked");
   assert.equal(json.nextAction, 'gozar stop --route coordinator');
-  assert.match(json.warning, /Another program is listening/);
+  assert.match(json.warning, /may reach another program/);
   const text = (await w.gozar('status')).stdout;
-  for (const field of ['owner-run', `forwards to ${w.target} whether or not example-app is running`, 'another program is listening', 'gozar stop --route coordinator'])
+  for (const field of ['owner-run', `forwards to ${w.target} whether or not example-app is running`, "the app's answer could not be checked", 'gozar stop --route coordinator'])
     assert.ok(text.includes(field), `${field} missing from:\n${text}`);
 });
 
@@ -1133,6 +1134,48 @@ test('30b. an app that is only slow is not called another program, and nobody is
   assert.equal(json.warning, undefined);
   assert.equal(json.nextAction, undefined);
   assert.equal(json.state, 'usable');
+});
+
+for (const reply of [404, 503, 'reset']) {
+  test(`30c. an app restarting with ${reply} is not mistaken for another program`, async t => {
+    const w = await world(t);
+    await w.ensure();
+    const [answer] = w.app.listeners('request');
+    w.app.removeAllListeners('request');
+    w.app.on('request', (req, res) => {
+      if (reply === 'reset') req.socket.destroy();
+      else res.writeHead(reply).end();
+    });
+    const status = async () => (await w.gozar('status', '--json')).json.durableRoutes[0];
+    const during = await status();
+    assert.equal(during.targetCheck, "the app's answer could not be checked");
+    assert.equal(during.warning, undefined);
+    assert.equal(during.nextAction, undefined);
+    w.app.removeAllListeners('request');
+    w.app.on('request', answer);
+    assert.equal((await status()).targetCheck, 'app answering');
+    assert.equal(w.writes().length, 1);
+  });
+}
+
+test('30d. a refusal between the port check and the service check means nothing is listening', async t => {
+  const w = await world(t);
+  await w.ensure();
+  const port = w.app.address().port;
+  await close(w.app);
+  // The TCP probe succeeds just before the app leaves. The HTTP check uses the real, now closed port.
+  const probe = net.createServer(socket => socket.end());
+  await listen(probe);
+  t.after(() => new Promise(resolve => probe.close(resolve)));
+  const connect = net.createConnection;
+  const attempt = t.mock.method(net, 'createConnection', options => {
+    assert.equal(options.port, port);
+    return connect({ ...options, port: probe.address().port });
+  }, { times: 1 });
+  const { routes } = await statusRoutes({ home: w.home }, { adapters: [] });
+  assert.equal(attempt.mock.callCount(), 1);
+  assert.equal(routes[0].targetCheck, 'nothing listening');
+  assert.equal(routes[0].warning, undefined);
 });
 
 test('31. the node DNS name changes while no Gozar call runs: status shows address_changed and never reports the new origin', async t => {
