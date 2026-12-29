@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Offline artifact consumer. Never packs source or runs the repository gate.
-import {readFile,writeFile,mkdir,mkdtemp,lstat,readdir} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,mkdtemp,lstat,readdir,rm} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {spawn} from 'node:child_process';
@@ -272,6 +272,9 @@ export async function runInstalledJourney(input,{run=runProcess}={}){
   const raw=await step('lifecycle',process.execPath,[join(installed,'examples/provider-lifecycle-fixture.mjs')]);
   const lifecycle=JSON.parse(raw);report.lifecycle=lifecycle;await save();
   if(!completeFixtureLifecycle(lifecycle))throw new Error('Unknown or incomplete lifecycle outcome; cleanup debt retained');
+  // The private scratch belongs only to this successful journey. Keep
+  // evidence on failure; successful receipts and output files are elsewhere.
+  await rm(scratch,{recursive:true,force:true});
   report.status='passed';await save();return report;
  }catch(error){
   report.failure={name:error.name,message:error.message,code:error.code??null,result:error.result??null};

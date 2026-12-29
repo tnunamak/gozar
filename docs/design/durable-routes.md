@@ -96,7 +96,7 @@ What makes this acceptable:
 `ensureRoute` takes the reservation lock, then loads the record for `routeId` **before** it computes any candidate or chooses a port.
 - **No record:** this is a first allocation. It needs an approval token (see "Approval tokens"). The adapter is the one in the token's grant. `origin` may be absent.
 - **Record exists:** the record is the **pin**: its origin and adapter never move. A caller `origin` that differs is refused with `origin_changed`. An absent `origin` means "the recorded one", never "unpinned". No token is needed, and a token that is passed is not used. A different preference, a different catalog order or a token for another adapter never moves the pin.
-- **Record in `lost`, `suspended`, `address_changed`, `uncertain` or `releasing`:** never treated as a new allocation. `lost` and `suspended` may be restored at the pinned origin (below). `uncertain` is looked at again: with a receipt the route can go on (see "Suspend and resume"), without one it needs `releaseRoute` or `adoptRoute` first. A saved `address_changed` and `releasing` need `releaseRoute`.
+- **Record in `lost`, `suspended`, `address_changed`, `uncertain` or `releasing`:** never treated as a new allocation. `lost` and `suspended` may be restored at the pinned origin (below). Gozar checks an `uncertain` route again (see "Suspend and resume"). Without a receipt it can recover an unconfirmed write only when the rule matches the saved empty-slot intent exactly. Otherwise it needs `releaseRoute` or `adoptRoute` first. A saved `address_changed` and `releasing` need `releaseRoute`.
 
 A restore re-computes the recipe digest for the recorded adapter. If it differs from the digest saved on the record, the recipe changed since the route was made, and the call fails with `adapter_changed`. Gozar mutates nothing.
 
@@ -120,7 +120,7 @@ An adapter can offer a durable route only if it declares `addressStability: 'sta
 - `address_changed`: the provider would give, or gives, a different origin. **Nothing is published while that is so.** Gozar never reports the new origin as the route's origin. The host must release, then create a new route with new consent. The first start under another name saves `address_changed` when the route's rule may still stand under the old name. Then the old name doesn't help any more. The route goes on under the old name only if no start happened under the other one, or if Gozar had taken the rule down before. A `suspended` or `lost` record keeps its state, because it holds the proof that Gozar took the rule down, or that none stood; `routeStatus` shows `address_changed` for it too.
 - `unverified`: the receipt exists (Gozar made the rule), but the challenge through the origin failed. No origin is published. The next `ensureRoute` or `statusServices` re-verifies. Because the receipt proves ownership, `releaseRoute` may remove the rule.
 - `creating`: an interrupted create with an exact empty-slot intent match can be finished by ensure or removed by release, even before a receipt exists.
-- `uncertain`: Gozar has an intent without empty-slot evidence or the slot has a foreign claim, **or** a `lost` route's pinned port now holds a rule Gozar cannot tell apart from its own changed rule. Not owned. Reported as cleanup debt. The route is never moved to another port.
+- `uncertain` means the outcome of a write is unknown or Gozar cannot attribute a rule to its saved intent or receipt. Gozar reports cleanup debt and checks again before claiming or removing a rule. The route never moves to another port.
 
 ### Suspend and resume
 
@@ -140,18 +140,19 @@ provider slot even though it has no receipt or forwarding rule. Repeating suspen
 returns the same suspended view without a provider write.
 
 Call `ensureRoute` with the same query on the next start, with the app answering
-the challenge. No approval is needed. A suspended record enters the existing lost
-route restore path: check the recipe digest, identity and reservation, write only
-the pinned slot, read back, save a receipt and verify before publishing. There is
-no fallback allocation. Status and watch do not resume routes.
+the challenge. If the facts changed, review and approve them for the paused
+handle first. Approval alone leaves the address closed. With current consent,
+Gozar checks the recipe digest, identity and reservation, writes only
+the pinned slot, reads back the rule, saves a receipt and verifies the address
+before publishing. There is no fallback allocation. Status and watch do not resume routes.
 
 Suspend saves and fsyncs `suspending` with the receipt before requesting deletion.
-A crash before deletion leaves an attributable rule and a reservation. A crash
-after deletion but before its readback leaves the same receipt; a retry can
-confirm absence. Only a fresh read confirming absence permits saving `suspended`
-with a null receipt. A retry of suspend finishes that transaction. `ensureRoute`
-first finishes an interrupted suspend, then restores through the same pinned path.
-A failed or conflicting delete retains the receipt; it never abandons ownership.
+A crash before deletion leaves an attributable rule and a reservation. Only a
+fresh read confirming absence permits saving `suspended` with a null receipt.
+If the app crashes after deletion but before saving the pause, Gozar cannot tell
+who closed the address. A private route can finish the pause on retry. A public
+one needs new approval and its address may change. A failed or conflicting
+delete retains the receipt.
 
 `uncertain`, and a pause that could not be confirmed, are not final. The next
 `ensureRoute` looks again. If exactly the receipted rule stands, the route goes on
@@ -195,9 +196,10 @@ decide whether a public address is opened again. One check does, directly before
 without a new approval, Gozar's own record has to say that Gozar took the rule down (`suspended`) or that it never stood
 (`lost`), and there is no stop file. Everything else asks.
 
-A start that Tailscale refused, or that never reached it, saves `lost`: nothing stood, so nobody closed it, and the next
-start tries again without a question. Only when a write was sent and its outcome is unknown does the record stay
-`creating` or `uncertain`, and a public address asks. An adapter says `applied: false` on an error only
+When Tailscale refuses to reopen a paused address, the record returns to `suspended`. A refused first
+opening can leave a `lost` record. In both cases the next start can retry the same slot without a question.
+If the outcome is unknown, the record stays `creating` or `uncertain`. An exact match to the saved intent
+can complete the opening. A missing public rule needs a new approval. An adapter says `applied: false` on an error only
 when it is certain; an error answer to a write is not enough, so the Tailscale adapter reads the rules again.
 
 A restart of Tailscale or of the computer is not an ending: Tailscale saves its rules, and has loaded them before it says

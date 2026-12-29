@@ -545,7 +545,11 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
   const handle={kind:'durable',id:record.routeId,generation:record.generation};
   const tombstone=record.state==='suspended'?await optionalRead(join(home,'routes',hash(record.routeId)+'.stopped')):null;
   const reason=tombstone?.routeId===record.routeId&&tombstone.reason==='ended-outside'?'ended-outside':undefined;
-  const view=history({...projectDurable({...record,reason},{handle,properties:unknownProperties()}),operationId:record.operationId??null});
+  // A confirmed pause reserves the slot. It has neither a live proof nor an
+  // outstanding removal. Other records are history until the next observation.
+  const paused=record.state==='suspended'&&record.intent&&!record.receipt&&!record.cleanupDebt;
+  const saved=projectDurable({...record,reason,...(paused?{verification:null}:{})},{handle,properties:unknownProperties()});
+  const view=paused?saved:history(saved);
   const key=routeKey(handle);standing.set(key,view);
   if(routes.has(key)&&endedBefore(routes.get(key),view))routes.delete(key);
   put(view,10);

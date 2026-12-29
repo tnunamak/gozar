@@ -205,7 +205,12 @@ async function liveLocked() {
 }
 try {
   if (values['fake-effects']) { Object.assign(report, await runFakeEffects(), { result: 'passed' }); }
-  else if (values.live) await live();
+  else if (values.live) {
+    // The legacy driver cannot produce the current route query, owner consent,
+    // and retained handle. Never start helpers or take its lock in that state.
+    report.result = 'needs-validation';
+    report.missingPrecondition = 'Live route-contract migration required: use catalog and the approved query/approval-file route commands; legacy expose --port and health were removed.';
+  }
   else { report.prerequisites = await inspect(); report.result = 'needs-validation'; report.missingPrecondition = 'Select --live with an explicit mode and admitted --adapter-id to check a live route.'; }
 } catch (error) { report.result = 'failed'; report.error = error.stack; }
 console.log(JSON.stringify(report, null, 2));

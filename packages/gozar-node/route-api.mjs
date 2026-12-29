@@ -37,6 +37,10 @@ import {catalogFactsFor} from './catalog-facts.mjs';
 import {checkIngressRequest,attachInventory,beginRouteStart,observeRouteView,inventoryChanged} from './ingress-registry.mjs';
 import {canonicalHome} from './service-state.mjs';
 
+// Internal to the managed forwarder. A route status alone has no local service check.
+export const managedDurableStatus = Symbol('managedDurableStatus');
+export const managedResumeOperation = Symbol('managedResumeOperation');
+
 const lazy = loader => { let loaded; return () => (loaded ??= loader()); };
 const engine = lazy(() => import('./durable-route.mjs'));
 const legacy = lazy(() => import('./legacy-import.mjs'));
@@ -254,7 +258,23 @@ export function createRouteApi(deps = {}) {
   // The watch's read (internal, not part of the public API): the same view, observed rather than proven when a host acknowledgment is declared.
   const observeRoute = request => guard(async () => withRouteGuidance(request, await look(request, true)));
 
+  // The manager needs the target observation from the same read as the route. Keep this
+  // detail out of the public RouteView, and check the handle before acting on it.
+  const managedStatus = request => guard(() => verified(async () => {
+    const { handle, home } = request;
+    const reply = (await (await engine()).statusRoutes({ home, routeId: handle.id }, { adapters: await adapters() })).routes[0];
+    if (!reply) throw gozarError('route_not_found', 'The lasting route was not found');
+    if (reply.generation !== handle.generation || reply.owner !== request.owner || reply.adapterId !== request.providerId)
+      throw gozarError('route_conflict', 'The lasting address now belongs to a different route');
+    const view = await observed(request, await durableView(reply));
+    // A message is for display. Only the engine's reason distinguishes
+    // a changed receipted rule from one that cannot be attributed.
+    return { ...view, targetCheck: reply.targetCheck, target: reply.target, cleanupReason: reply.cleanupDebt?.reason };
+  }, request));
+
   const api = {
+    [managedDurableStatus]: managedStatus,
+    [managedResumeOperation]: request => guard(async () => (await engine()).bindResumeOperation(request)),
     catalogRoutes: query => guard(()=>verified(async () => (await inventoryHome(query), buildCatalog(query, { ...await shared(query), profileHome: deps.profileHome,
       pinnedAdapterId: async q => q.usage.kind === 'durable' ? (await engine()).durablePin({ home: q.home, routeId: q.usage.routeId }) : null })),query)),
 
