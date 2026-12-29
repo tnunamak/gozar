@@ -1486,7 +1486,8 @@ export async function runAttachedController(directory, runtime = {}) {
     await within(LOCAL_CLOSE_MS, save);
   }
   // Owner loss ends forwarding even when remote removal or reference reconciliation remains uncertain.
-  // Failed journal writes retain the previous record and cannot prevent the detached controller from exiting.
+  // Usually the previous record suffices. Only this controller may know a person ended the address.
+  let retryEndSave = false;
   // The owner is absent once its last beat is older than the expiry in awake time. An explicit close still in flight
   // owns the removal; one that has hung past the teardown bound no longer does.
   function ownerAbsent(awake){
@@ -1509,7 +1510,9 @@ export async function runAttachedController(directory, runtime = {}) {
     } catch {
       lease.state='uncertain';
       lease.cleanup={state:'unconfirmed',message:'Owner-loss cleanup could not be journaled; the previous recovery record was retained'};
-    } finally { finish(); }
+      if (lease.reason === 'ended-outside') { retryEndSave = true; return; }
+    }
+    finish();
   }
 
   let finish;
@@ -1662,7 +1665,13 @@ export async function runAttachedController(directory, runtime = {}) {
   // Every lease kind gets the tick: it is what sees a resume, and what ends a heartbeat lease whose owner is gone.
   const monitor = setInterval(() => {
     const awake = observeClock();
-    if (ownerLost) return;
+    if (ownerLost) {
+      if (retryEndSave) {
+        retryEndSave = false;
+        save().then(finish, () => { retryEndSave = true; });
+      }
+      return;
+    }
     // A check or a status that met the expiry first has already removed the route; only this tick then ends the controller.
     if (session && expired() && (!releasing || lease.cleanup.state === 'confirmed')) {
       lastBeat = awake;

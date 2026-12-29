@@ -101,7 +101,7 @@ async function controller(t, { kind = 'attached', ownerLease = false, owner, mar
     identity: { instanceId: 'fixture-instance', bootId: 'fixture-host-boot' },
     ...(kind === 'session' ? { execution: 'generic-session-v1', handle, expiresAtMs: clock.t + 3_600_000, ...(ownerLease ? { ownerLease: true } : {}) } : {}),
     ...(owner ? { owner } : {}), ...(mark ? { ingressMark: mark } : {}) }));
-  const runtime = { adapters: [adapter], effectContext: () => ({ prove }), validation: prove ? 'gate' : 'none',
+  const runtime = { adapters: [adapter], effectContext: ({ session }) => { seen.loss = session?.onProviderLoss; return { prove }; }, validation: prove ? 'gate' : 'none',
     readContext: { now: () => clock.t, configuration: async () => null, probe: async () => ({ ok: true }), verifyChallenge: async () => ({ status: 'verified' }) },
     now: () => clock.t, monotonicNow: () => clock.mono, bootId: () => bootId, ownerLossTeardownMs: 300, ownerLossLocalCloseMs: 30 };
   let settled = false;
@@ -582,4 +582,20 @@ test('the session controller allows the public driver to finish a slow proof', a
   }, ready: phase => ['usable', 'lost', 'released', 'uncertain'].includes(phase) });
   const state = await json(join(c.directory, 'state.json'));
   assert.equal(state.phase, 'usable', JSON.stringify([state.lastView.cleanup, await json(join(c.directory, 'failure.json')).catch(() => null)]));
+});
+
+test('a manual end survives owner loss while the controller cannot save', async t => {
+  const c = await controller(t, { kind: 'session', ownerLease: true });
+  c.adapter.endedByHand = async () => true;
+  await chmod(c.directory, 0o500);
+  try {
+    await assert.rejects(c.seen.loss({ exitCode: 1 }), { code: 'EACCES' });
+    await c.awake(EXPIRY_MS + 5 * STEP_MS);
+    assert.equal(c.settled(), false, 'the only witness to the manual end must stay');
+  } finally { await chmod(c.directory, 0o700); }
+  await bounded(c.run, 3000, 'saving the manual end');
+  const { lastView } = await json(join(c.directory, 'state.json'));
+  assert.equal(lastView.reason, 'ended-outside');
+  assert.notEqual(lastView.cleanup.state, 'none');
+  assert.equal(c.adapter.calls.remove, 1);
 });
