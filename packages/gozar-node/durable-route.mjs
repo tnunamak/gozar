@@ -190,9 +190,9 @@ export function loopbackTarget(value) {
 const targetPort = target => Number(target.slice(target.lastIndexOf(':') + 1));
 
 // The consent copy a host shows before it passes a durable approval tuple.
-export function durableConsentText({ routeId, origin, owner }) {
+export function durableConsentText({ routeId, origin, owner, home = defaultHome() }) {
   return `Route ${routeId} stays reachable at ${origin ?? 'its new address'} whether or not ${owner} is running, ` +
-    `until you stop it with \`gozar stop --route ${routeId}\`.`;
+    `until you stop it with \`${statusCommand('stop', routeId, home)}\`.`;
 }
 
 // The loaded adapters that have a durable facet describing a stable address. `deps.adapters` replaces loadAdapters().
@@ -385,7 +385,7 @@ async function whileEligible(home, record, action) {
 }
 async function refuseStopped(dir, routeId) {
   const reason = await stopReason(dir, routeId);
-  if (reason) throw reason === 'ended-outside' ? endedRefusal(routeId) : refuse('stopped_by_user', 'The user stopped this route');
+  if (reason) throw reason === 'ended-outside' ? endedRefusal(routeId, dirname(dir)) : refuse('stopped_by_user', 'The user stopped this route');
 }
 // A missing record can still have a user-stop tombstone after completed removal.
 export async function isUserStopped({ home = defaultHome(), routeId }) {
@@ -607,7 +607,7 @@ async function endRoute(dir, record, adapters, ctx) {
   if (mayStand(record)) await removeListener(dir, record, adapters, ctx, { suspend: true, ended: true });
   return load(dir, record.routeId);
 }
-const endedRefusal = routeId => refuse('stopped_by_user', 'Somebody ended or changed this address outside Gozar. Show durable consent again, then pass reconsent: true with a fresh approval for the same address, or run `gozar allow --route ' + routeId + '`',
+const endedRefusal = (routeId, home) => refuse('stopped_by_user', 'Somebody ended or changed this address outside Gozar. Show durable consent again, then pass reconsent: true with a fresh approval for the same address, or run `' + statusCommand('allow', routeId, home) + '`',
   { reason: 'ended-outside' });
 const dismissRefusal = () => refuse('stopped_by_user', 'Somebody changed this address outside Gozar, and its rule stays where it is. End the approval that your app saved, then dismiss again with keepIfEnded: false',
   { reason: 'ended-outside' });
@@ -902,9 +902,9 @@ export async function ensureRoute(request, deps) {
         try { await endRoute(dir, left, adapters, ctx); }
         catch (error) { if (tombstone !== 'user' || reconsent) throw error; }
       }
-      if (tombstone === 'ended-outside' && !reconsent) throw endedRefusal(routeId);
+      if (tombstone === 'ended-outside' && !reconsent) throw endedRefusal(routeId, dirname(dir));
     }
-    if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; show durable consent again, then pass reconsent: true with a fresh approval, or run `gozar allow --route ' + routeId + '`');
+    if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; show durable consent again, then pass reconsent: true with a fresh approval, or run `' + statusCommand('allow', routeId, dirname(dir)) + '`');
     let grant = null;
     const finish = async (record, checked) => {
       if (tombstone || grant) await clearStop(dir, routeId);
@@ -949,7 +949,7 @@ export async function ensureRoute(request, deps) {
       if (tombstone && grant) await renew();
       else if (mayStand(record)) {
         const seen = await lookFor(record, entry.facet, ctx);
-        if (!renamed(record, seen) && endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
+        if (!renamed(record, seen) && endedOutside(record, entry.facet, seen)) { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId, dirname(dir)); }
         if (record.state === 'uncertain' && !record.receipt) throw refuse(record.state, `Route is ${record.state}; release or adopt it first`);
         record = await settled(dir, record, entry.facet, seen);
       }
@@ -997,7 +997,7 @@ export async function ensureRoute(request, deps) {
       // close the address between any two of them. Without a new approval our own record has to say that Gozar took the rule down.
       if (!grant && (await stopReason(dir, routeId) || (mayStand(record) && entry.facet.isPublic?.((record.receipt ?? record.intent).rule) === true))) {
         await endRoute(dir, record, adapters, ctx);
-        throw endedRefusal(routeId);
+        throw endedRefusal(routeId, dirname(dir));
       }
       // Lost: restore only at the pinned origin, never re-allocate, and only the listener the
       // user approved: a changed durable recipe would publish a different rule.
@@ -1094,7 +1094,7 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   });
   if (decision?.result === 'ended') {
     await endRoute(dir, record, adapters, ctx);
-    if (keepIfEnded) throw endedRefusal(record.routeId);
+    if (keepIfEnded) throw endedRefusal(record.routeId, dirname(dir));
     return { removed: true, providerRemoved: false, cleanupDebt: null };
   }
   if (!written) {
@@ -1197,7 +1197,7 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
       return { schemaVersion: 1, routeId, removed: true, providerRemoved: false, cleanupDebt: record.cleanupDebt };
     }
     const adapters = await adaptersOf(deps), ctx = durableContext(home,record.owner);
-    if (keepIfEnded && await stopReason(dir, routeId) === 'ended-outside') { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId); }
+    if (keepIfEnded && await stopReason(dir, routeId) === 'ended-outside') { await endRoute(dir, record, adapters, ctx); throw endedRefusal(routeId, dirname(dir)); }
     const done = await removeListener(dir, record, adapters, ctx, { keepIfEnded });
     // The route is over. A new one needs an approval anyway, so only a stop by the user stays.
     if (done.removed && await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
@@ -1303,8 +1303,8 @@ export async function adoptRoute(request, deps) {
   const adapters = await durableAdapters(deps), ctx = durableContext(home,owner);
   return reserved(home, async dir => {
     const tombstone = await stopReason(dir, routeId);
-    if (tombstone === 'ended-outside' && !reconsent) throw endedRefusal(routeId);
-    if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; it cannot be adopted until the user approves again (reconsent: true with a fresh approval) or runs `gozar allow --route ' + routeId + '`');
+    if (tombstone === 'ended-outside' && !reconsent) throw endedRefusal(routeId, dirname(dir));
+    if (tombstone && !reconsent) throw refuse('stopped_by_user', 'The user stopped this route; it cannot be adopted until the user approves again (reconsent: true with a fresh approval) or runs `' + statusCommand('allow', routeId, dirname(dir)) + '`');
     const existing = await load(dir, routeId);
     if (existing?.state === 'handing-back') throw refuse('handing_back', 'This route is being handed back; confirm or cancel the hand-back first');
     if (existing) throw refuse('route_exists', 'Gozar already owns a route with this ID');
@@ -1395,10 +1395,10 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
     const extra = observing ? {} : { targetCheck: check === unexpectedReply ? unchecked : check };
     if (record.state === 'suspended' && stoppedRoutes.some(stop => stop.routeId === record.routeId && stop.reason === 'ended-outside')) extra.reason = 'ended-outside';
     if (check === unexpectedReply && record.state !== 'suspended') Object.assign(extra, {
-      warning: `The reply from ${record.target} did not match the app. Traffic to this address may reach another program.`,
+      warning: `The reply from ${record.target} did not match the app. Traffic to this address may reach another program. If the app is restarting, wait and check again.`,
       nextAction: statusCommand('stop', record.routeId, home) });
-    if ((check === unchecked || check === 'no answer in time') && record.state !== 'suspended')
-      extra.caution = 'The app may be restarting. If you did not expect this, visitors may reach another program. Check what is listening on this port.';
+    if ((check === unchecked || check === 'no answer in time' || check === 'nothing listening') && record.state !== 'suspended')
+      extra.caution = 'The app may be restarting. Wait and check again. If you did not expect this, visitors may reach another program. Check what is listening on this port.';
     let entry = null;
     try { entry = durableEntry(adapters, record.adapterId); } catch (cause) { statusPatience.forget(dirname(dir),record.routeId); routes.push({ ...view(record, { state: 'unknown' }, extra), error: { code: cause.code ?? null, message: cause.message } }); continue; }
     const { observed, error } = await observeFor(entry,record);

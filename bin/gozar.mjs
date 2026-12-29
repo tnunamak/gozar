@@ -42,15 +42,17 @@ async function ask(question) {
   try { return (await prompt.question(question)).trim(); } finally { prompt.close(); }
 }
 
+async function requireHome(home) {
+  const { canonicalHome } = await import('../packages/gozar-node/service-state.mjs');
+  await canonicalHome(home, false).catch(error => {
+    if (error.code === 'ENOENT') throw Object.assign(new Error(`The Gozar folder does not exist: ${home}`), { code: 'route_not_found' });
+    throw error;
+  });
+}
+
 // Every session, attached address, service route and durable route in one home. Each entry is a fresh observation.
 async function inventory(home, routeId, explicitHome) {
-  if (explicitHome) {
-    const { canonicalHome } = await import('../packages/gozar-node/service-state.mjs');
-    await canonicalHome(home, false).catch(error => {
-      if (error.code === 'ENOENT') throw new Error(`The Gozar folder does not exist: ${home}`);
-      throw error;
-    });
-  }
+  if (explicitHome) await requireHome(home);
   const { statusRoutes } = await import('../packages/gozar-node/durable-route.mjs');
   const { routes: durableRoutes, stoppedRoutes } = await statusRoutes({ routeId, home });
   if (routeId !== undefined) return { schemaVersion: 1, attachedRoutes: [], durableRoutes, stoppedRoutes };
@@ -117,6 +119,7 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
   const home = resolve(options.home ?? defaultHome());
+  if (options.route && options.command !== 'status') await requireHome(home);
   if (options.command === 'stop' && options.route) {
     const { stopRoute } = await import('../packages/gozar-node/durable-route.mjs');
     const reply = await stopRoute({ routeId: options.route, home });
@@ -130,7 +133,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (options.json && !options.yes) throw new Error('Allowing a durable route with --json requires --yes.');
     const { allowRoute, durableConsentText, statusRoutes } = await import('../packages/gozar-node/durable-route.mjs');
     const known = (await statusRoutes({ routeId: options.route, home })).routes[0];
-    const consent = durableConsentText({ routeId: options.route, origin: known?.origin ?? null, owner: known?.owner ?? 'the app that owns it' });
+    const consent = durableConsentText({ home, routeId: options.route, origin: known?.origin ?? null, owner: known?.owner ?? 'the app that owns it' });
     if (!options.json) console.log(consent);
     if (!options.yes) {
       if (!process.stdin.isTTY) throw new Error('Allowing a durable route again requires approval. Review the text above and run again with --yes.');
@@ -142,7 +145,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (options.command === 'status') {
     // An unreadable home is reported inside the inventory, with a failing exit; it is never read as "no routes".
-    const reply = await inventory(home, options.route, options.home !== undefined).catch(error => ({ schemaVersion: 1, error: error.message }));
+    const reply = await inventory(home, options.route, options.home !== undefined || process.env.GOZAR_HOME !== undefined).catch(error => ({ schemaVersion: 1, error: error.message }));
     if (reply.error) process.exitCode = 1;
     else if (options.port) {
       reply.sessions = reply.sessions.filter(item => item.port === options.port);

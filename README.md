@@ -161,7 +161,7 @@ npx --package=@tnunamak/gozar@0.9.2 gozar status --port 3000
 npx --package=@tnunamak/gozar@0.9.2 gozar stop --port 3000
 ```
 
-If you used `expose --home DIR`, pass the same `--home DIR` to `status`, `stop` and `allow`. It takes precedence over `GOZAR_HOME`. The commands that `status` prints include that folder. If the folder does not exist, `status` reports an error. If there is no session on the requested port, even when the folder is missing, `stop` names the port and exits with code 3. With `--json`, it returns `route_not_found` in `error.code`.
+If you used `expose --home DIR`, pass the same `--home DIR` to `status`, `stop` and `allow`. It takes precedence over `GOZAR_HOME`. Suggested commands include that folder. If a folder selected by `--home` or `GOZAR_HOME` is missing, `status`, `stop --route` and `allow` report an error. If there is no session on the requested port, even when the folder is missing, `stop` names the port and exits with code 3. With `--json`, it returns `route_not_found` in `error.code`.
 
 `status` lists sessions, attached addresses (ngrok, Cloudflare), service routes and durable routes in the home. It keeps attached addresses in the list until closure is confirmed. `--port N` filters sessions and attached addresses by local port. `--route ID` selects a durable route.
 

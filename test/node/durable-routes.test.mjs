@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
+import { sessionRecipeEffects } from '../../packages/gozar-node/session-recipe.mjs';
 import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
 import { portHolders, reserveSession, statusRoutes } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
@@ -647,6 +648,10 @@ test('16. concurrent ensure, adopt and session for one listener or port with dis
   assert.equal((await w.run('ensure', { ...w.request, usage: { kind: 'durable', routeId: 'second' } })).error?.code, 'reserved');
   // A session for the same listener is refused before any detection runs: the session runtime's reservation names the holder.
   await assert.rejects(reserveSession({ home: w.home, port: w.app.address().port, providerResource: 'tailscale-https-port', providerPorts: [8443, 10000] }), { code: 'reserved' });
+  const session = sessionRecipeEffects({ directory: join(w.home, 'port-' + w.app.address().port), request: { target: w.target },
+    handle: { id: 'route:another-session' }, adapter: { operationalDefinition: { planVersion: 1, ownership: 'owned', recipes: { create: {} } } } });
+  await assert.rejects(session.executePlan({ readback: {} }), error =>
+    error.code === 'route_conflict' && error.nextAction.instructions.includes(`gozar status --home '${w.home}'`));
   await w.run('release', { routeId: 'coordinator' });
   // Concurrent: three valid contenders for one listener. A previous owner's rule on 10000 is
   // adoptable; the two ensures would create on 8443. Exactly one wins; the others are refused
@@ -682,6 +687,7 @@ test('17. removeService on a gozar-owned record is refused, and statusServices l
   await w.ensure();
   const reply = await w.run('removeService', { origin: w.origin });
   assert.match(reply.error.message, /releaseRoute/);
+  assert.ok(reply.error.message.includes(`gozar stop --route coordinator --home '${w.home}'`));
   assert.equal((await w.records()).length, 1);
   const listed = await w.run('statusServices', {});
   const durable = listed.result.routes.filter(route => route.ownership === 'gozar-owned');
@@ -903,7 +909,9 @@ test('23. after gozar stop --route ID, ensureRoute is refused with stopped_by_us
   await w.gozar('stop', '--route', 'coordinator');
   const before = w.writes().length;
   // Neither a plain ensure nor an ensure with a fresh approval but no reconsent clears the stop.
-  assert.equal((await w.run('ensure', w.request)).error.code, 'stopped_by_user');
+  const refusal = (await w.run('ensure', w.request)).error;
+  assert.equal(refusal.code, 'stopped_by_user');
+  assert.ok(refusal.message.includes(`gozar allow --route coordinator --home '${w.home}'`));
   const fresh = await w.mint();
   assert.equal((await w.run('ensure', { ...fresh.query, approval: fresh.approval })).error.code, 'stopped_by_user');
   // Reconsent without an approval is consent_required.
@@ -1034,7 +1042,9 @@ test('27. a user stop survives app release in every mode and a restart; it clear
   // consent_required, and neither spends the token. Both together adopt and clear the stop.
   const mint = await w.mint({ origin: w.origin }, { intent: 'adopt' });
   const handover = { from: 'example-app', generation: 1 };
-  assert.equal((await w.run('adopt', { ...mint.query, approval: mint.approval, handover })).error.code, 'stopped_by_user');
+  const refusal = (await w.run('adopt', { ...mint.query, approval: mint.approval, handover })).error;
+  assert.equal(refusal.code, 'stopped_by_user');
+  assert.ok(refusal.message.includes(`gozar allow --route coordinator --home '${w.home}'`));
   assert.equal((await w.run('adopt', { ...mint.query, reconsent: true, handover })).error.code, 'consent_required');
   assert.equal((await w.records()).length, 0);
   const listed = await w.gozar('status', '--json');
@@ -1113,6 +1123,7 @@ test('30. an unexpected service reply warns that traffic still goes to this port
   await close(w.app);
   const none = (await w.gozar('status', '--json')).json.durableRoutes[0];
   assert.equal(none.targetCheck, 'nothing listening');
+  assert.match(none.caution, /restarting.*check again/i);
   assert.equal(none.exposure, 'owner-run');
   assert.equal(none.forwards, `forwards to ${w.target} whether or not example-app is running`);
   const squatter = http.createServer((req, res) => res.end('squatter'));
@@ -1123,7 +1134,7 @@ test('30. an unexpected service reply warns that traffic still goes to this port
   assert.equal(json.targetCheck, "the app's answer could not be checked");
   assert.equal(json.nextAction, `gozar stop --route coordinator --home '${w.home}'`);
   assert.ok((await w.gozar('status', '--home', w.home)).stdout.includes(json.nextAction));
-  assert.match(json.warning, /may reach another program/);
+  assert.match(json.warning, /may reach another program.*restart.*check again/i);
   const text = (await w.gozar('status')).stdout;
   for (const field of ['owner-run', `forwards to ${w.target} whether or not example-app is running`, "the app's answer could not be checked", 'gozar stop --route coordinator'])
     assert.ok(text.includes(field), `${field} missing from:\n${text}`);
@@ -1137,7 +1148,7 @@ test('30b. an app that is only slow is not called another program, and nobody is
   w.app.on('request', (request, response) => setTimeout(() => answer(request, response), 3300));
   const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
   assert.equal(json.targetCheck, 'no answer in time');
-  assert.match(json.caution, /restarting.*may reach another program/);
+  assert.match(json.caution, /restarting.*check again.*may reach another program/i);
   assert.equal(json.warning, undefined);
   assert.equal(json.nextAction, undefined);
   assert.equal(json.state, 'usable');
@@ -1687,7 +1698,7 @@ test('ended outside: `gozar allow`, which the refusal names, opens the same addr
   w.edit(state => { state.config = {}; });
   const refused = await again(w);
   assert.equal(refused.error?.code, 'stopped_by_user');
-  assert.match(refused.error.message, /gozar allow --route coordinator/);
+  assert.ok(refused.error.message.includes(`gozar allow --route coordinator --home '${w.home}'`));
   await w.gozar('allow', '--route', 'coordinator', '--yes');
   assert.equal((await again(w)).result?.route.state, 'usable');
   assert.deepEqual(w.state.config, opened);

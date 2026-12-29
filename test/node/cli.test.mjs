@@ -146,7 +146,7 @@ test('allow in JSON mode requires explicit approval, even on a TTY', async t => 
   });
   assert.ifError(approved.error);
   assert.equal(approved.status, 0, approved.stderr);
-  assert.equal(typeof JSON.parse(approved.stdout).consent, 'string');
+  assert.ok(JSON.parse(approved.stdout).consent.includes(`gozar stop --route example --home '${directory}'`));
 });
 
 test('route-filtered status reports an unreadable home as an inventory error', () => {
@@ -178,6 +178,18 @@ for (const command of ['status', 'stop']) test(`${command} reports a missing hom
     assert.match(error, /folder.*does not exist/i);
     assert.ok(error.includes(home));
   }
+  assert.deepEqual(await readdir(directory), []);
+});
+
+for (const command of ['status', 'stop', 'allow']) test(`${command} rejects a missing selected folder without creating it`, async t => {
+  const { directory } = await fixture(t, {});
+  const home = join(directory, 'missing');
+  const args = command === 'status' ? [] : ['--route', 'example', '--home', home, '--yes'];
+  const result = spawnSync(process.execPath, [cli, command, ...args, '--json'], {
+    encoding: 'utf8', env: { ...process.env, GOZAR_HOME: home },
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /folder.*does not exist/i);
   assert.deepEqual(await readdir(directory), []);
 });
 
