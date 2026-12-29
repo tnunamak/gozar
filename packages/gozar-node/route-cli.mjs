@@ -7,6 +7,7 @@
 // Exit codes: 0 success; 2 requirements, setup or unsupported; 3 missing, stale or unknown approval, or no such route;
 // 1 everything else (operational, schema, usage).
 import { lstat, readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { finished } from 'node:stream';
 import { gozarError, instructionAction, normalizeError } from './error-normalizer.mjs';
 import { defaultHome } from './default-home.mjs';
@@ -230,7 +231,8 @@ const commandsRun = {
       if (attached) { stop(); stdin.pause(); }
     }
     if (view.handle.kind !== 'attached') { out(view); return 0; }
-    const ref = { home: request.home, handle: view.handle };
+    // A saved record must name the same folder from every working directory.
+    const ref = { home: resolve(request.home), handle: view.handle };
     if (ended) {
       let closed;
       try { closed = await closeHeldRoute(api, ref); }

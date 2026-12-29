@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
-import { cleanupReferenceRecord, retainedOperationView, retryRecordedReferenceCleanup, startingRoute } from '../../packages/gozar-node/route-operations.mjs';
+import { cleanupReferenceRecord, listRecordedRoutes, retainedOperationView, retryRecordedReferenceCleanup, startingRoute } from '../../packages/gozar-node/route-operations.mjs';
 import { releasedView } from '../../packages/gozar-node/route-view.mjs';
 import { canonicalDigest } from '../../packages/gozar-node/consent-token.mjs';
 import { statusRoutes } from '../../packages/gozar-node/durable-route.mjs';
@@ -253,6 +253,22 @@ test('listing sees cleanup confirmed during the final read of an unconfirmed rec
   }
 });
 
+test('a damaged control record of a closed address does not stop the list of routes', async t => {
+  const { home } = await fixture(t);
+  const deps = { registryId: 'fixture', adapters: [{ id: 'fixture' }] };
+  const session = { kind: 'session', id: 'port-9:fixture', generation: 1 };
+  for (const [dir, handle, extra] of [[join(home, 'port-9'), session, { handle: session, execution: 'generic-session-v1' }],
+    [join(home, 'attached', handleAt(1).id), handleAt(1), { id: handleAt(1).id }]]) {
+    await mkdir(dir, { mode: 0o700, recursive: true });
+    await write(join(dir, 'bootstrap.json'), { home, owner, adapterId: 'fixture', registryId: 'fixture', ...extra });
+    await write(join(dir, 'state.json'), { handle, phase: 'released', lastView: releasedView(startingRoute(handle, '127.0.0.1:9'), handle) });
+    await writeFile(join(dir, 'control.json'), '{', { mode: 0o600 });
+  }
+  const { routes } = await listRecordedRoutes({ home }, deps);
+  assert.deepEqual(routes.map(route => [route.handle.kind, route.state, route.cleanup.state]).sort(),
+    [['attached', 'released', 'confirmed'], ['session', 'released', 'confirmed']]);
+});
+
 test('status reads the record of a closed attached address once and lists it again when its release is undone', async t => {
   const { home } = await fixture(t), rows = [];
   for (let n = 0; n < 20; n++) {
@@ -261,7 +277,8 @@ test('status reads the record of a closed attached address once and lists it aga
     const live = startingRoute(handle, '127.0.0.1:9');
     await write(join(dir, 'bootstrap.json'), { home, id: handle.id, owner, adapterId: 'fixture' });
     await write(join(dir, 'control.json'), { pid: 19000000, startIdentity: 'gone' });
-    await write(join(dir, 'state.json'), { handle, phase: 'released', lastView: releasedView(live, handle) });
+    // A controller that closed its own address leaves the receipt of the removal in its last record.
+    await write(join(dir, 'state.json'), { handle, phase: 'released', lastView: releasedView(live, handle), resourceRemoval: n % 2 ? { handle } : null });
     rows.push({ handle, dir, live });
   }
   const link = home + '-link';

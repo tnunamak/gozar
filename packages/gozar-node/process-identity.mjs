@@ -58,5 +58,11 @@ export async function processIdentity(pid, deps = {}) {
   return null;
 }
 
+// Whether this process has ended. Signal zero answers for almost every ended process, without a `ps` on macOS.
+export async function processEnded(pid) {
+  try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') return true; }
+  return await processIdentity(pid) === null;
+}
+
 // A one-argument identity function bound to a fixed set of test seams.
 export const identityWith = deps => pid => processIdentity(pid, deps);
