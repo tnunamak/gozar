@@ -24,7 +24,7 @@ test('failed stream startup preserves the exact cleanup receipt if proof close f
   const open = t.mock.fn(async () => { throw startupError; });
   const close = t.mock.fn(async () => { throw new Error('synthetic proof-close failure'); });
   const root = new URL('../../', import.meta.url);
-  const mock = (relative, exports) => t.mock.module(new URL(relative, root), { exports });
+  const mock = (relative, namedExports) => t.mock.module(new URL(relative, root), { namedExports });
   mock('adapters/providers/_shared/sdk-lifecycle.mjs', { createListenerLifecycle: () => ({ open }) });
   mock('adapters/providers/_shared/listener-effects.mjs', { listenerSdk: async () => ({}) });
   mock('packages/gozar-node/adapter-runtime.mjs', {
