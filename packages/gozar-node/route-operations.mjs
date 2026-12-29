@@ -4,7 +4,7 @@ import {readdir,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {canonicalHome,trustedDirectory,privateDirectory,readRecord,withExclusiveLock} from './service-state.mjs';
 import {isProcessLockName} from './process-lock.mjs';
-import {processIdentity} from './process-identity.mjs';
+import {processEnded,processIdentity} from './process-identity.mjs';
 import {atomicWrite} from './journal.mjs';
 import {batches,historyRecords,inventoryReader} from './history-reader.mjs';
 import {canonicalDigest,peekConsentGrant} from './consent-token.mjs';
@@ -509,13 +509,21 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
    return history(fallback);
   }
  };
- // Signal zero only checks existence. Avoid a process lookup (ps on macOS)
- // for every dead controller. A reused PID cannot speak for this session.
- const sessionAlive=async root=>{
-  const control=optional(join(root,'control.json'));
-  if(!Number.isSafeInteger(control?.pid)||control.pid<1||!control.startIdentity)return false;
-  try{process.kill(control.pid,0);}catch(error){if(error.code==='ESRCH')return false;}
-  return await processIdentity(control.pid)===control.startIdentity;
+ // A reused PID cannot speak for this address. When its control record or its process
+ // can't be read, the controller is asked, and its silence leaves the saved record.
+ const controllerAlive=async root=>{
+  try{
+   const control=optional(join(root,'control.json'));
+   if(!Number.isSafeInteger(control?.pid)||control.pid<1||!control.startIdentity)return false;
+   return !await processEnded(control.pid)&&await processIdentity(control.pid)===control.startIdentity;
+  }catch{return true;}
+ };
+ // A saved release stands unless a controller is left that could still take it back.
+ const cached=async(root,bootstrap,handle,record)=>{
+  if(record.resourceRemoval)return referenceCleanupDebt(record.lastView);
+  const released=record.phase==='released'||record.lastView.cleanup?.state==='confirmed';
+  if(released&&(!boundContext(bootstrap)||!await controllerAlive(root)))return record.lastView;
+  return observe(root,bootstrap,handle,record.lastView,released?record:undefined);
  };
  await lifecycle(false);
  for await(const entry of batches(await names(join(home,'attached')))){
@@ -526,9 +534,7 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
   if(!record?.lastView?.handle||!sameHandle(record.handle,handle)||!sameHandle(record.lastView.handle,handle)||
      bootstrap.id!==entry.name||bootstrap.home!==home||typeof bootstrap.owner!=='string')
    throw gozarError('provider_unavailable','The attached recovery binding is unreadable');
-  const view=record.resourceRemoval?referenceCleanupDebt(record.lastView):
-   record.phase==='released'||record.lastView.cleanup?.state==='confirmed'?record.lastView:
-   await observe(root,bootstrap,handle,record.lastView);
+  const view=await cached(root,bootstrap,handle,record);
   put({...view,operationId:bootstrap.operationId??view.operationId??null},record.resourceRemoval?30:view.cleanup?.state==='confirmed'?40:10);
  }
  for(const entry of await names(join(home,'routes'))){
@@ -557,10 +563,7 @@ export async function listRecordedRoutes({home,owner}={},deps={},retained){
    if(handle?.kind!=='session'||typeof handle.id!=='string'||!handle.id.startsWith(entry.name+':')||handle.generation!==1||
       bootstrap.home!==home||!record?.lastView||!sameHandle(record.handle,handle)||!sameHandle(record.lastView.handle,handle))
     throw gozarError('provider_unavailable','The generic session recovery binding is unreadable');
-   const released=record.phase==='released'||record.lastView.cleanup?.state==='confirmed';
-   const view=record.resourceRemoval?referenceCleanupDebt(record.lastView):
-    released&&(!boundContext(bootstrap)||!await sessionAlive(root))?record.lastView:
-    await observe(root,bootstrap,handle,record.lastView,released?record:undefined);
+   const view=await cached(root,bootstrap,handle,record);
    put({...view,operationId:bootstrap.operationId??view.operationId??null},record.resourceRemoval?30:view.cleanup?.state==='confirmed'?40:10);
    continue;
   }

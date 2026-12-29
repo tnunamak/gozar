@@ -5,7 +5,7 @@ import { readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonicalHome, readRecord } from './service-state.mjs';
 import { historyRecords, inventoryReader } from './history-reader.mjs';
-import { processIdentity } from './process-identity.mjs';
+import { processEnded } from './process-identity.mjs';
 import { releasedView } from './route-view.mjs';
 import { sessionTargetCheck } from './target-check.mjs';
 import { gozarError } from './error-normalizer.mjs';
@@ -28,10 +28,11 @@ async function endedView(read, home, directory, bootstrap, handle) {
   try { control = read(join(directory, 'control.json')); }
   catch (error) { if (error.code !== 'ENOENT') return; }
   if (control !== undefined && (!Number.isSafeInteger(control?.pid) || !control.startIdentity ||
-      await processIdentity(control.pid) !== null)) return;
+      control.pid < 1 || !await processEnded(control.pid))) return;
   const state = read(join(directory, 'state.json'));
   const matches = saved => saved?.kind === handle.kind && saved.id === handle.id && saved.generation === handle.generation;
-  if (state?.phase === 'released' && !state.resourceRemoval && state.lastView?.cleanup?.state === 'confirmed' &&
+  // The receipt of a finished removal stays in the record: only an unconfirmed cleanup still owes something.
+  if (state?.phase === 'released' && state.lastView?.cleanup?.state === 'confirmed' &&
       matches(state.handle) && matches(state.lastView.handle)) return releasedView(state.lastView, handle);
 }
 

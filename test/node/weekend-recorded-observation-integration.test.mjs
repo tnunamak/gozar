@@ -242,3 +242,23 @@ test('native cached enumeration uses declared registry facts and withdraws on co
   assert.equal(terminal.state,'released');assert.equal(terminal.published,null);
  });
 });
+
+test('a stale saved release of an attached address does not hide its live controller from the list',async()=>{
+ await fixture(async f=>{
+  const id='observation-'+randomUUID();
+  const registry=await fakeRegistry({id,dir:join(f.home,'registry'),kinds:['attached','session'],reach:'this-device',transport:'tcp',proofProtocol:'echo'});
+  f.setRegistry(registry);
+  const api=createGozar({manifest:registry.manifest,root:registry.root});f.setApi(api);
+  const q={...request(f.home,f.target,'generic-owner',id,'this-device','tcp'),usage:{kind:'attached'}};
+  const candidate=(await api.catalogRoutes(q)).candidates.find(row=>row.providerId===id);
+  const route=await f.expose({...q,wait:'verified',approval:approval(candidate)});
+  assert.equal(route.handle.kind,'attached');
+  const path=join(f.home,'attached',route.handle.id,'state.json'),saved=await readFile(path);
+  try{
+   await writeFile(path,JSON.stringify({...JSON.parse(saved),phase:'released',lastView:releasedView(route,route.handle)}));
+   const listed=(await api.listRoutes({home:f.home,owner:q.owner})).routes;
+   assert.equal(listed.length,1);
+   assert.deepEqual([listed[0].handle,listed[0].state,listed[0].cleanup.state],[route.handle,'usable','none']);
+  }finally{await writeFile(path,saved);}
+ });
+});
