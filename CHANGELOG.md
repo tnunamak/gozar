@@ -4,6 +4,7 @@
 
 - **`gozar status` lists attached addresses (ngrok, Cloudflare).** Before, it left them out without a word, so everything it listed could be closed while an address was still open.
 - When an app restarts or replies with an error, `gozar status` says it could not check the reply. If the port closed during the check, it says nothing is listening.
+- If you request the same private address twice, closing it again now confirms the earlier removal.
 
 ## 0.9.2
 

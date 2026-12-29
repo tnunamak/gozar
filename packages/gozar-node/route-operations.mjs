@@ -188,7 +188,13 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
    if(delayed.expired)return atDeadline();
   }
  }
- try{const view={...await run(record.view.handle),operationId:request.operationId};record.view=view;record.phase='allocated';return await persist(record);}
+ try{
+  const view=await run(record.view.handle);
+  // ensure may have returned an existing durable rule. Its own operation receives the close receipt.
+  if(view.handle?.kind==='durable' && view.operationId && view.operationId!==request.operationId)
+   record.durableOperationId=view.operationId;
+  record.view={...view,operationId:request.operationId};record.phase='allocated';return await persist(record);
+ }
  catch(error){
   record.phase='recovery';let recovered=error.route;
   if(!recovered)try{recovered=await status({home,handle:record.view.handle});}catch(statusError){
@@ -399,10 +405,15 @@ export async function retainedOperationView({home,handle,owner}={}){
   matches.push(record);
  }
  if(!matches.length)return null;
- // A nonterminal sibling is not erased by a terminal snapshot of another operation.
- const debt=matches.find(record=>record.phase!=='terminal'||record.view.state!=='released'||record.view.cleanup?.state!=='confirmed');
+ // A handle can be reused. Only an explicit link from a successful ensure to the exact
+ // operation that owned this rule lets two requests share a confirmed removal.
+ const terminal=record=>record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed';
+ const receipts=matches.filter(terminal);
+ const debt=matches.find(record=>!terminal(record)&&!(
+  handle.kind==='durable'&&record.phase==='allocated'&&record.view.cleanup?.state==='none'&&
+  receipts.some(receipt=>receipt.owner===record.owner&&receipt.operationId===record.durableOperationId)));
  if(debt)return recoveryHistory(structuredClone(debt.view),'Retained operation has no confirmed provider absence; retry cleanup with the original provider available.');
- return structuredClone(matches[0].view);
+ return structuredClone(receipts[0].view);
 }
 
 /**
