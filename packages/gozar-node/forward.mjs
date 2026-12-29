@@ -1098,7 +1098,7 @@ export class ManagedRun {
   }
 
   /** Settle one reserved setup operation by its exact reference: terminal already, or cancelled and read back. */
-  async settleSetup({ operationId, provider }) {
+  async settleSetup({ operationId, provider }, { reportFault = false } = {}) {
     const reference = { home: this.home, owner: this.owner, providerId: provider, operationId };
     try {
       let view;
@@ -1110,7 +1110,11 @@ export class ManagedRun {
       }
       if (!SETUP_DONE.has(view?.state)) { this.checkAbandoned(); view = await this.api.cancelSetupOperation(reference); }
       return SETUP_DONE.has(view?.state) ? 'settled' : 'unconfirmed';
-    } catch (error) { return canPass(normalizeError(error)) ? 'unconfirmed' : 'refused'; }
+    } catch (error) {
+      const fault = normalizeError(error);
+      if (reportFault) throw fault;
+      return canPass(fault) ? 'unconfirmed' : 'refused';
+    }
   }
 
   /**
@@ -1155,7 +1159,7 @@ export class ManagedRun {
   async releaseSetup({ retry = false } = {}) {
     const record = await this.readRecord();
     if (!record?.run.setup || STOPPING.has(record.run.phase)) return;
-    const setup = await this.settleSetup(record.run.setup);
+    const setup = await this.settleSetup(record.run.setup, { reportFault: retry && this.managed && !this.resumes });
     if (setup !== 'settled') {
       if (retry && !(this.resumes && setup === 'refused')) throw gozarError('provider_unavailable', 'A setup operation of this run is still unconfirmed');
       throw await this.persistDebt('A setup operation of this run is still unconfirmed');
@@ -2693,7 +2697,7 @@ export class ManagedRun {
             this.waitWords = personWords(normalized, attempt);
             this.touch();
             // A failed attempt settles its own setup operation before the next one, which asks again when this fails.
-            try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed || owed.code === 'cleanup_debt') throw owed; }
+            try { await this.releaseSetup({ retry: this.managed }); } catch (owed) { if (!this.managed || (this.resumes && owed.code === 'cleanup_debt')) throw owed; }
             await this.nap(this.backoff(Math.min(attempt, 30)));
           }
         }

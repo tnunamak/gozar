@@ -3136,3 +3136,14 @@ test(`only definite name server answers count against the address: ${reason}`, a
   const verdict = await f.run.observeView(view, 'snapshot');
   assert.equal(verdict, ['DNS_NO_ADDRESS', 'DNS_PRIVATE_ADDRESS'].includes(reason) ? 'ok' : 'no-network');
 });
+
+test('a running address reports the refusal that blocks setup cleanup', async () => {
+  const record = inertRecord();
+  record.run.setup = { provider: 'fixture', operationId: 'left-over' };
+  const f = inertManagedRun({ record, api: { readSetupOperation: fails('ambiguous_route') } });
+  f.run.rebuilding = true;
+  await rejects(f.run.releaseSetup({ retry: true }), 'ambiguous_route');
+  assert.deepEqual(f.record().run.setup, record.run.setup);
+  f.run.resumes = true;
+  await rejects(f.run.releaseSetup({ retry: true }), 'cleanup_debt');
+});
