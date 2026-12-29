@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `gozar status`, `route-status`, `routes` and `close` stay quick on a computer that has opened and closed thousands of addresses.
+- `gozar expose` for an attached address ends with an error if its input closes before the address is ready. If its cleanup fails, it prints the command that closes the address, with the folder that it was opened in.
 - With one current version and an intact home, retrying a durable close cannot remove an address opened later under the same name. Gozar saves the removal before it forgets the route, even without an operation ID. Retrying after an interruption can finish the close. A completed user stop also counts. If a matching rule comes back after a pause, Gozar leaves it in place and reports that the address is still open.
 - `gozar status`, `stop` and `allow` accept `--home DIR`. Commands printed by `status` keep that folder. A missing folder is reported. If there is no session to stop, Gozar names the port, exits 3 and returns `route_not_found` with `--json`.
 - `gozar status` lists attached addresses until closure is confirmed. If their controller is gone, check and disable any remaining address with the provider.
