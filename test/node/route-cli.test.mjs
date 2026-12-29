@@ -305,7 +305,7 @@ test('expose ends by itself when the route is closed elsewhere', async t => {
   assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the held route is not closed a second time');
 });
 
-async function spawnAttached(t, input, flags) {
+async function spawnAttached(t, input, flags, damageCleanup = false) {
   const w = await fakeRegistry(world, t);
   const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
   const queryFile = await privateFile(join(w.root, 'query.json'), w.attached());
@@ -315,7 +315,23 @@ async function spawnAttached(t, input, flags) {
     import { createRouteApi } from ${module('route-api.mjs')};
     import { routeMain } from ${module('route-cli.mjs')};
     const { manifest, root, controllerModule } = JSON.parse(process.env.GOZAR_TEST_REGISTRY);
-    process.exitCode = await routeMain(process.argv.slice(1), { api: createRouteApi({ manifest, root, expose: { controllerModule } }) });`,
+    const api = createRouteApi({ manifest, root, expose: { controllerModule } });
+    if (${damageCleanup}) {
+      const { mkdir, writeFile } = await import('node:fs/promises');
+      const { once } = await import('node:events');
+      const open = api.expose;
+      api.expose = async request => {
+        const view = await open(request);
+        const dir = request.home + '/reference-cleanup';
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeFile(dir + '/damaged', 'bad', { mode: 0o600 });
+        const closed = once(process.stdin, 'close');
+        process.stdin.destroy();
+        await closed;
+        return view;
+      };
+    }
+    process.exitCode = await routeMain(process.argv.slice(1), { api });`,
   'expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', ...flags], { env: w.env, stdio: [input, 'pipe', 'pipe'] });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
   return { w, api, child };
@@ -343,6 +359,38 @@ for (const flags of [[], ['--json']]) {
   });
 }
 
+for (const flags of [[], ['--json']]) {
+  test(`attached startup with damaged cleanup tries removal, reports the handle and exits (${flags[0] ?? 'text'})`, async t => {
+    const { w, api, child } = await spawnAttached(t, 'pipe', flags, true);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 8000);
+    const code = await new Promise(resolve => child.once('close', resolve));
+    clearTimeout(timer);
+    const id = (await readdir(join(w.home, 'attached'))).find(name => name.startsWith('att_'));
+    const handle = { kind: 'attached', id, generation: 1 };
+    try {
+      assert.deepEqual(await w.writesSeen(), ['create', 'remove']);
+      assert.equal(code, 1, stderr);
+      if (flags.length) {
+        const body = envelope({ stdout });
+        assertShape('GozarError', body);
+        assert.equal(body.error.code, 'cleanup_debt');
+        assert.deepEqual(body.route.handle, handle);
+        assert.equal(body.route.published, null);
+      } else {
+        assert.equal(stdout, '');
+        assert.ok(stderr.includes(JSON.stringify(handle)), stderr);
+        assert.match(stderr, /gozar close/);
+      }
+    } finally {
+      await rm(join(w.home, 'reference-cleanup', 'damaged'), { force: true });
+      await api.closeRoute({ home: w.home, handle, mode: 'remove' });
+    }
+  });
+}
+
 for (const state of ['confirmed', 'unconfirmed']) {
   test(`attached expose never advertises a route if stdin ends during startup (cleanup ${state})`, async t => {
     const w = await fakeRegistry(world, t);
@@ -366,7 +414,7 @@ for (const state of ['confirmed', 'unconfirmed']) {
     assert.equal(code, 1);
     const body = envelope({ stdout });
     assert.equal(body.error.code, state === 'confirmed' ? 'invalid_input' : 'cleanup_debt');
-    if (state === 'unconfirmed') assert.deepEqual(body.route.handle, handle);
+    assert.deepEqual(body.route.handle, handle);
     assert.deepEqual(closes, [{ home: w.home, handle, mode: 'remove' }]);
   });
 }

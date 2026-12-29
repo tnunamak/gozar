@@ -8,7 +8,7 @@
 // 1 everything else (operational, schema, usage).
 import { lstat, readFile } from 'node:fs/promises';
 import { finished } from 'node:stream';
-import { gozarError, normalizeError } from './error-normalizer.mjs';
+import { gozarError, instructionAction, normalizeError } from './error-normalizer.mjs';
 import { defaultHome } from './default-home.mjs';
 import { promptInputRequirement } from './input-requirements.mjs';
 import { sleep } from './route-watch.mjs';
@@ -133,6 +133,25 @@ function untilHeldEnds(stdin, api, ref) {
   });
 }
 
+// A failed journal check can prevent closeRoute from reaching the controller.
+// Ask the exact controller we opened to remove its resource anyway. Only the
+// full close can confirm cleanup, and this command must stop holding the lease.
+async function closeHeldRoute(api, ref) {
+  let closed, failure;
+  try {
+    closed = await api.closeRoute({ ...ref, mode: 'remove' });
+    if (closed.cleanup.state === 'confirmed') return closed;
+  } catch (error) { failure = error; }
+  const { closeAttachedRoute, freeRouteHost } = await import('./attached-route.mjs');
+  try {
+    if (failure) await closeAttachedRoute(ref).catch(() => {});
+  } finally {
+    await freeRouteHost(ref).catch(() => {});
+  }
+  if (failure) throw failure;
+  throw gozarError('cleanup_debt', 'Route cleanup is unconfirmed.', closed.cleanup.nextAction);
+}
+
 const commandsRun = {
   async routes({options,api,out}){out(await api.listRoutes({home:options.home??defaultHome(),...(options.owner?{owner:options.owner}:{})}));return 0;},
   async 'route-status'({options,api,out}){out(await api.routeStatus(await readRef(options)));return 0;},
@@ -210,31 +229,36 @@ const commandsRun = {
     } finally {
       if (attached) { stop(); stdin.pause(); }
     }
-    if (ended && view.handle.kind === 'attached') {
-      const closed = await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' });
-      if (closed.cleanup.state !== 'confirmed') {
-        const error = gozarError('cleanup_debt', 'Stdin closed during startup. Route cleanup is unconfirmed.', closed.cleanup.nextAction);
-        error.route = closed;
+    if (view.handle.kind !== 'attached') { out(view); return 0; }
+    const ref = { home: request.home, handle: view.handle };
+    if (ended) {
+      let closed;
+      try { closed = await closeHeldRoute(api, ref); }
+      catch (cause) {
+        const { recoveryHistory } = await import('./route-view.mjs');
+        const message = 'Stdin closed during startup. Route cleanup is unconfirmed.';
+        const retry = instructionAction('retry-close', 'Retry route cleanup',
+          `Save this handle in FILE and run gozar close --handle-file FILE in the same home.\n${JSON.stringify(view.handle)}`);
+        const error = gozarError('cleanup_debt', message, retry, cause);
+        error.route = recoveryHistory(view, message);
         throw error;
       }
-      throw noHolder();
+      const error = noHolder();
+      error.route = closed;
+      if (!options.json) err(`Closed route ${JSON.stringify(view.handle)}`);
+      throw error;
     }
     out(view);
-    if (view.handle.kind !== 'attached') return 0;
-    // An attached route lives only while this process does: closing stdin (or a signal) ends it.
     err('The route is held by this process. Close stdin to end it.');
-    const ref = { home: request.home, handle: view.handle };
     const ending = await untilHeldEnds(stdin, api, ref);
     try {
-      // Also after an outside close: closing an ended route removes nothing again, but it confirms the cleanup and frees what this process holds.
-      const closed = await api.closeRoute({ ...ref, mode: 'remove' });
-      if (closed.cleanup.state !== 'confirmed') {
-        err('Route cleanup is unconfirmed. Check the route before trying again.');
-        return 1;
-      }
+      await closeHeldRoute(api, ref);
       if (ending === 'released') err('The route has ended.');
+    } catch (error) {
+      const normalized = normalizeError(error);
+      err(normalized.code === 'cleanup_debt' ? 'Route cleanup is unconfirmed. Check the route before trying again.' : `Closing the route failed: ${normalized.code}`);
+      return exitCodeFor(normalized.code);
     }
-    catch (error) { const normalized = normalizeError(error); err(`Closing the route failed: ${normalized.code}`); return exitCodeFor(normalized.code); }
     return 0;
   },
 
