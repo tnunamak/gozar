@@ -1109,6 +1109,15 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   return complete(true);
 }
 
+// Whether a rule equal to the recorded one can be seen now. A provider that is gone or gives no answer shows none.
+async function equalRuleStands(record, adapters, ctx) {
+  const facet = adapters.find(item => item.id === record.adapterId)?.durable, pin = record.receipt ?? record.intent;
+  const observed = facet && pin && await facet.observe(ctx).catch(() => null);
+  if (!observed || await elsewhere(record, facet, ctx, observed)) return false;
+  const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
+  return current !== null && sameEntry(facet, current, pin.rule);
+}
+
 // Withdraw the provider rule while retaining the origin, consent and slot reservation.
 export async function suspendRoute({ routeId, home = defaultHome(), expectedGeneration }, deps) {
   routeId = routeIdValue(routeId);
@@ -1168,11 +1177,15 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
       const last = await retired(dir, routeId);
       if (mode === 'remove' && confirmedGeneration(last) === expectedGeneration && (!record || last.owner === record.owner)) {
         if (owner !== undefined && owner !== last.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
-        if (record) {
-          await unlinkRecord(dir, routeId);
-          if (await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
+        // Our rule is gone for certain. While the record is here, look whether somebody put an equal one back: the removal below then says so.
+        if (record && await equalRuleStands(record, await adaptersOf(deps), durableContext(home, record.owner))) record.ruleAlreadyGone = true;
+        else {
+          if (record) {
+            await unlinkRecord(dir, routeId);
+            if (await stopReason(dir, routeId) === 'ended-outside') await clearStop(dir, routeId);
+          }
+          return { schemaVersion: 1, routeId, removed: !!record, providerRemoved: false, cleanupDebt: null };
         }
-        return { schemaVersion: 1, routeId, removed: !!record, providerRemoved: false, cleanupDebt: null };
       }
       if (!record)
         throw refuse('route_not_found', 'No retained ownership record exists for this route handle');

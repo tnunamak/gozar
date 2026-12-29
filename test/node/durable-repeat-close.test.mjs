@@ -162,6 +162,27 @@ test('an exact saved confirmation finishes unlinking even after the adapter disa
   assert.equal(daemon.writes(), 2);
 });
 
+test('a saved confirmation does not hide an equal rule that somebody put back', async t => {
+  const { home, ensure, close, daemon } = await shared(t);
+  const handle = await ensure();
+  const { record } = await paths(home);
+  const before = JSON.parse(await readFile(record));
+  const standing = structuredClone(daemon.config);
+  await close(handle);
+  // Crash between syncing the confirmation and unlinking the releasing record, then the rule comes back from outside.
+  await writeFile(record, JSON.stringify({ ...before, state: 'releasing' }), { mode: 0o600 });
+  daemon.config = structuredClone(standing);
+  for (let n = 0; n < 2; n++) {
+    const view = await close(handle);
+    assert.equal(view.cleanup.state, 'unconfirmed');
+    assert.match(view.cleanup.message, /rule.*still|still.*rule/i);
+    assert.deepEqual(daemon.config, standing);
+  }
+  daemon.config = {};
+  assert.equal((await close(handle)).cleanup.state, 'confirmed');
+  await assert.rejects(readFile(record), { code: 'ENOENT' });
+});
+
 test('closing a refused request confirms that nothing was opened', async t => {
   const { gozar, request, close, daemon } = await shared(t);
   for (const operationId of ['refused', 'refused-again']) {
