@@ -305,8 +305,7 @@ test('expose ends by itself when the route is closed elsewhere', async t => {
   assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the held route is not closed a second time');
 });
 
-// The process itself must end, not only the command in it: what it held for the route would keep it alive. Its input stays open.
-test('the process that holds a route ends after the route was closed elsewhere', async t => {
+async function spawnAttached(t, input, flags) {
   const w = await fakeRegistry(world, t);
   const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
   const queryFile = await privateFile(join(w.root, 'query.json'), w.attached());
@@ -317,8 +316,64 @@ test('the process that holds a route ends after the route was closed elsewhere',
     import { routeMain } from ${module('route-cli.mjs')};
     const { manifest, root, controllerModule } = JSON.parse(process.env.GOZAR_TEST_REGISTRY);
     process.exitCode = await routeMain(process.argv.slice(1), { api: createRouteApi({ manifest, root, expose: { controllerModule } }) });`,
-  'expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', '--json'], { env: w.env, stdio: ['pipe', 'pipe', 'pipe'] });
+  'expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', ...flags], { env: w.env, stdio: [input, 'pipe', 'pipe'] });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  return { w, api, child };
+}
+
+for (const flags of [[], ['--json']]) {
+  test(`attached expose with closed stdin refuses to publish an address (${flags[0] ?? 'text'})`, async t => {
+    // 'ignore' connects the child to /dev/null, as in a scheduled command.
+    const { w, child } = await spawnAttached(t, 'ignore', flags);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const code = await heldCode(new Promise(resolve => child.once('close', resolve)));
+    assert.equal(code, 1, stderr);
+    if (flags.length) {
+      const body = envelope({ stdout });
+      assertShape('GozarError', body);
+      assert.equal(body.error.code, 'invalid_input');
+      assert.match(body.error.message, /keep stdin open/i);
+    } else {
+      assert.equal(stdout, '');
+      assert.match(stderr, /keep stdin open/i);
+    }
+    assert.deepEqual(await w.writesSeen(), []);
+  });
+}
+
+for (const state of ['confirmed', 'unconfirmed']) {
+  test(`attached expose never advertises a route if stdin ends during startup (cleanup ${state})`, async t => {
+    const w = await fakeRegistry(world, t);
+    const query = await privateFile(join(w.root, 'query.json'), w.attached());
+    const approval = await privateFile(join(w.root, 'approval.json'), { kind: 'route' });
+    const stdin = new PassThrough();
+    const handle = { kind: 'attached', id: 'fixture', generation: 1 };
+    const closes = [];
+    const api = {
+      expose: async () => {
+        stdin.end();
+        await new Promise(resolve => setImmediate(resolve));
+        return { handle };
+      },
+      closeRoute: async request => { closes.push(request); return { handle, cleanup: { state } }; },
+    };
+    let stdout = '';
+    const code = await heldCode(routeMain(['expose', '--query-file', query, '--approval-file', approval, '--json'], {
+      api, stdin, stdout: { write: line => { stdout += line; } }, stderr: { write() {} },
+    }));
+    assert.equal(code, 1);
+    const body = envelope({ stdout });
+    assert.equal(body.error.code, state === 'confirmed' ? 'invalid_input' : 'cleanup_debt');
+    if (state === 'unconfirmed') assert.deepEqual(body.route.handle, handle);
+    assert.deepEqual(closes, [{ home: w.home, handle, mode: 'remove' }]);
+  });
+}
+
+// The process itself must end, not only the command in it: what it held for the route would keep it alive. Its input stays open.
+test('the process that holds a route ends after the route was closed elsewhere', async t => {
+  const { w, api, child } = await spawnAttached(t, 'pipe', ['--json']);
   let errors = ''; child.stderr.on('data', chunk => { errors += chunk; });
   const ended = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
   const envelope = await new Promise((resolve, reject) => {

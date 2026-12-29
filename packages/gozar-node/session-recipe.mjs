@@ -105,8 +105,9 @@ export async function sessionStartFailure(snapshot, { home, adapterId, loadDefin
     return gozarError('route_conflict', `No port is free for this route (${list}): ${named.join('; ')}. Existing listeners were left untouched.`,
       instructionAction('free-route-port', `Free port ${first.port}`, `${how}, then start this route again.`));
   }
+  const choices = new Intl.ListFormat('en', { type: 'disjunction' }).format(ports.map(String));
   return gozarError('requirements_unsatisfied', `No port is free for this route: ${list} are all in use by other listeners. They were left untouched.`,
-    instructionAction('free-route-port', `Free one of ports ${list}`, `Stop whatever listens on port ${ports[0]} or ${ports[1] ?? ports[0]}, then start this route again.`));
+    instructionAction('free-route-port', `Free one of ports ${list}`, `Stop whatever listens on port ${choices}, then start this route again.`));
 }
 
 /**

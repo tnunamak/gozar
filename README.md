@@ -141,7 +141,7 @@ npx --package=@tnunamak/gozar@0.9.2 gozar --help
 For a project or an embedded integration:
 
 ```sh
-npm install @tnunamak/gozar@^0.7.0
+npm install @tnunamak/gozar@0.9.2
 ```
 
 The ngrok SDK is optional. To use the ngrok HTTPS edge, install it in your app with `npm install @ngrok/ngrok@1.7.0`; without it, Gozar reports the ngrok candidate as needing setup.
@@ -332,7 +332,7 @@ The same requests run from the command line. Each command reads its request from
 | `gozar catalog --query-file FILE [--route NAME] --json` | Lists candidates for the query. |
 | `gozar ensure --query-file FILE [--approval-file FILE] [--reconsent] --json` | Creates or confirms a durable route. |
 | `gozar adopt --query-file FILE --approval-file FILE --handover-file FILE --json` | Takes over an existing rule and removes it when the route is released or stopped. |
-| `gozar expose --query-file FILE --approval-file FILE [--wait verified] --json` | Opens a session or attached route. `--wait verified`, the default, returns once the route is verified; `--wait allocated` returns as soon as the provider has allocated the address. For an attached route this process holds it; close stdin to end it. |
+| `gozar expose --query-file FILE --approval-file FILE [--wait verified] --json` | Opens a session or attached route. `--wait verified`, the default, returns once the route is verified; `--wait allocated` returns as soon as the provider has allocated the address. For an attached route, keep stdin open until you want to end the route. If stdin closes before the address is ready, the command exits with an error. |
 | `gozar setup ACTION_ID --query-file FILE --provider-id ID --approval-file FILE [--secret-file FILE \| --value VALUE \| --prompt] --json` | Runs one current scoped setup action. Secret files stay private; prompts follow input descriptors. |
 | `gozar preference show [--profile-home DIR] --json` | Reads the user's provider order and its revision. |
 | `gozar preference set --expected-revision N [--prefer REF ...] [--profile-home DIR] --json` | Replaces the provider order. N is the revision `show` returned. |
@@ -344,6 +344,23 @@ The same requests run from the command line. Each command reads its request from
 | `gozar close --handle-file FILE --json` | Withdraws and retries cleanup for that handle. |
 | `gozar review-consent --handle-file FILE --json` | Returns the current runtime consent snapshot. |
 | `gozar approve-consent --handle-file FILE --approval-file FILE --json` | Redeems that review and safely reproves the same generation. |
+
+For `gozar expose`, run `gozar catalog --query-file query.json --json` first.
+Review the chosen candidate’s disclosure. If you approve it, create a private
+`approval.json` (run `chmod 600 approval.json` before filling it in). Replace
+the placeholders with values from that same candidate.
+
+```json
+{
+  "kind": "route",
+  "candidateToken": "<candidateToken>",
+  "disclosureRevision": "<disclosure.revision>",
+  "consentFactsDigest": "<consentFactsDigest>"
+}
+```
+
+Run `gozar expose --query-file query.json --approval-file approval.json --json`.
+The token works once and expires after 10 minutes. Keep it out of logs.
 
 `setup` applies a single current action. If the offered action carries a `step`, follow [the setup operation CLI](docs/design/provider-setup.md#cli-and-acceptance) instead.
 
@@ -368,7 +385,7 @@ For the 0.7 release line, depend on `^0.7.0`. Within one 0.N line, Gozar keeps t
 Install into your Node.js 22.13+ project:
 
 ```sh
-npm install @tnunamak/gozar@^0.7.0
+npm install @tnunamak/gozar@0.9.2
 ```
 
 For a new embedding, use `createGozar({secretBackend?,hostCapabilities?,identity?})`.

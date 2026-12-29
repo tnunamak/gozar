@@ -7,6 +7,7 @@
 // Exit codes: 0 success; 2 requirements, setup or unsupported; 3 missing, stale or unknown approval, or no such route;
 // 1 everything else (operational, schema, usage).
 import { lstat, readFile } from 'node:fs/promises';
+import { finished } from 'node:stream';
 import { gozarError, normalizeError } from './error-normalizer.mjs';
 import { defaultHome } from './default-home.mjs';
 import { promptInputRequirement } from './input-requirements.mjs';
@@ -193,9 +194,31 @@ const commandsRun = {
     const wait = options.wait ?? 'verified';
     if (!['allocated', 'verified'].includes(wait)) throw gozarError('invalid_input', '--wait must be allocated or verified');
     const request = await readQuery(options);
-    const approval = await readApproval(options, { needed: true });
-    err('Opening the route');
-    const view = await api.expose({ ...request, approval, wait });
+    // Start reading before the approval file so an empty pipe or /dev/null can report EOF
+    // before we spend the token. An open pipe need never send a byte to hold the route.
+    const attached = request.usage?.kind === 'attached';
+    const noHolder = () => gozarError('invalid_input', 'Stdin closed before the attached route was ready. Keep stdin open while you use the route.');
+    let ended = false;
+    const stop = attached && finished(stdin, { writable: false }, () => { ended = true; });
+    let view;
+    try {
+      if (attached) stdin.resume();
+      const approval = await readApproval(options, { needed: true });
+      if (ended) throw noHolder();
+      err('Opening the route');
+      view = await api.expose({ ...request, approval, wait });
+    } finally {
+      if (attached) { stop(); stdin.pause(); }
+    }
+    if (ended && view.handle.kind === 'attached') {
+      const closed = await api.closeRoute({ home: request.home, handle: view.handle, mode: 'remove' });
+      if (closed.cleanup.state !== 'confirmed') {
+        const error = gozarError('cleanup_debt', 'Stdin closed during startup. Route cleanup is unconfirmed.', closed.cleanup.nextAction);
+        error.route = closed;
+        throw error;
+      }
+      throw noHolder();
+    }
     out(view);
     if (view.handle.kind !== 'attached') return 0;
     // An attached route lives only while this process does: closing stdin (or a signal) ends it.
