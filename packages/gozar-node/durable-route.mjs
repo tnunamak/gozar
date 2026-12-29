@@ -1109,15 +1109,6 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
   return complete(true);
 }
 
-// Whether a rule equal to the recorded one can be seen now. A provider that is gone or gives no answer shows none.
-async function equalRuleStands(record, adapters, ctx) {
-  const facet = adapters.find(item => item.id === record.adapterId)?.durable, pin = record.receipt ?? record.intent;
-  const observed = facet && pin && await facet.observe(ctx).catch(() => null);
-  if (!observed || await elsewhere(record, facet, ctx, observed)) return false;
-  const current = ownAt(facet, observed.snapshot, pin.port, pin.dnsName);
-  return current !== null && sameEntry(facet, current, pin.rule);
-}
-
 // Withdraw the provider rule while retaining the origin, consent and slot reservation.
 export async function suspendRoute({ routeId, home = defaultHome(), expectedGeneration }, deps) {
   routeId = routeIdValue(routeId);
@@ -1177,8 +1168,9 @@ export async function releaseRoute({ routeId, mode = 'remove', home = defaultHom
       const last = await retired(dir, routeId);
       if (mode === 'remove' && confirmedGeneration(last) === expectedGeneration && (!record || last.owner === record.owner)) {
         if (owner !== undefined && owner !== last.owner) throw refuse('route_conflict', 'The route belongs to a different owner');
-        // Our rule is gone for certain. While the record is here, look whether somebody put an equal one back: the removal below then says so.
-        if (record && await equalRuleStands(record, await adaptersOf(deps), durableContext(home, record.owner))) record.ruleAlreadyGone = true;
+        // Our rule is gone for certain, and an equal one now is somebody else's. While its provider can be asked, the removal below looks once
+        // more, takes nothing away, and keeps the record when it can't see. Without the provider the saved confirmation is all there is.
+        if (record && (await adaptersOf(deps)).some(item => item.id === record.adapterId && item.durable)) record.ruleAlreadyGone = true;
         else {
           if (record) {
             await unlinkRecord(dir, routeId);

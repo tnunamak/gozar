@@ -5,8 +5,8 @@ import test from 'node:test';
 import { query } from './route-schema-check.mjs';
 import { world } from './tailscale-world.mjs';
 
-async function shared(t) {
-  const { home, port, daemon, gozar } = await world(t, { state: 'Running', caps: ['https'], https: true });
+async function shared(t, more = {}) {
+  const { home, port, daemon, gozar } = await world(t, { state: 'Running', caps: ['https'], https: true, ...more });
   const request = query({ home, target: `127.0.0.1:${port}`, providerId: 'tailscale-private',
     usage: { kind: 'durable', routeId: 'shared' },
     requirements: { ...query().requirements, reach: 'tailnet', address: 'stable', setup: 'allow' } });
@@ -163,7 +163,7 @@ test('an exact saved confirmation finishes unlinking even after the adapter disa
 });
 
 test('a saved confirmation does not hide an equal rule that somebody put back', async t => {
-  const { home, ensure, close, daemon } = await shared(t);
+  const { home, ensure, close, daemon } = await shared(t, { account: 'first' });
   const handle = await ensure();
   const { record } = await paths(home);
   const before = JSON.parse(await readFile(record));
@@ -178,6 +178,12 @@ test('a saved confirmation does not hide an equal rule that somebody put back', 
     assert.match(view.cleanup.message, /rule.*still|still.*rule/i);
     assert.deepEqual(daemon.config, standing);
   }
+  // Signed in to another account nobody can see whether the rule stands. The record stays, for the way back.
+  daemon.switchTo('second', 'laptop.other-tailnet.ts.net');
+  assert.equal((await close(handle)).cleanup.state, 'unconfirmed');
+  daemon.switchTo('first');
+  assert.deepEqual(daemon.config, standing);
+  assert.equal((await close(handle)).cleanup.state, 'unconfirmed');
   daemon.config = {};
   assert.equal((await close(handle)).cleanup.state, 'confirmed');
   await assert.rejects(readFile(record), { code: 'ENOENT' });
