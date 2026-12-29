@@ -25,7 +25,7 @@
 //  * State is committed (CAS) after every held UI or SDK await; the record commit lock is never held
 //    across a provider/network call. A separate process lease (forward-state.mjs forwardManagerLock)
 //    proves live-manager ownership: a short CAS commit is not a lifetime claim.
-//  * Stop, withdrawal and cleanup debt are persisted before any notification (event, resolve, reject).
+//  * Stops and cleanup debt are recorded before confirmation. An outage is announced even when its save fails.
 //    Unconfirmed owned effects are retained, never replaced by an optimistic record, and unconfirmed
 //    cleanup blocks any replacement.
 //  * The only shareable url is the CURRENT verified publication (null while down or unpublished). The
@@ -56,7 +56,8 @@ import { performance } from 'node:perf_hooks';
 import { adoptRouteLease } from './attached-route.mjs';
 import { observeRouteView, refreshInventory, savedRouteMark } from './ingress-registry.mjs';
 import { awakeClock, currentBoot } from './lease-clock.mjs';
-import { canonicalHome } from './service-state.mjs';
+import { canonicalHome, canonicalAuthority, challengePath, readChallenge } from './service-state.mjs';
+import { managedDurableStatus } from './route-api.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
@@ -134,6 +135,9 @@ const WAIT_POLL_MS = 1000;
 const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one removal, with the SDK's own lock and controller waits
 const SETTLE_MARGIN_MS = 1_000;       // after its deadline, settle answers within this, whether or not the owed cleanup was saved
 const REFRESH_FLOOR_MS = 250;
+const SILENT_LISTENER_MS = 5 * 60_000;
+const OTHER_LISTENER = 'Closed for now. Another program is listening on the app’s port.';
+const SILENT_LISTENER = 'Closed for now. The app did not answer. Check whether another program is listening on its port.';
 // While the network is missing the looks get rarer, up to this.
 const NETWORK_LOOK_MS = 10_000;
 const EXPOSURE_RANK = { none: 0, applying: 1, published: 2, unknown: 3 };
@@ -1672,6 +1676,183 @@ export class ManagedRun {
 
   // --- Recovery: revalidate the retained route against CURRENT facts and SDK authority ---------------
 
+  // A managed lasting address can be closed temporarily. Only a confirmed loss, a move
+  // the person approved or a stop can give up its slot. Never infer ownership from a URL.
+  keepsLasting(record = this.record) {
+    return this.managed && this.api[managedDurableStatus] && record?.run.handle?.kind === 'durable' &&
+      record.run.provider === record.approval?.provider && !record.approval?.endedAt &&
+      record.cleanup.certainty === 'settled' && !record.run.setup && !record.journal;
+  }
+
+  readLasting() {
+    const { handle, provider } = this.record.run;
+    return this.api[managedDurableStatus]({ home: this.home, owner: this.owner, handle, providerId: provider });
+  }
+
+  // A failure at the gateway says nothing about the local listener. Confirm a wrong
+  // service identity locally: during startup this app can also refuse a request or reply 503.
+  async listener(view) {
+    if (view.targetCheck !== 'another program is listening') return view.targetCheck;
+    const nonce = randomBytes(32).toString('hex');
+    const authority = canonicalAuthority(new URL(view.origin).host);
+    const port = Number(view.target.split(':').at(-1));
+    try {
+      await readChallenge(new URL(`http://${view.target}${challengePath}?nonce=${nonce}`), authority, port, nonce, AbortSignal.timeout(3000));
+      return 'app answering';
+    } catch (error) {
+      return error.proofReason === 'WRONG_IDENTITY' ? 'another program is listening' : 'no answer in time';
+    }
+  }
+
+  async pauseLasting(words) {
+    const handle = this.record.run.handle;
+    const view = await this.effect(() => this.api.suspendRoute({ home: this.home, handle }));
+    this.checkFenced();
+    if (view.state !== 'suspended') throw gozarError('provider_unavailable', 'The service has not confirmed the pause');
+    this.paused = true;
+    this.waitWords = words;
+    this.touch();
+    return view.reason !== 'ended-outside';
+  }
+
+  // Resume only a record the engine still holds. No token, reconsent or new operation:
+  // ensure cannot create a fresh allocation, take over a foreign rule or clear a stop.
+  async resumeLasting(identity) {
+    return this.effect(async () => {
+      await this.guardSend({ fingerprint: identity.fingerprint });
+      const { operationId, handle } = this.record.run;
+      // A resume can advance the handle generation. Retain the exact operation across
+      // the write so a crash can recover its current generation from the journal.
+      if (operationId) await this.save(content => ({ ...content, run: { ...content.run, handle: null } }));
+      this.checkFenced();
+      this.paused = false;
+      try {
+        const view = await this.api.ensureRoute({ ...queryFor('durable', this), providerId: identity.provider });
+        await this.recordHandle(view.handle, identity.provider, 'active');
+        return view;
+      } catch (error) {
+        const retained = operationId && await this.recoverOperation(operationId);
+        await this.recordHandle(retained || handle, identity.provider, 'active');
+        throw error;
+      }
+    });
+  }
+
+  async renewLasting(identity) {
+    const ref = { home: this.home, handle: this.record.run.handle };
+    const review = await this.api.reviewRouteConsent(ref);
+    const { reviewHandle, handleGeneration, ...scope } = review.scope;
+    const shown = consentReview({ scope, typedDisclosures: review.disclosures, facts: review.facts });
+    if (reviewHandle !== ref.handle.id || handleGeneration !== ref.handle.generation || shown.consentFactsDigest !== identity.factsDigest)
+      throw gozarError('consent_mismatch', 'The current review differs from the approved offer');
+    await this.guardSend({ fingerprint: identity.fingerprint });
+    return this.effect(() => this.api.approveRouteConsent({ ...ref, approvalToken: review.approvalToken, consentFactsDigest: review.consentFactsDigest }));
+  }
+
+  // The guard only observes. A yes and the guard never race to write approval or close a rule.
+  async guardLasting(signal) {
+    while (!signal.aborted) {
+      await this.nap(1000, signal);
+      if (signal.aborted) return;
+      try {
+        const view = await this.readLasting();
+        if (GONE_STATES.has(view.state) || view.state === 'suspended' || await this.listener(view) === 'another program is listening') return;
+      } catch (error) { if (error.code === 'route_not_found') return; }
+    }
+  }
+
+  /** Keep a lasting rule in custody throughout a restart, a pause or a failed proof.
+   * A null result is permission to settle the old rule before allocating another. */
+  async keepLasting({ refresh = false } = {}) {
+    let silentSince = null;
+    for (let attempt = 0; ; attempt++) {
+      this.checkFenced();
+      // Proof can itself take longer than the previous proof has left. Count silence
+      // from the start of the local check, independently of a wake or expiry notice.
+      const began = this.at();
+      let wait = null;
+      try {
+        let view = await this.readLasting();
+        this.checkFenced();
+        if (GONE_STATES.has(view.state) || view.reason === 'ended-outside') return null;
+        const saved = this.record.approval;
+        const samePort = view.target === this.target;
+        const protectionChanged = (saved.protection ?? 'unknown') !== this.protection;
+        const listener = await this.listener(view);
+        this.checkFenced();
+        const wrong = listener === 'another program is listening';
+        const silent = listener === 'no answer in time';
+        silentSince = silent ? silentSince ?? began : null;
+        const unanswered = silent && this.at() - silentSince >= SILENT_LISTENER_MS;
+        const warning = wrong ? OTHER_LISTENER : unanswered ? SILENT_LISTENER : null;
+        this.paused = view.state === 'suspended';
+        if (!this.paused && (warning || protectionChanged)) {
+          this.waitWords = 'The address may still be open. Gozar is trying to pause it.';
+          // An outage write must not prevent closing a rule that leads to another program.
+          await this.markDown().catch(() => {});
+          if (!await this.pauseLasting(warning ?? 'Closed while you decide.')) return null;
+        }
+        if (view.state === 'unknown') throw this.notReadyYet(view, saved) ?? gozarError('provider_unavailable', 'The service cannot confirm this address yet');
+        if (!['usable', 'unverified', 'creating', 'suspending', 'suspended'].includes(view.state))
+          throw gozarError('route_conflict', 'The service cannot confirm ownership of this address');
+        if (refresh && !this.paused && !view.consentChange && !view.verification?.failure &&
+            view.consentFactsDigest === saved.factsDigest && listener === 'app answering' && this.viewQualifies(view))
+          return { view };
+        if (samePort && listener !== 'app answering') {
+          this.waitWords = warning ?? (listener === 'nothing listening'
+            ? 'The app is not listening on its port yet.' : 'The app does not answer its check yet.');
+          await this.markDown('provider');
+          await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.pollMs)));
+          continue;
+        }
+        const candidate = await this.pinnedCandidate('durable', saved.provider);
+        if (!candidate || !usableNow(candidate, this.at())) throw gozarError('provider_unavailable', 'The approved service is not ready');
+        const selected = selectForwardCandidate({ candidates: [{ kind: 'durable', candidate }], policy: this.policy, needs: this.needs, way: this.way });
+        if (selected.outcome !== 'selected') throw gozarError('requirements_unsatisfied', 'The approved service no longer meets the requested requirements');
+        const identity = approvalIdentity(candidate, this.protection);
+        if (!assentMatches(saved, identity)) {
+          const help = !this.paused ? 'Your current address stays open while you decide.'
+            : wrong ? 'The address is closed because another program is listening on the old port.' : 'The address is closed while you decide.';
+          const fresh = await this.askApproval('durable', candidate, identity, approvalReason(saved, identity),
+            { help, moved: this.paused ? null : signal => this.guardLasting(signal) });
+          if (!fresh) continue;
+          // A stop at the provider during the question wins, even if the yes arrived first.
+          if (!this.paused) {
+            view = await this.readLasting();
+            if (GONE_STATES.has(view.state) || view.reason === 'ended-outside') return null;
+            if (view.state === 'suspended' || await this.listener(view) !== listener) continue;
+          }
+          this.checkFenced();
+          await this.save(content => ({ ...content, approval: savedApproval(identity), step: null }));
+        }
+        if (!samePort) return null; // This move has now been approved.
+        if (this.paused || ['creating', 'suspending'].includes(view.state)) view = await this.resumeLasting(identity);
+        if (view.consentChange || view.consentFactsDigest !== identity.factsDigest) view = await this.renewLasting(identity);
+        if (view.consentFactsDigest === identity.factsDigest && !view.verification?.failure && this.viewQualifies(view)) {
+          this.waitWords = null;
+          if (this.record.run.phase !== 'active' || this.record.step)
+            await this.save(content => ({ ...content, step: null, run: { ...content.run, phase: 'active' } }));
+          return { view, kind: 'durable', candidate, reattached: true };
+        }
+        wait = 'The address is reserved. Gozar is checking whether visitors can reach the app.';
+      } catch (error) {
+        this.checkFenced();
+        silentSince = null;
+        const fault = normalizeError(error);
+        if (this.stopped || fault.code === 'stopped_by_user') {
+          if (!this.stopped) await this.endApproval();
+          throw fault;
+        }
+        if (fault.code === 'route_not_found') return null;
+        if (!this.record.run.handle || fault.code === 'cleanup_debt') throw fault;
+        wait = error.waitWords ?? personWords(fault, attempt) ?? this.waitWords;
+      }
+      this.waitWords = wait;
+      await this.markDown('provider');
+      await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.backoff(Math.min(attempt, 30)))));
+    }
+  }
+
   /**
    * Reattach only when every current fact agrees: the route is usable, verified and published now, for the
    * requested target, under the consent digest the user saved; the current exact candidate of that provider
@@ -1680,6 +1861,7 @@ export class ManagedRun {
    * returns null and the retained route is settled before anything new starts. Never re-exposes.
    */
   async qualifiedRecovery(record, { retryUnavailable = false } = {}) {
+    if (this.keepsLasting(record)) return this.keepLasting();
     const handle = record.run.handle;
     const saved = record.approval;
     const kind = handle.kind === 'durable' ? 'durable' : handle.kind === 'session' ? 'session' : handle.kind === 'attached' ? 'attached' : null;
@@ -2032,6 +2214,22 @@ export class ManagedRun {
 
   // --- Publication: current assent, current grant, verified-only output ---------------------------
 
+  /** An answer applies only to the offer the person actually saw. */
+  async askApproval(kind, candidate, identity, reason, { help, moved } = {}) {
+    const descriptor = this.consentDescriptor(kind, candidate);
+    const words = this.consentWords(descriptor, candidate);
+    const answer = await this.ask(descriptor, { purpose: 'consent', provider: candidate.providerId,
+      words: help ? { ...words, help: [words.help, help].filter(Boolean).join(' ') } : words,
+      actionId: `approve-route:${kind}`, digest: identity.fingerprint, reason,
+      reach: candidate.properties?.reach ?? null, vantage: candidate.properties?.proof?.vantage ?? null }, moved);
+    if (answer === GONE) return null;
+    if (answer.approve !== true) return this.stopRun('The user declined this forward step');
+    this.checkFenced();
+    const fresh = await this.pinnedCandidate(kind, candidate.providerId);
+    if (!fresh || !usableNow(fresh, this.at()) || !assentMatches(identity, approvalIdentity(fresh, this.protection))) return null;
+    return fresh;
+  }
+
   async publishFlow({ kind, candidate }) {
     const identity = approvalIdentity(candidate, this.protection);
     if (!usableNow(candidate, this.at())) return null;
@@ -2040,19 +2238,8 @@ export class ManagedRun {
     // protection match this fresh catalog read is reused with the fresh token, without asking.
     if (!assentMatches(saved, identity) || this.forcedReason) {
       const reason = this.forcedReason ?? approvalReason(saved, identity);
-      const descriptor = this.consentDescriptor(kind, candidate);
-      const answer = await this.ask(descriptor, { purpose: 'consent', provider: candidate.providerId, words: this.consentWords(descriptor, candidate),
-        actionId: `approve-route:${kind}`, digest: identity.fingerprint, reason,
-        reach: candidate.properties?.reach ?? null, vantage: candidate.properties?.proof?.vantage ?? null });
-      if (answer.approve !== true) return this.stopRun('The user declined this forward step');
-      this.checkFenced();
-      // A fresh current grant after the held await; the SDK's redemption re-proves it independently.
-      const fresh = await this.pinnedCandidate(kind, candidate.providerId);
-      if (!fresh || !usableNow(fresh, this.at())) return null;
-      const freshIdentity = approvalIdentity(fresh, this.protection);
-      if (freshIdentity.provider !== identity.provider || freshIdentity.factsDigest !== identity.factsDigest ||
-          freshIdentity.disclosureRevision !== identity.disclosureRevision || freshIdentity.fingerprint !== identity.fingerprint)
-        return null;  // the disclosure or scope changed under the held decision: reoffer, never reuse it
+      const fresh = await this.askApproval(kind, candidate, identity, reason);
+      if (!fresh) return null;
       candidate = fresh;
     }
     // Saved user assent bound to the CURRENT exact candidate — identities only, persisted before effects.
@@ -2175,6 +2362,7 @@ export class ManagedRun {
   async adoptPublication({ view, kind, candidate, reattached = false, mark = reattached ? null : this.pendingMark ?? null }) {
     this.pendingMark = null;
     this.handle = view.handle;
+    this.paused = false;
     this.forgetMark();
     if (reattached && kind !== 'durable' && this.managed) {
       // The session route stays tied to this app across the restart; the route's mark is the one its controller holds.
@@ -2352,7 +2540,7 @@ export class ManagedRun {
     const view = {
       intent: this.offIntent ? 'off' : 'on',
       status,
-      exposure: this.unsavedDebt ? 'unknown' : exposureOf(record, !!this.releaseManager && !this.released),
+      exposure: debt ? 'unknown' : this.paused && !this.released ? 'none' : exposureOf(record, !!this.releaseManager && !this.released),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
         words: this.pub.words, provider: this.pub.provider } : null,
