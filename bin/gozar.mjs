@@ -40,14 +40,14 @@ async function ask(question) {
 }
 
 // Every session, service route and durable route in one home. Each entry is a fresh observation.
-async function inventory(home, routeId) {
+async function inventory(home, routeId, port) {
   const { statusRoutes } = await import('../packages/gozar-node/durable-route.mjs');
   const { routes: durableRoutes, stoppedRoutes } = await statusRoutes({ routeId, home });
   if (routeId !== undefined) return { schemaVersion: 1, durableRoutes, stoppedRoutes };
   const { statusServices } = await import('../packages/gozar-node/service.mjs');
   const { sessionInventory } = await import('../packages/gozar-node/session-directory.mjs');
-  const sessions = await sessionInventory(home);
-  const serviceRoutes = (await statusServices({ home })).routes.filter(route => route.ownership === 'external-owned');
+  const sessions = await sessionInventory(home, port);
+  const serviceRoutes = (await statusServices({ home, ownerKeptOnly: true })).routes.filter(route => route.ownership === 'external-owned');
   return { schemaVersion: 1, sessions, serviceRoutes, durableRoutes, stoppedRoutes };
 }
 function renderInventory(reply) {
@@ -123,9 +123,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (options.command === 'status') {
     // An unreadable home is reported inside the inventory, with a failing exit; it is never read as "no routes".
-    const reply = await inventory(home, options.route).catch(error => ({ schemaVersion: 1, error: error.message }));
+    const reply = await inventory(home, options.route, options.port).catch(error => ({ schemaVersion: 1, error: error.message }));
     if (reply.error) process.exitCode = 1;
-    else if (options.port) reply.sessions = reply.sessions.filter(item => item.port === options.port);
     console.log(options.json ? JSON.stringify(reply) : renderInventory(reply));
     return;
   }

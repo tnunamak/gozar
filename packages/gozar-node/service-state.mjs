@@ -70,13 +70,15 @@ export async function privateDirectory(path) {
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() ||
       (stat.mode & 0o077)) throw new Error(`Invalid service state directory ${path}: use an owner-owned directory with chmod 700`);
 }
+export function validatePrivateFile(stat, path, kind) {
+  if (!stat?.isFile() || Number(stat.uid) !== process.getuid() || (Number(stat.mode) & 0o7777) !== 0o600)
+    throw new Error(`Invalid service ${kind} ${path}: use an owner-owned regular file with chmod 600`);
+}
 export async function checkedFile(path, flags, kind) {
   let file;
   try {
     file = await open(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o600)
-      throw new Error(`Invalid service ${kind} ${path}: use an owner-owned regular file with chmod 600`);
+    validatePrivateFile(await file.stat(), path, kind);
     return file;
   } catch (error) {
     if (file) await file.close();

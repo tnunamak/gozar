@@ -156,12 +156,19 @@ export function beginRouteStart() {
  * Adds a canonical home to the inventory, with the loader that lists every route its saved records hold. The first time, and
  * after a failed read, the records are read in the background; until a read succeeds the answer is 'unknown'.
  */
-export function attachInventory(home, loader) {
+export function attachInventory(home, loader, { defer = false } = {}) {
   if (typeof home !== 'string' || typeof loader !== 'function') return;
   let state = homes.get(home);
   if (!state) homes.set(home, state = { loader, loaded: false, version: 0, loading: null, failedAt: -Infinity });
   else state.loader = loader;
-  if (!state.loaded && !state.loading && Date.now() - state.failedAt >= INVENTORY_RETRY_MS) refreshInventory(home).catch(() => {});
+  // A point read registers this home as unknown without starting a scan.
+  // An unfiltered listing can complete that same read after recording all its
+  // views, provided no failed start invalidated the inventory in the meantime.
+  const version = state.version;
+  if (!defer && !state.loaded && !state.loading && Date.now() - state.failedAt >= INVENTORY_RETRY_MS) refreshInventory(home).catch(() => {});
+  return () => {
+    if (state.version === version) { state.loaded = true; state.failedAt = -Infinity; }
+  };
 }
 
 /** Something happened in this home whose result is not known (a start that failed without a route): read it again. */

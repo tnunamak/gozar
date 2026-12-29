@@ -29,7 +29,7 @@ import { setupConsentReview,consentSnapshot,safeSetupAction,needsSetupOperation 
 import { runSetupOperation, readSetupOperation, cancelSetupOperation } from './setup-operations.mjs';
 import {offeredConfiguration,readConfigurationDraft,clearConfigurationInput} from './embedding-setup.mjs';
 import {withRouteOperation,routeGuidanceScope,listRecordedRoutes,recordOperationView,operationReferenceForRoute,retainedOperationView,recordPendingReferenceCleanup,retryRecordedReferenceCleanup,referenceCleanupDebt} from './route-operations.mjs';
-import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,listCleanupReferences} from './route-operations.mjs';
+import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,admitCleanupReference} from './route-operations.mjs';
 import {freeRouteHost,attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
 import {validateSocketDirectory} from './runtime-sockets.mjs';
@@ -156,15 +156,19 @@ export function createRouteApi(deps = {}) {
   /** Every route the home's records hold for this owner (every owner when none is named), with retained cleanup evidence. */
   async function listAll(request){
     const context=await shared(request);
-    const base=await listRecordedRoutes(request,context),retained=await listCleanupReferences(request);
+    const retained=[];
+    const base=await listRecordedRoutes(request,context,retained);
+    if(!retained.length)return base;
     const key=handle=>JSON.stringify([handle.kind,handle.id,handle.generation]);
+    const address=handle=>JSON.stringify([handle.kind,handle.id]);
     const views=new Map(base.routes.map(view=>[key(view.handle),view]));
-    for(const view of retained){
-      if([...views.values()].some(other=>other.handle.kind===view.handle.kind&&other.handle.id===view.handle.id&&other.handle.generation>view.handle.generation))continue;
-      const current=await cleanupReferenceRecord({...request,handle:view.handle},context);
-      if(!current)continue;
-      if(key(current.scope.handle)!==key(view.handle)||key(current.view.handle)!==key(view.handle))
-        throw gozarError('route_conflict','Cleanup observation belongs to another handle');
+    const latest=new Map(base.routes.map(({handle})=>[address(handle),handle.generation]));
+    // The final lifecycle pass already validated each name, scope, receipt and
+    // handle. Admission by this registry is still required for each kept row.
+    for(const current of retained){
+      const view=current.view;
+      if(latest.get(address(view.handle))>view.handle.generation)continue;
+      await admitCleanupReference(current,context);
       // Preparation is only fallback metadata; it cannot erase a live observation.
       if(current.phase!=='prepared'||!views.has(key(view.handle)))views.set(key(view.handle),current.view);
     }
@@ -175,22 +179,22 @@ export function createRouteApi(deps = {}) {
   const canonicalOf = async home => { try { return typeof home === 'string' ? await canonicalHome(home, false) : null; } catch { return null; } };
   // Every route a home's saved records hold, whatever its owner: the inventory `ingress` is answered from.
   const listEverything = async home => (await listAll({ home })).routes;
-  async function inventoryHome(request) {
+  async function inventoryHome(request, defer = false) {
     const home = await canonicalOf(request?.home);
-    if (home) attachInventory(home, () => listEverything(home));
+    if (home) attachInventory(home, () => listEverything(home), { defer });
     return home;
   }
-  const observed = async (request, view, mark) => {
-    const home = await inventoryHome(request);
+  const observed = async (request, view, { mark, defer = false } = {}) => {
+    const home = await inventoryHome(request, defer);
     if (home && view) await observeRouteView(home, view, mark === undefined ? {} : { mark });
     return view;
   };
   /** A route start: in flight until its outcome is recorded. A failure with no route view leaves the home to be read again. */
   async function tracked(request, start, mark) {
     const end = beginRouteStart();
-    try { return await observed(request, await start(), mark); }
+    try { return await observed(request, await start(), { mark }); }
     catch (error) {
-      if (error?.route?.handle) await observed(request, error.route, mark).catch(() => {});
+      if (error?.route?.handle) await observed(request, error.route, { mark }).catch(() => {});
       else { const home = await inventoryHome(request); if (home) inventoryChanged(home); }
       throw error;
     } finally { end(); }
@@ -246,7 +250,7 @@ export function createRouteApi(deps = {}) {
   const look = async (request, observe) => {
     const view = await statusOf(request, observe);
     if (ended(view)) await freeRouteHost(request).catch(() => {}); // A look still answers; closeRoute frees it again and reports a failure.
-    return observed(request, view);
+    return observed(request, view, { defer: true });
   };
   const routeStatus = request => look(request, false);
   // The watch's read (internal, not part of the public API): the same view, observed rather than proven when a host acknowledgment is declared.
@@ -372,9 +376,9 @@ export function createRouteApi(deps = {}) {
           }
         }
         return recordOperationView({home:request.home,view,reference});
-      },request).catch(async error=>{if(error?.route?.handle)await observed(request,error.route).catch(()=>{});throw error;});
+      },request).catch(async error=>{if(error?.route?.handle)await observed(request,error.route,{defer:true}).catch(()=>{});throw error;});
       if(ended(view))await freeRouteHost(request);
-      await observed(request,view);
+      await observed(request,view,{defer:true});
       return withRouteGuidance(request,view,reference);
     }),
     suspendRoute: request => guard(() => verified(async () => viewSuspend(request, { adapters: await adapters(), ...deps.view }),request)),
@@ -393,8 +397,13 @@ export function createRouteApi(deps = {}) {
     cancelSetupOperation: request => guard(async () => cancelSetupOperation(request,await setupDeps(request))),
     listProviders: request => guard(()=>admitted(request,async admission=>inventory(request,await shared(request),admission))),
     listRoutes:request=>guard(async()=>{
-      const listed=await listAll(request);
-      for(const view of listed.routes)await observed(request,view);
+      const home=await canonicalOf(request?.home);
+      const complete=home&&attachInventory(home,()=>listEverything(home),{defer:true});
+      const listed=await listAll(home?{...request,home}:request);
+      if(home){
+        for(const view of listed.routes)await observeRouteView(home,view);
+        if(request.owner===undefined)complete();
+      }
       return listed;
     }),
     ...Object.fromEntries(['storeSecret','discardSecret','discardConfigurationDraft','adoptConfiguration','discardEarlierConfigurationDraft'].map(method=>[method,request=>guard(async()=>{const resolved=await services();const result=await resolved.embeddingServices[method](request);

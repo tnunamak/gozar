@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {canonicalHome,trustedDirectory,privateDirectory,readRecord,withExclusiveLock} from './service-state.mjs';
 import {isProcessLockName} from './process-lock.mjs';
 import {atomicWrite} from './journal.mjs';
+import {batches,historyRecords,inventoryReader} from './history-reader.mjs';
 import {canonicalDigest,peekConsentGrant} from './consent-token.mjs';
 import {unknownProperties,projectSession,projectDurable,projectExternal,recoveryHistory,propertiesFor} from './route-view.mjs';
 import {ownershipFor} from './adapter-runtime.mjs';
@@ -333,6 +334,25 @@ export async function recordPendingReferenceCleanup({home,view,reference,scope})
   await atomicWrite(path,record);return record.view;
  },{waitSeconds:30});
 }
+const addressKey=handle=>JSON.stringify([handle.kind,handle.id]);
+// Unresolved records always participate, including siblings without a cleanup milestone.
+function terminalAddress(record){
+ const {handle,state,cleanup}=record.view;
+ if(record.phase==='terminal'&&!record.referenceCleanup&&state==='released'&&cleanup?.state==='confirmed'&&
+    typeof handle.kind==='string'&&typeof handle.id==='string')return addressKey(handle);
+}
+function operations(dir,entries,{handle,retained=false}={}){
+ const names=entries.filter(entry=>entry.isFile()&&/^[a-f0-9]{64}\.json$/.test(entry.name)).map(entry=>entry.name);
+ return historyRecords(dir,names,(value,name)=>{
+  const record=checkRecord(value);
+  if(name!==hash(JSON.stringify([record.owner,record.operationId]))+'.json'){
+   if(retained)throw gozarError('provider_unavailable','The operation recovery filename does not match its identity');
+   throw gozarError('cleanup_debt','Operation filename mismatch');
+  }
+  return record;
+ },{address:handle&&addressKey(handle),keyOf:terminalAddress});
+}
+
 /** A private library-written milestone, never caller flags, authorizes metadata-only recovery. */
 export async function retryRecordedReferenceCleanup({home,handle,owner}={},runtime={}){
  if(!['attached','session'].includes(handle?.kind))return null;
@@ -340,11 +360,9 @@ export async function retryRecordedReferenceCleanup({home,handle,owner}={},runti
  let dir;try{dir=await directory(home,false);}catch(error){if(error.code==='ENOENT')return null;throw error;}
  return withExclusiveLock(join(dir,'.reservation-lock'),async()=>{
   const matches=[];
-  for(const entry of await readdir(dir,{withFileTypes:true})){
-   if(!entry.isFile()||!/^[a-f0-9]{64}\.json$/.test(entry.name))continue;
-   const path=join(dir,entry.name),record=checkRecord(await readRecord(path));
-   if(entry.name!==hash(JSON.stringify([record.owner,record.operationId]))+'.json')throw gozarError('cleanup_debt','Operation filename mismatch');
+  for await(const record of operations(dir,await readdir(dir,{withFileTypes:true}),{handle})){
    if(!sameHandle(record.view.handle,handle)||(owner!==undefined&&owner!==record.owner))continue;
+   const path=join(dir,hash(JSON.stringify([record.owner,record.operationId]))+'.json');
    matches.push({path,record});
   }
   if(!matches.length)return null;
@@ -388,11 +406,7 @@ export async function retainedOperationView({home,handle,owner}={}){
  let dir;
  try{dir=await directory(home,false);}catch(error){if(error.code==='ENOENT')return null;throw error;}
  const matches=[];
- for(const entry of await readdir(dir,{withFileTypes:true})){
-  if(!entry.isFile()||!/^[a-f0-9]{64}\.json$/.test(entry.name))continue;
-  const record=checkRecord(await readRecord(join(dir,entry.name)));
-  if(entry.name!==hash(JSON.stringify([record.owner,record.operationId]))+'.json')
-   throw gozarError('provider_unavailable','The operation recovery filename does not match its identity');
+ for await(const record of operations(dir,await readdir(dir,{withFileTypes:true}),{handle,retained:true})){
   const ref=record.view.handle;
   if(ref.kind!==handle.kind||ref.id!==handle.id||ref.generation!==handle.generation||
     (owner!==undefined&&record.owner!==owner))continue;
@@ -415,11 +429,13 @@ function endedBefore(view,standing){
 }
 
 /** Read current cached controller evidence only; never refresh proof or invoke providers. */
-export async function listRecordedRoutes({home,owner}={},deps={}){
+export async function listRecordedRoutes({home,owner}={},deps={},retained){
  if(owner!==undefined&&(typeof owner!=='string'||!owner))throw gozarError('invalid_input','owner must be a non-empty string');
  home=await canonicalHome(home,false);
  const routes=new Map(),priorities=new Map(),current=new Map(),standing=new Map();
- const routeKey=handle=>JSON.stringify([handle.kind,handle.id]);
+ const routeKey=addressKey;
+ const read=inventoryReader();
+ const optional=path=>{try{return read(path);}catch(error){if(error.code==='ENOENT')return null;throw error;}};
  const history=view=>view.state==='released'&&view.cleanup?.state==='confirmed'?view:
   recoveryHistory(view,'Current cached authority unavailable; retained evidence only.');
  const put=(view,priority=0)=>{
@@ -430,11 +446,9 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   routes.set(key,{...view,operationId:view.operationId??null});priorities.set(key,priority);
  };
  const names=async dir=>{try{await trustedDirectory(dir,false);return await readdir(dir,{withFileTypes:true});}catch(error){if(error.code==='ENOENT')return [];throw error;}};
- const lifecycle=async()=>{
-  for(const entry of await names(join(home,'operations'))){
-   if(!entry.isFile()||!/^[a-f0-9]{64}\.json$/.test(entry.name))continue;
-   const record=checkRecord(await readRecord(join(home,'operations',entry.name)));
-   if(entry.name!==hash(JSON.stringify([record.owner,record.operationId]))+'.json')throw gozarError('cleanup_debt','Operation filename mismatch');
+ const lifecycle=async final=>{
+  const dir=join(home,'operations');
+  for await(const record of operations(dir,await names(dir))){
    if(owner!==undefined&&record.owner!==owner)continue;
    if(record.referenceCleanup)put(pendingReferenceView(record,home),50);
    else if(record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed')put(record.view,40);
@@ -443,6 +457,7 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   }
   for(const record of await cleanupRecords(home)){
    if(owner!==undefined&&record.scope.owner!==owner)continue;
+   if(final)retained?.push(record);
    put(record.view,record.phase==='terminal'?40:record.phase==='resource-removed'?30:-1);
   }
  };
@@ -466,12 +481,12 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
    return history(fallback);
   }
  };
- await lifecycle();
- for(const entry of await names(join(home,'attached'))){
+ await lifecycle(false);
+ for await(const entry of batches(await names(join(home,'attached')))){
   if(!entry.isDirectory()||!/^att_[a-f0-9]{16}$/.test(entry.name))continue;
-  const root=join(home,'attached',entry.name),bootstrap=await readRecord(join(root,'bootstrap.json'));
+  const root=join(home,'attached',entry.name),bootstrap=read(join(root,'bootstrap.json'));
   if(owner!==undefined&&bootstrap.owner!==owner)continue;
-  const record=await optionalRead(join(root,'state.json')),handle={kind:'attached',id:entry.name,generation:1};
+  const record=optional(join(root,'state.json')),handle={kind:'attached',id:entry.name,generation:1};
   if(!record?.lastView?.handle||!sameHandle(record.handle,handle)||!sameHandle(record.lastView.handle,handle)||
      bootstrap.id!==entry.name||bootstrap.home!==home||typeof bootstrap.owner!=='string')
    throw gozarError('provider_unavailable','The attached recovery binding is unreadable');
@@ -493,12 +508,12 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   if(routes.has(key)&&endedBefore(routes.get(key),view))routes.delete(key);
   put(view,10);
  }
- for(const entry of await names(home)){
+ for await(const entry of batches(await names(home))){
   if(!entry.isDirectory()||!/^port-[0-9]+$/.test(entry.name))continue;
-  const root=join(home,entry.name),bootstrap=await optionalRead(join(root,'bootstrap.json'));
+  const root=join(home,entry.name),bootstrap=optional(join(root,'bootstrap.json'));
   if(!bootstrap||(owner!==undefined&&bootstrap.owner!==owner))continue;
   if(bootstrap.execution==='generic-session-v1'){
-   const handle=bootstrap.handle,record=await optionalRead(join(root,'state.json'));
+   const handle=bootstrap.handle,record=optional(join(root,'state.json'));
    if(handle?.kind!=='session'||typeof handle.id!=='string'||!handle.id.startsWith(entry.name+':')||handle.generation!==1||
       bootstrap.home!==home||!record?.lastView||!sameHandle(record.handle,handle)||!sameHandle(record.lastView.handle,handle))
     throw gozarError('provider_unavailable','The generic session recovery binding is unreadable');
@@ -510,7 +525,7 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   }
   // A session recorded by an earlier version: history only. Its controller is never run or asked, and a record that cannot
   // be read is an error, never a sign that the provider resource is gone.
-  const journal=await optionalRead(join(root,'session.json'));
+  const journal=optional(join(root,'session.json'));
   if(!journal?.snapshot)throw gozarError('provider_unavailable','The earlier-version session recovery snapshot is unreadable');
   const handle={kind:'session',id:entry.name+':'+journal.snapshot.sessionId,generation:1};
   const fallback=projectSession(journal.embeddingView??{snapshot:journal.snapshot},{handle,properties:unknownProperties()});
@@ -537,7 +552,7 @@ export async function listRecordedRoutes({home,owner}={},deps={}){
   else if(record.phase==='released'||record.lastView?.cleanup?.state==='confirmed')put(record.lastView,40);
   else if(record.phase==='failed'||record.phase==='blocked')put(history(observed.view),20);
  }
- await lifecycle();
+ await lifecycle(true);
  const now=Date.now();
  return {routes:[...routes.values()].map(view=>{
   const observed=current.get(routeKey(view.handle));
@@ -579,9 +594,9 @@ function checkCleanupRecord(record,home,name){
   throw gozarError('cleanup_debt','Terminal cleanup evidence cannot be verified');
  return record;
 }
-async function cleanupRecords(home){
+async function cleanupRecords(home,{handle}={}){
  let dir;try{dir=await cleanupDirectory(home);}catch(error){if(error.code==='ENOENT')return [];throw error;}
- const rows=[];
+ const rows=[],names=[];
  for(const entry of await readdir(dir,{withFileTypes:true})){
   // The lock keeps its own files here, while a stop runs and after one was killed. They carry no cleanup authority.
   if(entry.isFile()&&isProcessLockName('.cleanup-lock',entry.name))continue;
@@ -589,17 +604,22 @@ async function cleanupRecords(home){
   // Never read them as authority; symlinks and malformed authoritative records still fail closed.
   if(entry.isFile()&&/^[a-f0-9]{64}\.json\.[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/.test(entry.name))continue;
   if(!entry.isFile()||!/^[a-f0-9]{64}\.json$/.test(entry.name))throw gozarError('cleanup_debt','Unexpected cleanup reference entry');
-  rows.push(checkCleanupRecord(await readRecord(join(dir,entry.name)),home,entry.name));
+  names.push(entry.name);
  }
+ for await(const row of historyRecords(dir,names,(record,name)=>checkCleanupRecord(record,home,name),
+   {address:handle&&addressKey(handle),keyOf:terminalAddress}))rows.push(row);
  return rows;
 }
 export async function cleanupReferenceRecord({home,owner,handle}={},runtime={}){
  if(!['attached','session'].includes(handle?.kind))return null;
  try{home=await canonicalHome(home,false);}catch(error){if(error.code==='ENOENT')return null;throw error;}
- const rows=(await cleanupRecords(home)).filter(row=>row.scope.handle.kind===handle.kind&&row.scope.handle.id===handle.id);
+ const rows=(await cleanupRecords(home,{handle})).filter(row=>row.scope.handle.kind===handle.kind&&row.scope.handle.id===handle.id);
  if(!rows.length)return null;
  const row=rows.find(row=>sameHandle(row.scope.handle,handle));
  if(!row||owner!==undefined&&row.scope.owner!==owner)throw gozarError('route_conflict','Cleanup reference belongs to another handle or owner');
+ return admitCleanupReference(row,runtime);
+}
+export async function admitCleanupReference(row,runtime){
  const {cleanupAdmitted}=await import('./registry-lineage.mjs');
  // Once this library released the recorded use, that release is the record of its admission: the held use it proved is gone.
  // The release follows a recorded address removal, so a record still prepared is admitted like any other.
@@ -653,8 +673,4 @@ export async function retryCleanupReference(request,runtime){
   record.view={...record.resourceView,state:'released',routeState:'inactive',cleanup:cleanupRecovery({state:'confirmed'},record.resourceView?.handle)};
   record.phase='terminal';await atomicWrite(join(dir,name),record);return structuredClone(record.view);
  },{waitSeconds:30});
-}
-export async function listCleanupReferences({home,owner}={}){
- home=await canonicalHome(home,false);
- return (await cleanupRecords(home)).filter(row=>owner===undefined||row.scope.owner===owner).map(row=>structuredClone(row.view));
 }

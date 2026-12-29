@@ -9,6 +9,7 @@
 // owns provider I/O and the arithmetic of its slots.
 import { readdir, readFile, unlink, open } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
+import { historyRecords } from './history-reader.mjs';
 import { durableStatusPatience } from './durable-status-patience.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -1315,9 +1316,8 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   const records = (await allRecords(dir)).filter(record => routeId === undefined || record.routeId === routeId);
   if(routeId!==undefined&&!records.length)statusPatience.forget(dirname(dir),routeId);
   const stoppedRoutes = [];
-  for (const name of (await readdir(dir)).sort()) {
-    if (!/^[0-9a-f]{64}\.stopped$/.test(name)) continue;
-    const tombstone = await readRecord(join(dir, name));
+  const notes = (await readdir(dir)).filter(name => /^[0-9a-f]{64}\.stopped$/.test(name)).sort();
+  for await (const tombstone of historyRecords(dir, notes, value => value, { address: routeId, keyOf: note => note.routeId })) {
     if (routeId === undefined || tombstone.routeId === routeId) stoppedRoutes.push({ routeId: tombstone.routeId, stoppedAt: tombstone.stoppedAt, ...(tombstone.reason ? { reason: tombstone.reason } : {}), allow: `gozar allow --route ${tombstone.routeId}` });
   }
   if (!records.length) return { schemaVersion: 1, routes: [], stoppedRoutes };
