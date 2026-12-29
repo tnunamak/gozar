@@ -1447,7 +1447,8 @@ export class ManagedRun {
     if (record) this.runIdentity = { id: record.run.id, generation: record.run.generation };
     // An active route, or an outage that was still being retried: a run that never had its address has neither. Known before
     // anything is asked of a provider, so that whatever fails below is an outage of an address that the app had.
-    this.resumes = this.managed && !!record?.approval && !record.approval.endedAt && !STOPPING.has(record.run.phase) &&
+    this.resumes = this.managed && !!record?.approval && !record.approval.endedAt &&
+      record.run.phase !== 'stopping' && record.cleanup.certainty === 'settled' &&
       (record.run.phase === 'active' || !!record.downSince);
     if (record) record = await this.reconcile(record);
     // A stop cut short (the app died while stopping) is finished before anything starts.
@@ -1494,7 +1495,9 @@ export class ManagedRun {
         this.replacing = true;
         const removed = await this.removeRoute(record.run.handle);
         if (await this.removalOwed(removed, record)) throw await this.removalError('The retained route of the previous run could not be removed', removed);
-        await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null, downSince: null,
+        // A crash between retiring this run and seeding its replacement must still leave an outage.
+        await this.save(content => ({ ...content, run: { ...content.run, phase: 'stopped', setup: null }, journal: null, step: null,
+          downSince: this.resumes && !content.approval?.endedAt ? content.downSince ?? this.iso() : null,
           cleanup: { certainty: 'settled', debt: null } }));
         seed = { id: randomUUID(), generation: record.run.generation + 1 };
       }
@@ -1504,11 +1507,11 @@ export class ManagedRun {
     await this.save((content, current) => {
       const seedContent = { run: { id: seed.id, generation: seed.generation, operationId: null, handle: null, provider: null, phase: 'starting', setup: null },
         approval: current ? current.approval : null, origin: current ? current.origin : null,
-        downSince: null, cleanup: { certainty: 'settled', debt: null } };
+        downSince: this.resumes ? current.downSince : null, cleanup: { certainty: 'settled', debt: null } };
       if (!current) return seedContent;
       // An in-flight run without a handle keeps its identity; a stopped run is replaced by the fresh seed.
       if (current.run.id === seed.id && current.run.phase !== 'stopped')
-        return { ...content, run: { ...content.run, phase: 'starting' }, downSince: null, cleanup: { certainty: 'settled', debt: null } };
+        return { ...content, run: { ...content.run, phase: 'starting' }, cleanup: { certainty: 'settled', debt: null } };
       return seedContent;
     });
     // A setup the same run journalled continues where the person left it.

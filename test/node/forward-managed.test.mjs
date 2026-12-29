@@ -3109,3 +3109,21 @@ test(`a passing ${code} from ${method} at restart keeps the exact lasting addres
   assert.deepEqual((await s.state()).run.handle, handle);
   assert.equal(s.count('expose'), 1);
 });
+
+for (const phase of ['active', 'starting', 'stopped']) test(`a crash during replacement keeps the outage across restart from ${phase}`, async () => {
+  const record = inertRecord(phase === 'active' ? inertHandle : null);
+  record.run.phase = phase;
+  record.approval = { provider: 'fixture' };
+  record.downSince = phase === 'active' ? null : iso(50);
+  const f = inertManagedRun({ record, api: { closeRoute: async () => ({ cleanup: { state: 'confirmed' } }) } });
+  f.run.qualifiedRecovery = async () => null;
+  f.run.establish = async () => {}; // stop at the last write before opening
+  await f.run.startup();
+  const saved = f.record();
+  assert.equal(saved.run.phase, 'starting');
+  assert.equal(saved.downSince, record.downSince ?? iso(1000));
+  const next = inertManagedRun({ record: saved });
+  next.run.establish = async () => {};
+  await next.run.startup();
+  assert.equal(next.run.resumes, true);
+});
