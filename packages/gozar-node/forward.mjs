@@ -93,10 +93,24 @@ const REACHES = new Set(['internet', 'tailnet', 'lan', 'this-device', 'unknown']
 const DEFAULT_NEEDS = Object.freeze({ reach: 'internet', transport: 'https', addressMayChange: true });
 const REQUIREMENTS = Object.freeze({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] });
 const CONSENT_REFUSALS = ['consent_mismatch', 'consent_unknown', 'consent_expired', 'consent_required', 'candidate_stale'];
-// Route states (route-contract.d.ts) after which the SDK route no longer publishes and will not recover on
-// its own: released (terminal) and lost (a durable provider rule that vanished). Every other non-usable state
-// is an outage the route can still come back from; cleanup that is not 'none' is handled as loss as well.
+// The ordinary watch treats a terminal state or cleanup debt as a loss.
 const GONE_STATES = new Set(['released', 'lost']);
+
+// A managed lasting address can also finish a pause or an interrupted write.
+// Settle means close by exact handle with keepIfEnded, never allocate directly.
+// A failed read can carry old debt. Only a current mismatch can identify an edit.
+export function lastingAction({ state, reason, cleanupReason }) {
+  switch (state) {
+    case 'usable': case 'unverified': return 'check';
+    case 'creating': case 'suspending': return 'resume';
+    case 'suspended': return reason === 'ended-outside' ? 'settle' : 'resume';
+    case 'lost': case 'released': case 'releasing': case 'address_changed': return 'settle';
+    case 'uncertain': return cleanupReason === 'rule-changed' ? 'settle' : 'inspect';
+    case 'handing-back': return 'handover';
+    case 'unknown': default: return 'retry';
+  }
+}
+
 // Setup steps that the person does somewhere else, in a browser or on this computer. Answering one runs nothing: Gozar looks
 // whether it is done.
 const DONE_ELSEWHERE = new Set(['open-url', 'instructions']);
@@ -1752,13 +1766,14 @@ export class ManagedRun {
   }
 
   // The guard only observes. A yes and the guard never race to write approval or close a rule.
-  async guardLasting(signal) {
+  async guardLasting(signal, action) {
     while (!signal.aborted) {
       await this.nap(1000, signal);
       if (signal.aborted) return;
       try {
         const view = await this.readLasting();
-        if (GONE_STATES.has(view.state) || view.state === 'suspended' || await this.listener(view) === 'another program is listening') return;
+        if (lastingAction(view) !== action || view.state === 'suspended' ||
+            await this.listener(view) === 'another program is listening') return;
       } catch (error) { if (error.code === 'route_not_found') return; }
     }
   }
@@ -1784,8 +1799,18 @@ export class ManagedRun {
         }
         let view = await this.readLasting();
         this.checkFenced();
-        if (GONE_STATES.has(view.state) || view.reason === 'ended-outside') return null;
+        const action = lastingAction(view);
+        if (action === 'settle') return null;
         const saved = this.record.approval;
+        if (action === 'inspect' || action === 'handover' || action === 'retry') {
+          this.waitWords = action === 'inspect'
+            ? 'Check the forwarding rule with the provider. Gozar cannot tell who put it there. If it is no longer needed, remove it there. Gozar will check again.'
+            : action === 'handover' ? 'Confirm or cancel the hand-back of this address before using it again.'
+            : this.notReadyYet(view, saved)?.waitWords ?? 'Check that the provider is running and allows Gozar to read its forwarding rules. Gozar will check again.';
+          await this.markDown('provider');
+          await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.backoff(Math.min(attempt, 30)))));
+          continue;
+        }
         // A change of audience or an explicit switch of way cannot be met
         // by retrying the old provider. Close it before seeking a new offer.
         if ((view.properties.reach !== 'unknown' && view.properties.reach !== this.needs.reach) ||
@@ -1809,9 +1834,6 @@ export class ManagedRun {
           await this.markDown().catch(() => {});
           if (!await this.pauseLasting(warning ?? 'Closed while you decide.')) return null;
         }
-        if (view.state === 'unknown') throw this.notReadyYet(view, saved) ?? gozarError('provider_unavailable', 'The service cannot confirm this address yet');
-        if (!['usable', 'unverified', 'creating', 'suspending', 'suspended'].includes(view.state))
-          throw gozarError('route_conflict', 'The service cannot confirm ownership of this address');
         if (refresh && watched === this.handle && !this.paused && !view.consentChange && !view.verification?.failure &&
             view.consentFactsDigest === saved.factsDigest && listener === 'app answering' && this.viewQualifies(view))
           return { view };
@@ -1831,13 +1853,14 @@ export class ManagedRun {
           const help = !this.paused ? 'Your current address stays open while you decide.'
             : wrong ? 'The address is closed because another program is listening on the old port.' : 'The address is closed while you decide.';
           const fresh = await this.askApproval('durable', candidate, identity, approvalReason(saved, identity),
-            { help, moved: this.paused ? null : signal => this.guardLasting(signal) });
+            { help, moved: this.paused ? null : signal => this.guardLasting(signal, action) });
           if (!fresh) continue;
           // A stop at the provider during the question wins, even if the yes arrived first.
           if (!this.paused) {
             view = await this.readLasting();
-            if (GONE_STATES.has(view.state) || view.reason === 'ended-outside') return null;
-            if (view.state === 'suspended' || await this.listener(view) !== listener) continue;
+            const after = lastingAction(view);
+            if (after === 'settle') return null;
+            if (after !== action || view.state === 'suspended' || await this.listener(view) !== listener) continue;
           }
           this.checkFenced();
           await this.save(content => ({ ...content, approval: savedApproval(identity), step: null }));
@@ -1845,7 +1868,7 @@ export class ManagedRun {
         if (!samePort) return null; // This move has now been approved.
         if (this.paused && (view.consentChange || view.consentFactsDigest !== identity.factsDigest))
           view = await this.renewLasting(identity);
-        if (this.paused || ['creating', 'suspending'].includes(view.state)) view = await this.resumeLasting(identity);
+        if (this.paused || action === 'resume') view = await this.resumeLasting(identity);
         if (view.consentChange || view.consentFactsDigest !== identity.factsDigest) view = await this.renewLasting(identity);
         if (view.consentFactsDigest === identity.factsDigest && !view.verification?.failure && this.viewQualifies(view)) {
           this.waitWords = null;

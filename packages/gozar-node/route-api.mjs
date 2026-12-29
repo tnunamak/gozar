@@ -267,7 +267,9 @@ export function createRouteApi(deps = {}) {
     if (reply.generation !== handle.generation || reply.owner !== request.owner || reply.adapterId !== request.providerId)
       throw gozarError('route_conflict', 'The lasting address now belongs to a different route');
     const view = await observed(request, await durableView(reply));
-    return { ...view, targetCheck: reply.targetCheck, target: reply.target };
+    // A message is for display. Only the engine's reason distinguishes
+    // a changed receipted rule from one that cannot be attributed.
+    return { ...view, targetCheck: reply.targetCheck, target: reply.target, cleanupReason: reply.cleanupDebt?.reason };
   }, request));
 
   const api = {

@@ -5,7 +5,9 @@
     nice -n 19 npx -y everystate@0.4.2 -workers 4 LastingAddress.tla
   LastingAddressKeep.cfg checks progress. LastingAddressUnsafe.cfg removes the
   stop fence. Setting KeepWatching to FALSE simulates a watch that exits
-  on save failure. Rechecked against d5b76d9 and the repair in this change.
+  on save failure. LastingAddressEdit.cfg checks the managed response to a
+  provider edit, including a restart. Set HandleEdits to FALSE to reproduce
+  the endless retry in 909c215.
 
   The forward record keeps its exact handle until the durable record has an
   operation ID. Then it saves that ID alone before ensureRoute. Under the
@@ -17,7 +19,7 @@
 
   The provider step is one conditional write. Reads that can race a write
   are represented by refusal or outside close. With no running manager a
-  durable rule can stand until restart. No account switch, foreign takeover,
+  durable rule can stand until restart. No account switch,
   concurrent managers, clock, or proof age. Handle 2 means operation only.
   An open "done" hands off to the next watch. Progress assumes the app returns,
   successful reads, writes and proof, and no further stop, crash or edit.
@@ -26,7 +28,7 @@
   the first successful fresh allocation, without modelling its own failures.
 *)
 EXTENDS Naturals
-CONSTANTS StopFence, KeepWatching
+CONSTANTS StopFence, KeepWatching, HandleEdits
 VARIABLES phase, record, rule, change, yes, stop, op, handle, gen, outside, refused
 vars == <<phase, record, rule, change, yes, stop, op, handle, gen, outside, refused>>
 auth == <<change, yes, stop, outside>>
@@ -158,4 +160,44 @@ Ready == /\ yes = TRUE /\ outside = FALSE /\ stop = FALSE /\ change \in {"facts"
          /\ record = "suspended" /\ rule = "absent" /\ op \in BOOLEAN /\ handle = 0 /\ gen = 0 /\ refused = FALSE
 RecoverySpec == Ready /\ [][Progress]_vars /\ WF_vars(Progress)
 Back == <>(phase = "done" /\ rule = "8443")
+
+\* Cut the same run at the first read after a provider edit. A rename keeps
+\* the approved audience. A changed rule ends that approval. Without a
+\* receipt, even a change of just the public switch cannot be attributed.
+\* End at the next decision that the app can act on. No further read failures
+\* or edits except the person clearing a rule after the inspection message.
+EditInit == /\ change \in {"rename","renameGone","privateSwitch","redirect","noReceipt"}
+            /\ phase \in {"off","watch"} /\ stop = FALSE /\ yes = FALSE
+            /\ record = IF change = "noReceipt" THEN "creating" ELSE "active"
+            /\ rule = CASE change = "rename" -> "old"
+                        [] change = "renameGone" -> "absent"
+                        [] change = "redirect" -> "foreign"
+                        [] OTHER -> "private"
+            /\ outside = FALSE /\ refused = FALSE /\ op = TRUE /\ handle = 1 /\ gen = 1
+ReadEdit == /\ phase = "watch"
+            /\ phase' = IF ~HandleEdits THEN "watch" ELSE
+                          IF record = "creating" THEN "inspect" ELSE "settle"
+            /\ UNCHANGED <<auth,route,refused>>
+\* Re-read the recorded name before retiring it. A rule at another target
+\* is left alone. An unchanged old rule is removed before the new opening.
+SettleEdit == /\ phase = "settle" /\ record' = "empty"
+              /\ outside' = (rule # "old")
+              /\ rule' = IF rule = "foreign" THEN rule ELSE "absent"
+              /\ phase' = IF outside' THEN "ask" ELSE "rename"
+              /\ UNCHANGED <<change,yes,stop,refused,op,handle,gen>>
+NewName == /\ phase = "rename" /\ rule = "absent" /\ rule' = "new"
+           /\ record' = "active" /\ phase' = "done"
+           /\ UNCHANGED <<auth,refused,op,handle,gen>>
+PersonClears == /\ phase = "inspect" /\ rule' = "absent" /\ phase' = "settle"
+                /\ UNCHANGED <<record,op,handle,gen,auth,refused>>
+EditRestart == /\ phase = "off" /\ phase' = "watch" /\ UNCHANGED <<route,auth,refused>>
+EditNext == EditRestart \/ ReadEdit \/ SettleEdit \/ NewName \/ PersonClears
+EditSpec == EditInit /\ [][EditNext]_vars /\ WF_vars(EditNext)
+NoTakeover == /\ (change = "redirect" => rule = "foreign")
+              /\ (rule = "new" => change = "rename" /\ ~outside)
+              /\ (phase = "ask" => outside /\ rule \in {"absent","foreign"})
+              /\ (change = "noReceipt" /\ phase = "inspect" => rule = "private")
+EditProgress == /\ (change = "rename" => <>(phase = "done" /\ rule = "new"))
+                /\ (change # "rename" => <>(phase = "ask"))
+                /\ (change = "noReceipt" => <>(phase = "inspect"))
 ====

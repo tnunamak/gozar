@@ -229,6 +229,15 @@ program answers on the app's port, Gozar pauses forwarding and reserves the addr
 stops after removing a public rule but before it saves the pause, it asks again and the
 address may change. The route turns `on` only after a successful check.
 
+If the computer is renamed, managed `forward` checks the rule under the old name.
+If it still matches, Gozar removes it and can use the new name under the same
+approval when the provider, audience and other approved facts stay the same.
+If someone closed the public address, made it private or redirected it, Gozar
+asks again before opening a public address. A rule pointing to another app stays
+untouched. If Gozar lost the reply to a write and cannot tell who owns the rule,
+`down.words` tells the person to check it at the provider. Gozar keeps checking
+and opens nothing while ownership is unclear.
+
 The check of a session route ends at Gozar's own gate, so it does not say whether the app behind it still
 listens. Gozar therefore also looks every 5 seconds whether something accepts a connection on the app's port. While
 the port refuses, visitors get an error 502 and the route is `down` with `down.cause: 'app-not-listening'`. Gozar only shows

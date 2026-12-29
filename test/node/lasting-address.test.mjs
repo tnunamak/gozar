@@ -453,6 +453,22 @@ test('a refused pause while another program answers is retried without giving up
   assert.equal((await until(route, isOn)).address.url, url);
 });
 
+async function pausedAdoption(t) {
+  const w = await world(t, { state: 'Running', caps: CAPS, https: true });
+  const query = { schemaVersion: 1, home: w.home, owner: 'forward:demo', target: `127.0.0.1:${w.port}`,
+    usage: { kind: 'durable', routeId: 'adopted' }, providerId: 'tailscale-funnel',
+    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] } };
+  const [row] = (await w.gozar.catalogRoutes(query)).candidates;
+  const existing = await w.gozar.ensureRoute({ ...query, approval: { kind: 'route', consentFactsDigest: row.consentFactsDigest,
+    candidateToken: row.candidateToken, disclosureRevision: row.disclosure.revision } });
+  assert.equal(existing.operationId, null);
+  const route = w.start({ ...LASTING, adopt: existing.handle });
+  assert.equal((await until(route, now => asks(now) || isOn(now))).address?.url, existing.published);
+  await w.atPort('other');
+  await until(route, now => isDown(now) && now.exposure === 'none');
+  return { w, route, url: existing.published };
+}
+
 describe('recovery of a reserved slot', { concurrency: 4 }, () => {
 for (const phase of ['outage', 'recovery']) test(`a failed ${phase} save still leaves a watch that closes the address for another listener`, { timeout: 45000 }, async t => {
   const { w, route, url } = await onAt8443(t);
@@ -516,22 +532,6 @@ test('public to private closes the public address before asking about the tailne
   assert.equal((await until(next, isOn)).address.reach, 'tailnet');
   assert.deepEqual(open(w), []);
 });
-
-async function pausedAdoption(t) {
-  const w = await world(t, { state: 'Running', caps: CAPS, https: true });
-  const query = { schemaVersion: 1, home: w.home, owner: 'forward:demo', target: `127.0.0.1:${w.port}`,
-    usage: { kind: 'durable', routeId: 'adopted' }, providerId: 'tailscale-funnel',
-    requirements: { reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address: 'any', setup: 'none', protocols: [] } };
-  const [row] = (await w.gozar.catalogRoutes(query)).candidates;
-  const existing = await w.gozar.ensureRoute({ ...query, approval: { kind: 'route', consentFactsDigest: row.consentFactsDigest,
-    candidateToken: row.candidateToken, disclosureRevision: row.disclosure.revision } });
-  assert.equal(existing.operationId, null);
-  const route = w.start({ ...LASTING, adopt: existing.handle });
-  assert.equal((await until(route, now => asks(now) || isOn(now))).address?.url, existing.published);
-  await w.atPort('other');
-  await until(route, now => isDown(now) && now.exposure === 'none');
-  return { w, route, url: existing.published };
-}
 
 for (const when of ['right away', 'after readback']) test(`an adopted address can be stopped ${when} if the reopen applied but answered 500`, { timeout: 45000 }, async t => {
   const { w, route, url } = await pausedAdoption(t);
@@ -599,4 +599,119 @@ test('an adopted address survives a crash between the reopen and its receipt', a
   assert.equal((await next.stop()).cleanup.state, 'confirmed');
   assert.deepEqual(open(w), []);
 });
+});
+
+describe('changes at the provider', { concurrency: 4 }, () => {
+  for (const away of [false, true]) {
+    const when = away ? 'while the app is away' : 'while the app runs';
+    for (const reach of ['internet', 'tailnet']) test(`a renamed computer keeps the approved ${reach} audience ${when}`, async t => {
+      const w = await world(t, { state: 'Running', caps: CAPS, https: true });
+      const request = reach === 'internet' ? LASTING : { way: 'tailscale-private:durable', needs: { reach } };
+      const first = w.start(request);
+      await first.answer((await until(first, asks)).step, { approve: true });
+      await until(first, isOn);
+      if (away) await first.release({ deadlineMs: 2000 });
+      w.daemon.host = 'new.example-tailnet.ts.net';
+      w.daemon.version++;
+      const route = away ? w.start(request) : first;
+      const back = await until(route, now => asks(now) || now.error || now.address?.url.includes(w.daemon.host), 18000);
+      assert.equal(back.address?.reach, reach);
+      const rules = Object.keys(w.daemon.config.Web);
+      assert.equal(rules.length, 1);
+      assert.ok(rules[0].startsWith(w.daemon.host + ':'));
+      assert.deepEqual(open(w), reach === 'internet' ? rules : []);
+    });
+
+    for (const edit of ['made private', 'redirected']) test(`a public rule ${edit} ${when} ends approval`, async t => {
+      const { w, route } = await onAt8443(t);
+      if (away) await route.release({ deadlineMs: 2000 });
+      const slot = HOST + ':8443';
+      if (edit === 'made private') delete w.daemon.config.AllowFunnel[slot];
+      else w.daemon.config.Web[slot].Handlers['/'].Proxy = 'http://127.0.0.1:9';
+      w.daemon.version++;
+      const changed = structuredClone(w.daemon.config);
+      const next = away ? w.start(LASTING) : route;
+      const asked = await until(next, now => asks(now) || now.error, 18000);
+      assert.equal(asked.step?.reason, 'approval-ended');
+      if (edit === 'made private') assert.deepEqual(open(w), []);
+      else assert.deepEqual(w.daemon.config, changed);
+      await next.stop();
+      if (edit === 'redirected') assert.deepEqual(w.daemon.config, changed, 'stop leaves the other program alone');
+    });
+  }
+
+  test('an unreadable provider keeps the original address until the rules can be checked', async t => {
+    const { w, route, url, writes } = await onAt8443(t);
+    await route.release({ deadlineMs: 2000 });
+    const send = w.daemon.request;
+    w.daemon.request = request => request.method === 'GET' && request.path === '/localapi/v0/serve-config'
+      ? { status: 403, headers: {}, body: '' } : send(request);
+    const next = w.start(LASTING);
+    const down = await until(next, now => isDown(now) || asks(now) || isOn(now) || now.error);
+    assert.match(down.down?.words ?? '', /read its forwarding rules/);
+    assert.deepEqual(open(w), [HOST + ':8443']);
+    w.daemon.request = send;
+    assert.equal((await until(next, isOn)).address.url, url);
+    assert.equal(w.daemon.writes(), writes);
+  });
+
+  test('a changed rule while considering a move invalidates the pending approval', async t => {
+    const { w, route } = await onAt8443(t);
+    await route.release({ deadlineMs: 2000 });
+    const next = w.start({ ...LASTING, port: await w.another() });
+    assert.equal((await until(next, asks)).step.reason, 'changed');
+    delete w.daemon.config.AllowFunnel[HOST + ':8443'];
+    w.daemon.version++;
+    await until(next, now => now.step?.reason === 'approval-ended', 10000);
+    assert.deepEqual(open(w), []);
+  });
+
+  test('a private rule after a lost reopen reply needs a manual check before approval', async t => {
+    const { w, route } = await pausedAdoption(t);
+    const send = w.daemon.request, applied = Promise.withResolvers();
+    w.daemon.request = request => {
+      const reply = send(request);
+      if (request.method !== 'POST') return reply;
+      w.daemon.request = send;
+      delete w.daemon.config.AllowFunnel[open(w)[0]];
+      w.daemon.version++;
+      applied.resolve(structuredClone(w.daemon.config));
+      return { status: 500, headers: {}, body: '' };
+    };
+    await w.atPort('app');
+    const changed = await applied.promise;
+    const blocked = await until(route, now => asks(now) || isOn(now) || now.error || /check the forwarding rule/i.test(now.down?.words), 12000);
+    assert.equal(blocked.status, 'down');
+    assert.match(blocked.down.words, /remove/i);
+    assert.deepEqual(w.daemon.config, changed, 'a changed rule without a receipt cannot be claimed or removed');
+    w.daemon.config = {};
+    w.daemon.version++;
+    const asked = await until(route, now => asks(now) || isOn(now) || now.error);
+    assert.equal(asked.step?.reason, 'approval-ended');
+    assert.deepEqual(open(w), []);
+  });
+});
+
+test('every route state has a decision for a managed lasting address', async () => {
+  const { lastingAction } = await import('../../packages/gozar-node/forward.mjs');
+  const schema = JSON.parse(await readFile(new URL('../../runtime/route-catalog.schema.json', import.meta.url)));
+  const decisions = {
+    usable: 'check', unverified: 'check',
+    creating: 'resume', suspending: 'resume', suspended: 'resume',
+    lost: 'settle', released: 'settle', releasing: 'settle', address_changed: 'settle',
+    'handing-back': 'handover', unknown: 'retry', uncertain: 'inspect',
+  };
+  assert.deepEqual(Object.keys(decisions).sort(), [...schema.$defs.RouteView.properties.state.enum].sort());
+  for (const [state, action] of Object.entries(decisions)) assert.equal(lastingAction({ state }), action, state);
+  assert.equal(lastingAction({ state: 'suspended', reason: 'ended-outside' }), 'settle');
+  assert.equal(lastingAction({ state: 'uncertain', cleanupReason: 'rule-changed' }), 'settle');
+  for (const cleanupReason of ['unattributed-rule', 'readback-mismatch', 'write-outcome-unconfirmed', 'future-reason'])
+    assert.equal(lastingAction({ state: 'uncertain', cleanupReason }), 'inspect');
+  assert.equal(lastingAction({ state: 'creating', cleanupReason: 'write-outcome-unconfirmed' }), 'resume');
+  assert.equal(lastingAction({ state: 'suspending', cleanupReason: 'pause-outcome-unconfirmed' }), 'resume');
+  assert.equal(lastingAction({ state: 'unverified', cleanupReason: 'publication-write-unconfirmed' }), 'check');
+  for (const state of ['unknown', 'future-state']) {
+    // A failed read can still carry an old cleanup message. Only a fresh mismatch counts.
+    assert.equal(lastingAction({ state, cleanupReason: 'rule-changed' }), 'retry');
+  }
 });
