@@ -625,3 +625,13 @@ test('the last save of an ending session can still report cleanup owed', async t
   await assert.rejects(prior.open(), { code: 'route_conflict' });
   assert.equal((await json(prior.state)).lastView.cleanup.state, 'unconfirmed');
 });
+
+test('a failed look at the ending helper waits for the next slow poll', async t => {
+  let first;
+  const prior = await endingSession(t, async () => {
+    if (!first) { first = performance.now(); throw new Error('process lookup failed'); }
+    return 'after';
+  });
+  await assert.rejects(prior.open(), { code: 'setup_required', message: 'reached the next start' });
+  assert.ok(performance.now() - first >= 225);
+});

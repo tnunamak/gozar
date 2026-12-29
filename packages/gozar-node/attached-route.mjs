@@ -312,11 +312,19 @@ export async function openAttachedRoute(request, deps = {}) {
         const prior=await readJson(join(directory,'bootstrap.json'));
         if(prior) {
           const state=await readJson(join(directory,'state.json')),control=await readJson(join(directory,'control.json'));
-          const running=async()=>control?.startIdentity&&!await bootEnded(control.bootId,deps.bootId)&&await processIdentity(control.pid)===control.startIdentity;
+          const running = async () => {
+            try { return control?.startIdentity && !await bootEnded(control.bootId, deps.bootId) && await processIdentity(control.pid) === control.startIdentity; }
+            catch { return true; } // A failed lookup cannot prove the controller ended.
+          };
           let settled=prior.execution==='generic-session-v1'&&state?.handle?.id===prior.handle?.id&&state?.handle?.generation===prior.handle?.generation&&state?.lastView?.cleanup?.state==='confirmed';
-          let live=await running();
+          const until = performance.now() + ENDING_MS;
+          let live = await running();
           // A confirmed close is answered before its controller has exited. That controller holds nothing any more: wait for its end.
-          for(const until=performance.now()+ENDING_MS;live&&settled&&performance.now()<until;live=await running())await new Promise(resolve=>setTimeout(resolve,50));
+          while (live && settled && performance.now() < until) {
+            await new Promise(resolve => setTimeout(resolve, Math.min(250, until - performance.now())));
+            if (performance.now() >= until) break;
+            live = await running();
+          }
           // A final write while the controller was ending can still record cleanup debt.
           if (settled && !live) settled = isDeepStrictEqual(state, await readJson(join(directory, 'state.json')));
           if(!settled||live){
