@@ -1667,7 +1667,8 @@ export class ManagedRun {
     try { view = await this.api.routeStatus({ home: this.home, handle }); }
     catch (error) {
       const normalized = normalizeError(error);
-      if (retryUnavailable && normalized.code === 'provider_unavailable') throw normalized;
+      if (retryUnavailable && normalized.code !== 'route_not_found' && canPass(normalized))
+        throw gozarError('provider_unavailable', 'The retained route could not be read yet', null, normalized);
       if (['route_not_found', 'ambiguous_route', 'provider_unavailable', 'verification_failed', 'busy'].includes(normalized.code)) return null;
       throw normalized;
     }
@@ -1679,7 +1680,9 @@ export class ManagedRun {
     let current;
     try { current = await this.pinnedCandidate(kind, saved.provider); }
     catch (error) {
-      if (retryUnavailable && normalizeError(error).code === 'provider_unavailable') throw normalizeError(error);
+      const normalized = normalizeError(error);
+      if (retryUnavailable && normalized.code !== 'route_not_found' && canPass(normalized))
+        throw gozarError('provider_unavailable', 'The approved service could not be read yet', null, normalized);
       return null;  // no current SDK authority is read: conservative, the route is settled instead
     }
     if (!current) return null;

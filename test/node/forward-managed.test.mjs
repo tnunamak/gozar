@@ -3088,3 +3088,24 @@ test(`a ${kind} route taken back in doubt comes back with the same address after
   assert.equal(s.count('expose'), 1);
   assert.equal(s.count('closeRoute'), 0);
 });
+
+for (const [method, code] of [['catalogRoutes', 'busy'], ['catalogRoutes', 'verification_failed'], ['routeStatus', 'busy']])
+test(`a passing ${code} from ${method} at restart keeps the exact lasting address`, async t => {
+  const s = await scripted(t, { kind: 'durable' });
+  const first = s.start();
+  const approval = await until(first, x => x.status === 'needs-you' || x.error);
+  assert.ok(approval?.step, JSON.stringify(first.snapshot()));
+  await first.answer(answerOf(approval.step));
+  await until(first, x => x.status === 'on');
+  const handle = (await s.state()).run.handle;
+  await first.release();
+  const read = s.w.api[method];
+  s.w.api[method] = async request => { s.w.api[method] = read; return fails(code)(); };
+  const second = s.start();
+  t.after(() => second.stop().catch(() => {}));
+  assert.ok(await until(second, x => x.status === 'on' || x.error || s.count('closeRoute')));
+  assert.equal(s.count('closeRoute'), 0);
+  assert.equal(second.snapshot().status, 'on');
+  assert.deepEqual((await s.state()).run.handle, handle);
+  assert.equal(s.count('expose'), 1);
+});
