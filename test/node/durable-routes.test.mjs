@@ -6,6 +6,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import https from 'node:https';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -14,8 +15,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
+import { sessionRecipeEffects } from '../../packages/gozar-node/session-recipe.mjs';
 import { createServiceVerifier } from '../../packages/gozar-node/service.mjs';
-import { portHolders, reserveSession } from '../../packages/gozar-node/durable-route.mjs';
+import { portHolders, reserveSession, statusRoutes } from '../../packages/gozar-node/durable-route.mjs';
 import { selectAdoptable } from '../../adapters/providers/_shared/tailscale-adopt.mjs';
 import { serveListener } from '../../adapters/providers/_shared/tailscale-localapi.mjs';
 import { redeemConsentToken, consentBinding } from '../../packages/gozar-node/consent-token.mjs';
@@ -553,6 +555,7 @@ test('one unanswered look keeps a lasting address up in the same process; a wron
   w.app.removeAllListeners('request');
   w.app.on('request', (req, res) => {
     if (req.url.startsWith('/test-mode/')) { mode = req.url.slice('/test-mode/'.length); w.state.relayDown = mode === 'down'; res.end(); return; }
+    if (mode === 'restart') { res.writeHead(503).end(); return; }
     if (mode === 'wrong' || !verifier(req, res)) res.end('another app');
   });
   const before = await w.record(), writes = w.writes();
@@ -561,6 +564,9 @@ test('one unanswered look keeps a lasting address up in the same process; a wron
     assert.ok(reply.result, JSON.stringify(reply));
     return reply.result;
   };
+  const [prior, restart] = await looks('ok', 'restart');
+  assert.equal(restart.state, 'usable');
+  assert.equal(restart.verification.validUntil, prior.verification.validUntil);
   const [good, kept, again, keptAgain, wrong, after] = await looks('ok', 'down', 'ok', 'down', 'wrong', 'down');
   assert.equal(good.state, 'usable');
   assert.equal(kept.state, 'usable');
@@ -642,6 +648,10 @@ test('16. concurrent ensure, adopt and session for one listener or port with dis
   assert.equal((await w.run('ensure', { ...w.request, usage: { kind: 'durable', routeId: 'second' } })).error?.code, 'reserved');
   // A session for the same listener is refused before any detection runs: the session runtime's reservation names the holder.
   await assert.rejects(reserveSession({ home: w.home, port: w.app.address().port, providerResource: 'tailscale-https-port', providerPorts: [8443, 10000] }), { code: 'reserved' });
+  const session = sessionRecipeEffects({ directory: join(w.home, 'port-' + w.app.address().port), request: { target: w.target },
+    handle: { id: 'route:another-session' }, adapter: { operationalDefinition: { planVersion: 1, ownership: 'owned', recipes: { create: {} } } } });
+  await assert.rejects(session.executePlan({ readback: {} }), error =>
+    error.code === 'route_conflict' && error.nextAction.instructions.includes(`gozar status --home '${w.home}'`));
   await w.run('release', { routeId: 'coordinator' });
   // Concurrent: three valid contenders for one listener. A previous owner's rule on 10000 is
   // adoptable; the two ensures would create on 8443. Exactly one wins; the others are refused
@@ -677,6 +687,7 @@ test('17. removeService on a gozar-owned record is refused, and statusServices l
   await w.ensure();
   const reply = await w.run('removeService', { origin: w.origin });
   assert.match(reply.error.message, /releaseRoute/);
+  assert.ok(reply.error.message.includes(`gozar stop --route coordinator --home '${w.home}'`));
   assert.equal((await w.records()).length, 1);
   const listed = await w.run('statusServices', {});
   const durable = listed.result.routes.filter(route => route.ownership === 'gozar-owned');
@@ -810,6 +821,7 @@ test('20. hand-back then re-adopt with a newer generation keeps exactly one owne
   const mint = await w.mint({ origin: w.origin }, { intent: 'adopt' });
   const again = await w.run('adopt', { ...mint.query, approval: mint.approval, handover: { from: 'example-app', generation: 2 } });
   assert.equal(again.result.route.state, 'usable');
+  assert.ok(again.result.route.generation > 1);
   assert.equal(w.writes().length, 1);
   // A second hand-back gets a new transfer; replaying the first confirmation cannot delete it.
   const second = await w.run('release', { routeId: 'coordinator', mode: 'hand-back' });
@@ -897,7 +909,9 @@ test('23. after gozar stop --route ID, ensureRoute is refused with stopped_by_us
   await w.gozar('stop', '--route', 'coordinator');
   const before = w.writes().length;
   // Neither a plain ensure nor an ensure with a fresh approval but no reconsent clears the stop.
-  assert.equal((await w.run('ensure', w.request)).error.code, 'stopped_by_user');
+  const refusal = (await w.run('ensure', w.request)).error;
+  assert.equal(refusal.code, 'stopped_by_user');
+  assert.ok(refusal.message.includes(`gozar allow --route coordinator --home '${w.home}'`));
   const fresh = await w.mint();
   assert.equal((await w.run('ensure', { ...fresh.query, approval: fresh.approval })).error.code, 'stopped_by_user');
   // Reconsent without an approval is consent_required.
@@ -1028,7 +1042,9 @@ test('27. a user stop survives app release in every mode and a restart; it clear
   // consent_required, and neither spends the token. Both together adopt and clear the stop.
   const mint = await w.mint({ origin: w.origin }, { intent: 'adopt' });
   const handover = { from: 'example-app', generation: 1 };
-  assert.equal((await w.run('adopt', { ...mint.query, approval: mint.approval, handover })).error.code, 'stopped_by_user');
+  const refusal = (await w.run('adopt', { ...mint.query, approval: mint.approval, handover })).error;
+  assert.equal(refusal.code, 'stopped_by_user');
+  assert.ok(refusal.message.includes(`gozar allow --route coordinator --home '${w.home}'`));
   assert.equal((await w.run('adopt', { ...mint.query, reconsent: true, handover })).error.code, 'consent_required');
   assert.equal((await w.records()).length, 0);
   const listed = await w.gozar('status', '--json');
@@ -1100,13 +1116,14 @@ test('29. during hand-back ensure and adopt return handing_back; gozar stop stil
 
 // Owner-run exposure
 
-test('30. another program on the target still receives forwarded traffic, and status says so with gozar stop as the next action', async t => {
+test('30. an unexpected service reply warns that traffic still goes to this port, without guessing who answered', async t => {
   const w = await world(t);
   await w.ensure();
   const port = w.app.address().port;
   await close(w.app);
   const none = (await w.gozar('status', '--json')).json.durableRoutes[0];
   assert.equal(none.targetCheck, 'nothing listening');
+  assert.match(none.caution, /restarting.*check again/i);
   assert.equal(none.exposure, 'owner-run');
   assert.equal(none.forwards, `forwards to ${w.target} whether or not example-app is running`);
   const squatter = http.createServer((req, res) => res.end('squatter'));
@@ -1114,11 +1131,12 @@ test('30. another program on the target still receives forwarded traffic, and st
   // The provider rule still forwards: the design does not prevent this.
   assert.equal(forwardTarget(w.state.config, dnsName, 8443, { publicVantage: true }), `http://${w.target}`);
   const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
-  assert.equal(json.targetCheck, 'another program is listening');
-  assert.equal(json.nextAction, 'gozar stop --route coordinator');
-  assert.match(json.warning, /Another program is listening/);
+  assert.equal(json.targetCheck, "the app's answer could not be checked");
+  assert.equal(json.nextAction, `gozar stop --route coordinator --home '${w.home}'`);
+  assert.ok((await w.gozar('status', '--home', w.home)).stdout.includes(json.nextAction));
+  assert.match(json.warning, /may reach another program.*restart.*check again/i);
   const text = (await w.gozar('status')).stdout;
-  for (const field of ['owner-run', `forwards to ${w.target} whether or not example-app is running`, 'another program is listening', 'gozar stop --route coordinator'])
+  for (const field of ['owner-run', `forwards to ${w.target} whether or not example-app is running`, "the app's answer could not be checked", 'gozar stop --route coordinator'])
     assert.ok(text.includes(field), `${field} missing from:\n${text}`);
 });
 
@@ -1130,9 +1148,56 @@ test('30b. an app that is only slow is not called another program, and nobody is
   w.app.on('request', (request, response) => setTimeout(() => answer(request, response), 3300));
   const json = (await w.gozar('status', '--json')).json.durableRoutes[0];
   assert.equal(json.targetCheck, 'no answer in time');
+  assert.match(json.caution, /restarting.*check again.*may reach another program/i);
   assert.equal(json.warning, undefined);
   assert.equal(json.nextAction, undefined);
   assert.equal(json.state, 'usable');
+});
+
+for (const reply of [302, 404, 503, 'reset']) {
+  test(`30c. an app restarting with ${reply} is not mistaken for another program`, async t => {
+    const w = await world(t);
+    await w.ensure();
+    const [answer] = w.app.listeners('request');
+    w.app.removeAllListeners('request');
+    w.app.on('request', (req, res) => {
+      if (reply === 'reset') req.socket.destroy();
+      else res.writeHead(reply).end();
+    });
+    const status = async () => (await w.gozar('status', '--json')).json.durableRoutes[0];
+    const during = await status();
+    assert.equal(during.targetCheck, "the app's answer could not be checked");
+    assert.match(during.caution, /restarting.*may reach another program/);
+    assert.ok((await w.gozar('status')).stdout.includes(during.caution));
+    assert.equal(during.warning, undefined);
+    assert.equal(during.nextAction, undefined);
+    w.app.removeAllListeners('request');
+    w.app.on('request', answer);
+    const recovered = await status();
+    assert.equal(recovered.targetCheck, 'app answering');
+    assert.equal(recovered.caution, undefined);
+    assert.equal(w.writes().length, 1);
+  });
+}
+
+test('30d. a refusal between the port check and the service check means nothing is listening', async t => {
+  const w = await world(t);
+  await w.ensure();
+  const port = w.app.address().port;
+  await close(w.app);
+  // The TCP probe succeeds just before the app leaves. The HTTP check uses the real, now closed port.
+  const probe = net.createServer(socket => socket.end());
+  await listen(probe);
+  t.after(() => new Promise(resolve => probe.close(resolve)));
+  const connect = net.createConnection;
+  const attempt = t.mock.method(net, 'createConnection', options => {
+    assert.equal(options.port, port);
+    return connect({ ...options, port: probe.address().port });
+  }, { times: 1 });
+  const { routes } = await statusRoutes({ home: w.home }, { adapters: [] });
+  assert.equal(attempt.mock.callCount(), 1);
+  assert.equal(routes[0].targetCheck, 'nothing listening');
+  assert.equal(routes[0].warning, undefined);
 });
 
 test('31. the node DNS name changes while no Gozar call runs: status shows address_changed and never reports the new origin', async t => {
@@ -1633,7 +1698,7 @@ test('ended outside: `gozar allow`, which the refusal names, opens the same addr
   w.edit(state => { state.config = {}; });
   const refused = await again(w);
   assert.equal(refused.error?.code, 'stopped_by_user');
-  assert.match(refused.error.message, /gozar allow --route coordinator/);
+  assert.ok(refused.error.message.includes(`gozar allow --route coordinator --home '${w.home}'`));
   await w.gozar('allow', '--route', 'coordinator', '--yes');
   assert.equal((await again(w)).result?.route.state, 'usable');
   assert.deepEqual(w.state.config, opened);
@@ -1875,7 +1940,9 @@ test('who closed it: our exact rule put back by hand is not called closed, is no
   const rule = structuredClone(w.state.config);
   assert.equal((await suspend(w)).result?.route.state, 'suspended');
   w.edit(state => { state.config = structuredClone(rule); });
-  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
+  const release = (await w.run('release', { routeId: 'coordinator' })).result;
+  assert.equal(release.removed, false);
+  assert.equal(release.cleanupDebt.reason, 'rule-still-present');
   assert.deepEqual(w.state.config, rule, 'a release leaves a rule that is not ours');
 });
 
@@ -1969,7 +2036,9 @@ test('another account: an address that Gozar paused is not opened in the other a
   w.edit(home);
   assert.equal((await w.run('suspend', { routeId: 'coordinator' })).result?.route.state, 'suspended');
   w.edit(away());
-  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true, 'nothing of it stands anywhere');
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.cleanupDebt.reason, 'other-account');
+  w.edit(home);
+  assert.equal((await w.run('release', { routeId: 'coordinator' })).result?.removed, true);
 });
 
 test('another account: a stop by the user is finished by the next start in the right account', async t => {
@@ -2690,7 +2759,7 @@ test('41. S8 crashes before and after delete retain the receipt until confirmed;
   }
 });
 
-test('stopped durable tombstone refuses cleanup confirmation without terminal ownership evidence', async t => {
+test('completed user stop confirms only its exact generation, while a stop alone proves nothing', async t => {
   const w = await world(t);
   const created = await w.ensure();
   assert.equal(created.result.route.state, 'usable');
@@ -2700,11 +2769,9 @@ test('stopped durable tombstone refuses cleanup confirmation without terminal ow
   const handle = { kind: 'durable', id: 'coordinator', generation: 1 };
   for (let repeat = 0; repeat < 2; repeat++) {
     assert.equal((await w.run('apiSuspend', { handle })).error?.code, 'stopped_by_user');
-    // A stop tombstone is revocation, not provider absence for this generation: this route has no terminal operation journal,
-    // so a handle names no retained evidence and Gozar claims no confirmed removal (0.4 releaseRoute contract).
     const closed = await w.run('apiClose', { handle, mode: 'remove' });
-    assert.equal(closed.error?.code, 'route_not_found', JSON.stringify(closed));
-    assert.equal(closed.result, undefined);
+    assert.equal(closed.result?.cleanup.state, 'confirmed', JSON.stringify(closed));
+    assert.equal((await w.run('apiClose', { handle: { ...handle, generation: 2 }, mode: 'remove' })).error?.code, 'route_not_found');
     assert.deepEqual((await w.run('release', { routeId: 'coordinator', mode: 'remove' })).result,
       { schemaVersion: 1, routeId: 'coordinator', removed: false, providerRemoved: false, cleanupDebt: null });
     assert.equal((await w.run('ensure', w.request)).error?.code, 'stopped_by_user');
@@ -2715,7 +2782,9 @@ test('stopped durable tombstone refuses cleanup confirmation without terminal ow
   }
   assert.equal(providerState(), before);
   const missing = { ...handle, id: 'never-created' };
-  for (const operation of ['apiSuspend', 'apiClose']) assert.equal((await w.run(operation, { handle: missing, mode: 'remove' })).error?.code, 'route_not_found');
+  assert.equal((await w.run('apiSuspend', { handle: missing })).error?.code, 'route_not_found');
+  await w.gozar('stop', '--route', missing.id);
+  assert.equal((await w.run('apiClose', { handle: missing, mode: 'remove' })).error?.code, 'route_not_found');
   const fresh = await w.mint();
   assert.equal((await w.run('ensure', { ...fresh.query, approval: fresh.approval, reconsent: true })).result?.route.state, 'usable');
   await w.run('release', { routeId: 'coordinator' });
@@ -2767,4 +2836,17 @@ test('adoption transfers removal ownership: release deletes the existing rule', 
   assert.equal(w.writes().length, 0);
   assert.equal((await w.run('release', { routeId: 'coordinator' })).result.providerRemoved, true);
   assert.equal(forwardTarget(w.state.config, dnsName, 8443), null);
+});
+
+test('a close interrupted after provider removal recovers from the releasing record, then from its receipt', async t => {
+  const w = await world(t);
+  const { route } = (await w.ensure()).result;
+  const handle = { kind: 'durable', id: route.routeId, generation: route.generation };
+  const remove = () => w.run('apiClose', { handle, mode: 'remove' });
+  w.state.crash = 'after-apply';
+  assert.equal((await remove()).crashed, 'SIGKILL');
+  assert.equal((await w.record()).state, 'releasing');
+  assert.equal((await remove()).result.cleanup.state, 'confirmed');
+  assert.equal((await remove()).result?.cleanup.state, 'confirmed');
+  assert.equal(w.writes().length, 2);
 });

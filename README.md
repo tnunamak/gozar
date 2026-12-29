@@ -161,7 +161,13 @@ npx --package=@tnunamak/gozar@0.9.2 gozar status --port 3000
 npx --package=@tnunamak/gozar@0.9.2 gozar stop --port 3000
 ```
 
-`status` lists every session, service route and durable route in the home, from fresh observation. `stop` closes the session recorded for that port, or reports cleanup it could not confirm. A session request must explicitly set its lifetime; there is no default. Sessions run in a background controller, so returning to the shell does not stop them. A provider can remove or rename an address earlier, especially the anonymous localhost.run relay, which can change its URL within minutes. Do not keep sharing a previous URL when status stops publishing it. A session recorded by an earlier Gozar version is shown as history; Gozar does not run an earlier controller. Closing it stops only what its journal proves, and anything else is reported as cleanup debt with a stop command.
+If you used `expose --home DIR`, pass the same `--home DIR` to `status`, `stop` and `allow`. It takes precedence over `GOZAR_HOME`. Suggested commands include that folder. If a folder selected by `--home` or `GOZAR_HOME` is missing, `status`, `stop --route` and `allow` report an error. If there is no session on the requested port, even when the folder is missing, `stop` names the port and exits with code 3. With `--json`, it returns `route_not_found` in `error.code`.
+
+`status` lists sessions, attached addresses (ngrok, Cloudflare), service routes and durable routes in the home. It keeps attached addresses in the list until closure is confirmed. `--port N` filters sessions and attached addresses by local port. `--route ID` selects a durable route.
+
+To close an attached address, end the program that opened it. While its controller is running, you can also save the handle shown by `status` in a file and run `gozar close --handle-file FILE --home DIR`. If the controller is gone, Gozar cannot use the file to close the address. Check the provider dashboard and disable the address there if it is still open.
+
+`stop --port N` closes the session recorded for that port or reports cleanup it could not confirm. A session request must explicitly set its lifetime; there is no default. Sessions run in a background controller, so returning to the shell does not stop them. A provider can remove or rename an address earlier, especially the anonymous localhost.run relay, which can change its URL within minutes. Do not keep sharing a previous URL when status stops publishing it. A session recorded by an earlier Gozar version is shown as history; Gozar does not run an earlier controller. Closing it stops only what its journal proves, and anything else is reported as cleanup debt with a stop command.
 
 ## Providers
 
@@ -316,14 +322,16 @@ Keep `GOZAR_HOME` separate from `.gozar-route-example`; the latter belongs only 
 - `getRoutePreferences` and `setRoutePreferences` keep the user's provider order as `preferenceRef` values or `providerId` values. `runSetupAction` runs one setup action the user approved. `resolveClientAddress` turns a proven connection into a client address, or says why it cannot.
 - The route functions behave the same on Linux and macOS. On any other platform every candidate is `unsupported`.
 
-For a durable route, suspend before closing the local listener. This removes forwarding while keeping the address and consent for the next start. A crash does not suspend automatically. See [Suspend and resume](docs/design/durable-routes.md#suspend-and-resume) for refusal and recovery details.
+Use one Gozar version per home. Older versions can discard the history that keeps a saved handle from closing a newer address. Mixing versions, downgrading or restoring an older or incomplete copy of the home can reuse handle numbers. In those cases, check the current addresses with `gozar status` before you close anything and discard old handles.
+
+For a durable route, suspend before closing the local listener. This removes forwarding while keeping the address and consent for the next start. A crash does not suspend automatically. If the app does not answer the check, it may be restarting or visitors may be reaching another program. Check what is listening on the port. Use the stop command shown by `status` to turn off forwarding. See [Suspend and resume](docs/design/durable-routes.md#suspend-and-resume) for refusal and recovery details.
 
 | Route API | What it does |
 | --- | --- |
 | `ensureRoute(query)` | Creates with approval, or resumes the pinned durable route without new approval and verifies it. |
 | `suspendRoute({ home, handle })` | Removes a durable route's rule and retains its reservation. Returns `suspended` with `published: null`. |
 | `routeStatus({ home, handle })` | Reads current state; a suspended route stays suspended. |
-| `closeRoute({ home, handle, mode: 'remove' })` | Releases the route and its reservation. A later creation needs approval. |
+| `closeRoute({ home, handle, mode: 'remove' })` | Releases the route and its reservation. Retrying a confirmed durable close can recover the latest removal, including a completed `gozar stop --route`, even without an operation ID. A later creation needs approval and gets a new generation. An old handle cannot close it. |
 
 The same requests run from the command line. Each command reads its request from files, prints one JSON envelope on stdout (`watch` prints one event per line) and writes progress to stderr. Files that hold an approval or a secret must be private (mode 0600). In the table, `gozar` stands for `npx --package=@tnunamak/gozar@0.9.2 gozar` (or a global install), and FILE, NAME, ACTION_ID, DIR, N and REF are your values.
 
@@ -567,7 +575,7 @@ Registered service routes do not have Gozar session expiry, but their uptime dep
 **No published address, route changed, or cleanup is pending:** Choose the status and cleanup commands for the kind of route you opened:
 
 - **Temporary session:** Use its local port with `gozar status --port 3000 --json` and `gozar stop --port 3000 --json` (replace `3000` with the recorded port). See [Share a local service](#share-a-local-service).
-- **Attached or durable route:** Keep its exact retained handle. Check it with `routeStatus({ home, handle })` or `gozar route-status --handle-file FILE --json`; use `gozar close --handle-file FILE --json` to withdraw it and retry cleanup. For a durable route you can also use its route ID with the [durable status and stop commands](docs/service-routes.md#durable-routes-gozar-owned).
+- **Attached or durable route:** Keep its exact retained handle. Check it with `routeStatus({ home, handle })` or `gozar route-status --handle-file FILE --json`; use `gozar close --handle-file FILE --json` to withdraw it and retry cleanup. If an attached controller is gone, check the address with the provider and disable it there if necessary. For a durable route you can also use its route ID with the [durable status and stop commands](docs/service-routes.md#durable-routes-gozar-owned).
 - **Registered existing HTTPS service:** Use its exact HTTPS origin with `gozar service status --origin "$ORIGIN" --json` or `gozar service remove --origin "$ORIGIN" --json`. See the [service-route guide](docs/service-routes.md). Removing the record does not stop your service or remove your proxy, DNS, or other infrastructure.
 
 Share only the current verified `published` address for Gozar-managed routes. If it is `null`, stop sharing it and remove the old link from your app. Keep the exact cleanup reference (port, retained handle or durable route ID, or service origin) until the relevant cleanup or record removal is confirmed; retry when the result calls for it. Start a fresh `expose` only after owned cleanup is confirmed.

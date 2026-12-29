@@ -23,7 +23,7 @@ import { reserveSession, narrowSessionReservation } from './durable-route.mjs';
 import { fixtureSpawn } from './fixture-spawn.mjs';
 import { PublicRelayVerifier } from './public-relay.mjs';
 import { fixtureInterfaceObserver, runtimeFailure } from './adapter-runtime.mjs';
-import { cliCommand } from './cli-command.mjs';
+import { cliCommand, statusCommand } from './cli-command.mjs';
 import { gozarError, instructionAction } from './error-normalizer.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -168,7 +168,7 @@ export function sessionRecipeEffects({ adapter, readContext, request, handle, di
     } catch (error) {
       if (error.code !== 'reserved') throw error;
       throw refused(gozarError('route_conflict', 'A durable route already holds this listener or every provider port this route may use. Existing listeners were left untouched.',
-        instructionAction('free-route-port', 'Release the durable route', 'Stop the durable route that holds the port (`gozar status` lists it), then start this route again.')));
+        instructionAction('free-route-port', 'Release the durable route', 'Stop the durable route that holds the port (`' + statusCommand('status', null, home) + '` lists it), then start this route again.')));
     }
     journal = new Journal(directory); await journal.load();
     // An earlier session of this port that never stopped is retired first, from its journal. Only then may a new one allocate.

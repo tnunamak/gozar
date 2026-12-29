@@ -6,11 +6,11 @@ import {canonicalHome,trustedDirectory,privateDirectory,readRecord,withExclusive
 import {isProcessLockName} from './process-lock.mjs';
 import {atomicWrite} from './journal.mjs';
 import {canonicalDigest,peekConsentGrant} from './consent-token.mjs';
-import {unknownProperties,projectSession,projectDurable,projectExternal,recoveryHistory,propertiesFor} from './route-view.mjs';
+import {unknownProperties,projectSession,projectDurable,projectExternal,recoveryHistory,releasedView,propertiesFor} from './route-view.mjs';
 import {ownershipFor} from './adapter-runtime.mjs';
 import {enrichRoute} from './embedding-state.mjs';
 import {releaseRecordedConfigurationUse} from './runtime-configuration-use.mjs';
-import {gozarError,instructionAction} from './error-normalizer.mjs';
+import {gozarError,instructionAction,normalizeError,errorTargets} from './error-normalizer.mjs';
 import {cleanupRecovery} from './embedding-projections.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const optionalRead=async path=>{try{return await readRecord(path);}catch(error){if(error.code==='ENOENT')return null;throw error;}};
@@ -26,7 +26,8 @@ export function startingRoute(handle,target,operationId){
 function newHandle(request){
  if(request.usage.kind==='attached')return {kind:'attached',id:`att_${randomBytes(8).toString('hex')}`,generation:1};
  if(request.usage.kind==='session'){const port=request.target.split(':').at(-1);return {kind:'session',id:`port-${port}:${randomUUID()}`,generation:1};}
- return {kind:'durable',id:request.usage.routeId,generation:1};
+ // A starting or refused request has no claim on a future allocation. Live generations start above zero.
+ return {kind:'durable',id:request.usage.routeId,generation:0};
 }
 // Fresh proofs this incarnation may attempt for a route with no controller before the replay settles as recovery.
 const REPROOF_ATTEMPTS=3;
@@ -54,7 +55,7 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
   const origin=request.origin??grant?.origin??(prior?.view.handle.kind==='external'?prior.view.handle.id:null);
   if(external&&!origin)throw gozarError('consent_required','An owner route needs the approved exact origin');
   const handle=external?{kind:'external',id:origin,generation:1}:newHandle(request);
-  if(handle.kind==='durable'){const existing=await optionalRead(join(home,'routes',hash(handle.id)+'.json'));if(existing)handle.generation=existing.generation;}
+  if(handle.kind==='durable'){const existing=await optionalRead(join(home,'routes',hash(handle.id)+'.json'));if(existing?.owner===request.owner)handle.generation=existing.generation;}
   const value={schemaVersion:1,owner:request.owner,operationId:request.operationId,intent,intentDigest,phase:'starting',view:startingRoute(handle,request.target,request.operationId)};
   await atomicWrite(path,value);winner=true;return value;
  },{waitSeconds:30});
@@ -188,7 +189,13 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
    if(delayed.expired)return atDeadline();
   }
  }
- try{const view={...await run(record.view.handle),operationId:request.operationId};record.view=view;record.phase='allocated';return await persist(record);}
+ try{
+  const view=await run(record.view.handle);
+  // ensure may have returned an existing durable rule. Its own operation receives the close receipt.
+  if(view.handle?.kind==='durable' && view.operationId && view.operationId!==request.operationId)
+   record.durableOperationId=view.operationId;
+  record.view={...view,operationId:request.operationId};record.phase='allocated';return await persist(record);
+ }
  catch(error){
   record.phase='recovery';let recovered=error.route;
   if(!recovered)try{recovered=await status({home,handle:record.view.handle});}catch(statusError){
@@ -201,9 +208,18 @@ export async function withRouteOperation(request,{registryId,embeddingServices,a
     }catch{}
    }
   }
+  // A missing approval refuses a new address before allocation. Generation zero alone is not proof:
+  // a failed replacement can still have a provider rule to account for.
+  if(!recovered&&record.view.handle.kind==='durable'&&record.view.handle.generation===0&&!request.approval&&error.code==='consent_required'){
+   recovered=releasedView(record.view,record.view.handle);
+   recovered.cleanup.message='Nothing was opened.';
+  }
   record.view=recovered?{...recovered,operationId:request.operationId}:{...record.view,state:'uncertain',routeState:'cleanup-unconfirmed',cleanup:{state:'unconfirmed',nextAction:null},published:null};
   // A failure whose own view confirms cleanup (a refusal before any resource existed) is settled, not retained as recovery debt.
   if(recovered&&record.view.cleanup?.state==='confirmed')record.phase='terminal';
+  // Mapping e.g. port_occupied to route_conflict creates a new error. Attach the recovery handle
+  // to that error so a caller need not reconstruct this request from an earlier route's receipt.
+  if(record.view.handle.kind==='durable'&&Object.hasOwn(errorTargets,error.code))error=normalizeError(error);
   error.route=await persist(record);throw error;
  }
 }
@@ -382,7 +398,7 @@ export async function retryRecordedReferenceCleanup({home,handle,owner}={},runti
  },{waitSeconds:30});
 }
 
-/** Missing route files are not absence evidence; only exact terminal journals are. */
+/** A missing route file alone proves nothing. Check the matching operations. */
 export async function retainedOperationView({home,handle,owner}={}){
  if(!['durable','attached','session'].includes(handle?.kind))return null;
  let dir;
@@ -399,15 +415,26 @@ export async function retainedOperationView({home,handle,owner}={}){
   matches.push(record);
  }
  if(!matches.length)return null;
- // A nonterminal sibling is not erased by a terminal snapshot of another operation.
- const debt=matches.find(record=>record.phase!=='terminal'||record.view.state!=='released'||record.view.cleanup?.state!=='confirmed');
+ // Older releases reused generations. Only an explicit link from a successful ensure to the exact
+ // operation that owned this rule lets two requests share a confirmed removal.
+ const terminal=record=>record.phase==='terminal'&&record.view.state==='released'&&record.view.cleanup?.state==='confirmed';
+ const receipts=matches.filter(terminal);
+ const debt=matches.find(record=>!terminal(record)&&!(
+  handle.kind==='durable'&&record.phase==='allocated'&&record.view.cleanup?.state==='none'&&
+  receipts.some(receipt=>receipt.owner===record.owner&&receipt.operationId===record.durableOperationId)));
  if(debt)return recoveryHistory(structuredClone(debt.view),'Retained operation has no confirmed provider absence; retry cleanup with the original provider available.');
- return structuredClone(matches[0].view);
+ // The bare handle cannot tell us which of several old operations the caller meant.
+ if(handle.kind==='durable'&&matches.length>1){
+  const closed=releasedView(null,handle);
+  if(handle.generation===0)closed.cleanup.message='Nothing was opened.';
+  return closed;
+ }
+ return structuredClone(receipts[0].view);
 }
 
 /**
  * Whether `view` is the confirmed end of an earlier opening of a durable address that has a record again.
- * A new record starts at generation 1, so the generation alone cannot order two openings; the operation can.
+ * Legacy records restarted at generation 1, so compare operation IDs when both are known.
  */
 function endedBefore(view,standing){
  if(!standing||view.state!=='released'||view.cleanup?.state!=='confirmed')return false;

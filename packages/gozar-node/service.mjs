@@ -4,6 +4,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { readFileSync } from 'node:fs';
 import {AsyncLocalStorage} from 'node:async_hooks';
+import { statusCommand } from './cli-command.mjs';
 import { atomicWrite } from './journal.mjs';
 import { statusRoutes, durableRouteAt } from './durable-route.mjs';
 import { gozarError, normalizeError,instructionAction } from './error-normalizer.mjs';
@@ -167,7 +168,7 @@ async function removeServiceUnguarded({ origin, home = defaultHome(),expectedGen
   const removed = await mutate(home, origin, async dir => {
     // A Gozar-owned record must never be deleted while its provider route stays live.
     const owned = await durableRouteAt(dirname(dir), origin);
-    if (owned) throw Object.assign(new Error(`Route ${owned} is gozar-owned; remove it with releaseRoute({ routeId: '${owned}' }) or \`gozar stop --route ${owned}\``), { code: 'gozar_owned' });
+    if (owned) throw Object.assign(new Error(`Route ${owned} is gozar-owned; remove it with releaseRoute({ routeId: '${owned}', home: ${JSON.stringify(dirname(dir))} }) or \`${statusCommand('stop', owned, dirname(dir))}\``), { code: 'gozar_owned' });
     const name = filename(origin), path = join(dir, name);
     let record;try { record=await stored(path, name); }
     catch (error) { if (error.code === 'ENOENT') return false; throw error; }

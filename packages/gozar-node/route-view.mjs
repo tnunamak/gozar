@@ -194,13 +194,13 @@ const defaults = {
   durable: {
     async status({ home, handle }, { adapters, observe } = {}) {
       const { statusRoutes } = await import('./durable-route.mjs');
-      const route = (await statusRoutes({ routeId: handle.id, home }, { adapters, observe })).routes[0];
+      const route = (await statusRoutes({ routeId: handle.id, home }, { adapters, observe, expectedGeneration: handle.generation })).routes[0];
       if (!route) throw gozarError('route_not_found', `No durable route ${handle.id}`);
       return route;
     },
-    async close({ home, handle, keepIfEnded }, { adapters } = {}) {
+    async close({ home, handle, owner, keepIfEnded }, { adapters } = {}) {
       const { releaseRoute } = await import('./durable-route.mjs');
-      return releaseRoute({ routeId: handle.id, mode: 'remove', home, expectedGeneration: handle.generation, keepIfEnded: keepIfEnded === true }, { adapters });
+      return releaseRoute({ routeId: handle.id, mode: 'remove', home, owner, expectedGeneration: handle.generation, keepIfEnded: keepIfEnded === true }, { adapters });
     },
   },
   // A recorded session of an earlier Gozar version. This version never runs its controller: status is the recorded
