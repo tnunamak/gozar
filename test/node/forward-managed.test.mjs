@@ -3199,3 +3199,11 @@ test('an outage is announced once even if its first save fails and the next look
   await Promise.resolve();
   assert.deepEqual(events, [['down', iso(1000)], ['back', iso(1000)]]);
 });
+
+test('a failed start shows the next action in its snapshot', async () => {
+  const action = { id: 'fix', kind: 'instructions', instructions: 'Try the fixture again.' };
+  const { run } = inertManagedRun();
+  run.startup = async () => { throw Object.assign(new Error('fixture'), { code: 'setup_required', nextAction: action }); };
+  await rejects(run.begin(), 'setup_required');
+  assert.deepEqual(run.snapshot().error.nextAction, action);
+});

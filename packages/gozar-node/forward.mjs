@@ -434,6 +434,7 @@ const STAGE_WORDS = Object.freeze({ checking: 'Checking the ways this app can be
 
 /** What a failed start shows: the typed code, its message, and the per-provider rows of a requirements error. */
 const publicFailure = error => ({ code: error.code, message: error.message,
+  ...(error.nextAction && { nextAction: structuredClone(error.nextAction) }),
   ...(Array.isArray(error.unmet) ? { unmet: structuredClone(error.unmet) } : {}) });
 
 function reconnectPolicy(reconnect) {

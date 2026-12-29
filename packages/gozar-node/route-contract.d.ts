@@ -915,7 +915,7 @@ export type RouteSnapshot = {
   /** The operation id of the current start or rebuild, as a host's own origin acknowledgment receives it. */
   operationId: string | null;
   /** Why a start ended: its typed code, message and, for requirements_unsatisfied, the per-provider rows. */
-  error: null | { code: GozarErrorCode; message: string; unmet?: ForwardUnmet[] };
+  error: null | { code: GozarErrorCode; message: string; nextAction?: Action; unmet?: ForwardUnmet[] };
 };
 
 /** The managed route `forward.start` returns at once. */
