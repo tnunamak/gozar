@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - An app that uses `forward` keeps its lasting address when the app restarts, stops answering for a while, asks for approval, or when a check fails for a moment. Before, the person could get a new address, and the one they had shared stopped working. If another program answers on the app's port, Gozar pauses forwarding and reserves the address. If Gozar stops after closing a public address but before saving the pause, it cannot tell who closed it. It asks again, and the address may change.
+- After the computer gets a new name, an app that uses `forward` opens its address again under that name. If somebody made the public address private or pointed it at another program, Gozar asks before it opens it again. If Gozar cannot tell who set a rule, it leaves the rule alone and says what to check.
 - `gozar status`, `route-status`, `routes` and `close` stay quick on a computer that has opened and closed thousands of addresses.
 - `gozar expose` for an attached address ends with an error if its input closes before the address is ready. If its cleanup fails, it prints the command that closes the address, with the folder that it was opened in.
 - With one current version and an intact home, retrying a durable close cannot remove an address opened later under the same name. Gozar saves the removal before it forgets the route, even without an operation ID. Retrying after an interruption can finish the close. A completed user stop also counts. If a matching rule comes back after a pause, Gozar leaves it in place and reports that the address is still open.
