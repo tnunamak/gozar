@@ -619,7 +619,18 @@ export async function cleanupReferenceRecord({home,owner,handle}={},runtime={}){
  if(!row||owner!==undefined&&row.scope.owner!==owner)throw gozarError('route_conflict','Cleanup reference belongs to another handle or owner');
  return admitCleanupReference(row,runtime);
 }
-export async function admitCleanupReference(row,runtime){
+// Confirmation can replace a pending record while the listing holds the old
+// descriptor. Reopen just that name, without rescanning the cleanup directory.
+export async function currentCleanupReference(row,runtime){
+ if(row.phase!=='terminal'){
+  const {home,handle}=row.scope,name=cleanupKey(handle)+'.json';
+  const current=checkCleanupRecord(await readRecord(join(await cleanupDirectory(home),name)),home,name);
+  if(current.scopeDigest!==row.scopeDigest)throw gozarError('route_conflict','Cleanup scope changed');
+  row=current;
+ }
+ return admitCleanupReference(row,runtime);
+}
+async function admitCleanupReference(row,runtime){
  const {cleanupAdmitted}=await import('./registry-lineage.mjs');
  // Once this library released the recorded use, that release is the record of its admission: the held use it proved is gone.
  // The release follows a recorded address removal, so a record still prepared is admitted like any other.

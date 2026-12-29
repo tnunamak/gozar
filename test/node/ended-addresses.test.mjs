@@ -226,3 +226,29 @@ test('a port filter preserves bootstrap errors and skips unrelated session reads
   await writeFile(join(home, 'port-12', 'bootstrap.json'), '{');
   await assert.rejects(inspect(), SyntaxError);
 });
+
+test('listing sees cleanup confirmed during the final read of an unconfirmed record', async t => {
+  const { home, add, api } = await fixture(t);
+  const { cleanup, ref } = await add(0);
+  await write(ref, { ...cleanup, phase: 'resource-removed',
+    view: { ...cleanup.view, state: 'uncertain', cleanup: { state: 'unconfirmed' } } });
+  const replacement = join(home, 'replacement');
+  await write(replacement, cleanup);
+  const open = fs.openSync;
+  let reads = 0;
+  fs.openSync = (path, ...args) => {
+    const fd = open(path, ...args);
+    // The descriptor still reads the old bytes after another writer commits.
+    if (path === ref && ++reads === 2) fs.renameSync(replacement, ref);
+    return fd;
+  };
+  syncBuiltinESMExports();
+  try {
+    const { routes } = await api.listRoutes({ home });
+    assert.ok(reads >= 2);
+    assert.deepEqual(routes, [cleanup.view]);
+  } finally {
+    fs.openSync = open;
+    syncBuiltinESMExports();
+  }
+});

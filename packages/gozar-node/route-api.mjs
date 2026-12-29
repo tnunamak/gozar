@@ -29,7 +29,7 @@ import { setupConsentReview,consentSnapshot,safeSetupAction,needsSetupOperation 
 import { runSetupOperation, readSetupOperation, cancelSetupOperation } from './setup-operations.mjs';
 import {offeredConfiguration,readConfigurationDraft,clearConfigurationInput} from './embedding-setup.mjs';
 import {withRouteOperation,routeGuidanceScope,listRecordedRoutes,recordOperationView,operationReferenceForRoute,retainedOperationView,recordPendingReferenceCleanup,retryRecordedReferenceCleanup,referenceCleanupDebt} from './route-operations.mjs';
-import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,admitCleanupReference} from './route-operations.mjs';
+import {cleanupReferenceRecord,prepareCleanupReference,recordCleanupRemoval,retryCleanupReference,currentCleanupReference} from './route-operations.mjs';
 import {freeRouteHost,attachedCleanupReference,attachedRemovalEvidence,finishCleanupController,attachedReplayProgress} from './attached-route.mjs';
 import {withServiceContext,reviewExternalConsent,approveExternalConsent} from './service.mjs';
 import {validateSocketDirectory} from './runtime-sockets.mjs';
@@ -163,12 +163,10 @@ export function createRouteApi(deps = {}) {
     const address=handle=>JSON.stringify([handle.kind,handle.id]);
     const views=new Map(base.routes.map(view=>[key(view.handle),view]));
     const latest=new Map(base.routes.map(({handle})=>[address(handle),handle.generation]));
-    // The final lifecycle pass already validated each name, scope, receipt and
-    // handle. Admission by this registry is still required for each kept row.
-    for(const current of retained){
-      const view=current.view;
+    for(const record of retained){
+      const view=record.view;
       if(latest.get(address(view.handle))>view.handle.generation)continue;
-      await admitCleanupReference(current,context);
+      const current=await currentCleanupReference(record,context);
       // Preparation is only fallback metadata; it cannot erase a live observation.
       if(current.phase!=='prepared'||!views.has(key(view.handle)))views.set(key(view.handle),current.view);
     }
