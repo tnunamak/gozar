@@ -54,6 +54,7 @@ export function fakeTailscaled({ state = 'NeedsLogin', caps = [], https = false,
         CertDomains: daemon.https ? [daemon.host] : null };
     },
     run(args) {
+      if (process.env.GOZAR_TAILSCALED_SOCKET && args[0] === `--socket=${process.env.GOZAR_TAILSCALED_SOCKET}`) args = args.slice(1);
       daemon.calls.push(args.join(' '));
       if (daemon.state === 'missing') return { stdout: '', stderr: 'tailscale: command not found', exitCode: 127 };
       if (daemon.state === 'not started') return { stdout: '', stderr: 'failed to connect to local tailscaled; it doesn\'t appear to be running', exitCode: 1 };
