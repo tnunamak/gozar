@@ -67,7 +67,7 @@ for (const [name, [providerId, first, second, ...rest]] of Object.entries(OPEN))
     const failure = await w.expose(await w.approvedRequest()).then(() => null, error => error);
     assert.equal(failure?.code, 'requirements_unsatisfied', failure?.message);
     assert.match(failure.message, new RegExp(all.length === 2 ? `${first} and ${second}` : all.join(', ')));
-    assert.match(JSON.stringify(failure.nextAction), new RegExp(`${first}`));
+    assert.deepEqual(failure.nextAction.instructions.match(/\d+/g), all.map(String));
     assert.deepEqual(await writes(w), [], 'no listener was started, so no port was touched');
     assert.deepEqual((await w.fake.read()).config, before);
     assert.deepEqual(Object.keys((await w.fake.read()).foreground), []);

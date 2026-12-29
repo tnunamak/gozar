@@ -4,11 +4,12 @@ import http from 'node:http';
 import net from 'node:net';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,chmod,lstat,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,chmod,lstat,rm,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createGozar} from '@tnunamak/gozar';
 import {createTestingGozar,fakeRegistry} from '@tnunamak/gozar/testing';
 import {loadAdapters} from '../../packages/gozar-node/adapter-runtime.mjs';
+import {releasedView} from '../../packages/gozar-node/route-view.mjs';
 import {listRecordedRoutes} from '../../packages/gozar-node/route-operations.mjs';
 
 // This file uses admitted routes only. No synthetic verified journal, timer override,
@@ -151,6 +152,14 @@ test('generic session cached enumeration preserves real admitted proof and close
    const rows=(await listRecordedRoutes({home:f.home,owner:q.owner},deps)).routes;
    assert.equal(rows.length,1);currentParity(rows[0],status);
   }
+  // A stale release in the saved state cannot override the same live controller.
+  const path=join(f.home,route.handle.id.split(':')[0],'state.json');
+  const saved=await readFile(path);
+  try{
+   await writeFile(path,JSON.stringify({...JSON.parse(saved),phase:'released',lastView:releasedView(status,route.handle)}));
+   const listed=await api.listRoutes({home:f.home,owner:q.owner});
+   currentParity(listed.routes[0],status);
+  }finally{await writeFile(path,saved);}
   // Exact observed interval; an autonomous proof event must be investigated, not hidden.
   assert.deepEqual(await events(),before,'owning enumeration interval adds no start/proof');
   await controls(f.home,q.owner,deps,route.handle);

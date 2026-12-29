@@ -61,8 +61,7 @@ export function expose(options) {
 export async function status(options = {}) {
   const { sessionInventory } = await import('./session-directory.mjs');
   const home = await canonicalHome(options.home ?? defaultHome(), false);
-  const sessions = await sessionInventory(home);
-  return { schemaVersion: 1, sessions: options.port === undefined ? sessions : sessions.filter(item => item.port === options.port) };
+  return { schemaVersion: 1, sessions: await sessionInventory(home, options.port) };
 }
 /** Closes the one session recorded for `port`, through the runtime that owns its record. */
 export async function stop(options = {}) {

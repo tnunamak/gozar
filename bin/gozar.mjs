@@ -51,15 +51,15 @@ async function requireHome(home) {
 }
 
 // Every session, attached address, service route and durable route in one home. Each entry is a fresh observation.
-async function inventory(home, routeId, explicitHome) {
+async function inventory(home, routeId, { explicitHome, port }) {
   if (explicitHome) await requireHome(home);
   const { statusRoutes } = await import('../packages/gozar-node/durable-route.mjs');
   const { routes: durableRoutes, stoppedRoutes } = await statusRoutes({ routeId, home });
   if (routeId !== undefined) return { schemaVersion: 1, attachedRoutes: [], durableRoutes, stoppedRoutes };
   const { statusServices } = await import('../packages/gozar-node/service.mjs');
   const { sessionInventory, attachedInventory } = await import('../packages/gozar-node/session-directory.mjs');
-  const [sessions, attachedRoutes] = [await sessionInventory(home), await attachedInventory(home)];
-  const serviceRoutes = (await statusServices({ home })).routes.filter(route => route.ownership === 'external-owned');
+  const [sessions, attachedRoutes] = [await sessionInventory(home, port), await attachedInventory(home)];
+  const serviceRoutes = (await statusServices({ home, ownerKeptOnly: true })).routes.filter(route => route.ownership === 'external-owned');
   return { schemaVersion: 1, sessions, attachedRoutes, serviceRoutes, durableRoutes, stoppedRoutes };
 }
 function renderInventory(reply, home) {
@@ -145,12 +145,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (options.command === 'status') {
     // An unreadable home is reported inside the inventory, with a failing exit; it is never read as "no routes".
-    const reply = await inventory(home, options.route, options.home !== undefined || process.env.GOZAR_HOME !== undefined).catch(error => ({ schemaVersion: 1, error: error.message }));
+    const reply = await inventory(home, options.route, { explicitHome: options.home !== undefined || process.env.GOZAR_HOME !== undefined, port: options.port }).catch(error => ({ schemaVersion: 1, error: error.message }));
     if (reply.error) process.exitCode = 1;
-    else if (options.port) {
-      reply.sessions = reply.sessions.filter(item => item.port === options.port);
-      reply.attachedRoutes = reply.attachedRoutes.filter(item => item.target?.endsWith(`:${options.port}`));
-    }
+    else if (options.port) reply.attachedRoutes = reply.attachedRoutes.filter(item => item.target?.endsWith(`:${options.port}`));
     console.log(options.json ? JSON.stringify(reply) : renderInventory(reply, home));
     return;
   }

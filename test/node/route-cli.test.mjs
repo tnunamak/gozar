@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { PassThrough } from 'node:stream';
 import { createRouteApi } from '../../packages/gozar-node/route-api.mjs';
 import { exitCodeFor, routeMain } from '../../packages/gozar-node/route-cli.mjs';
-import { approvalFrom, cli, durableWorld, fakeRegistry, journeyRoot, network } from './journey-world.mjs';
+import { approvalFrom, cli, durableWorld, exec, fakeRegistry, journeyRoot, network } from './journey-world.mjs';
 import { assertShape, fixtures } from './route-schema-check.mjs';
 
 let world;
@@ -305,20 +305,149 @@ test('expose ends by itself when the route is closed elsewhere', async t => {
   assert.deepEqual(await w.writesSeen(), ['create', 'remove'], 'the held route is not closed a second time');
 });
 
-// The process itself must end, not only the command in it: what it held for the route would keep it alive. Its input stays open.
-test('the process that holds a route ends after the route was closed elsewhere', async t => {
+async function spawnAttached(t, input, flags, { damageCleanup = false, customHome = false } = {}) {
   const w = await fakeRegistry(world, t);
+  const home = customHome ? join(w.root, "app's home") : w.home;
+  if (customHome) await mkdir(home, { mode: 0o700 });
   const api = createRouteApi({ manifest: w.manifest, root: w.root, expose: { controllerModule: w.controller } });
-  const queryFile = await privateFile(join(w.root, 'query.json'), w.attached());
-  const approvalFile = await privateFile(join(w.root, 'approval.json'), approvalFrom(await api.catalogRoutes(w.attached())).approval);
+  const queryFile = await privateFile(join(w.root, 'query.json'), w.attached({ home: undefined }));
+  const approvalFile = await privateFile(join(w.root, 'approval.json'), approvalFrom(await api.catalogRoutes(w.attached({ home }))).approval);
   const module = name => JSON.stringify(new URL(`../../packages/gozar-node/${name}`, import.meta.url).href);
   const child = spawn(process.execPath, ['--import', network, '--input-type=module', '-e', `
     import { createRouteApi } from ${module('route-api.mjs')};
     import { routeMain } from ${module('route-cli.mjs')};
     const { manifest, root, controllerModule } = JSON.parse(process.env.GOZAR_TEST_REGISTRY);
-    process.exitCode = await routeMain(process.argv.slice(1), { api: createRouteApi({ manifest, root, expose: { controllerModule } }) });`,
-  'expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', '--json'], { env: w.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const api = createRouteApi({ manifest, root, expose: { controllerModule } });
+    if (${damageCleanup}) {
+      const { mkdir, writeFile } = await import('node:fs/promises');
+      const { once } = await import('node:events');
+      const open = api.expose;
+      api.expose = async request => {
+        const view = await open(request);
+        const dir = request.home + '/reference-cleanup';
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeFile(dir + '/damaged', 'bad', { mode: 0o600 });
+        const closed = once(process.stdin, 'close');
+        process.stdin.destroy();
+        await closed;
+        return view;
+      };
+    }
+    process.exitCode = await routeMain(process.argv.slice(1), { api });`,
+  'expose', '--query-file', queryFile, '--approval-file', approvalFile, '--wait', 'verified', ...flags,
+  ...(customHome ? ['--home', home] : [])], { env: { ...w.env, GOZAR_HOME: w.home }, stdio: [input, 'pipe', 'pipe'] });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  return { w, api, child, home };
+}
+
+for (const flags of [[], ['--json']]) {
+  test(`attached expose with closed stdin refuses to publish an address (${flags[0] ?? 'text'})`, async t => {
+    // 'ignore' connects the child to /dev/null, as in a scheduled command.
+    const { w, child } = await spawnAttached(t, 'ignore', flags);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const code = await heldCode(new Promise(resolve => child.once('close', resolve)));
+    assert.equal(code, 1, stderr);
+    if (flags.length) {
+      const body = envelope({ stdout });
+      assertShape('GozarError', body);
+      assert.equal(body.error.code, 'invalid_input');
+      assert.match(body.error.message, /keep stdin open/i);
+    } else {
+      assert.equal(stdout, '');
+      assert.match(stderr, /keep stdin open/i);
+    }
+    assert.deepEqual(await w.writesSeen(), []);
+  });
+}
+
+for (const customHome of [false, true]) for (const flags of [[], ['--json']]) {
+  test(`attached startup with damaged cleanup tries removal, reports the handle and exits (${flags[0] ?? 'text'}, ${customHome ? '--home' : 'default'})`, async t => {
+    const { w, api, child, home } = await spawnAttached(t, 'pipe', flags, { damageCleanup: true, customHome });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 8000);
+    const code = await new Promise(resolve => child.once('close', resolve));
+    clearTimeout(timer);
+    const id = (await readdir(join(home, 'attached'))).find(name => name.startsWith('att_'));
+    const handle = { kind: 'attached', id, generation: 1 };
+    const damage = join(home, 'reference-cleanup', 'damaged');
+    try {
+      assert.deepEqual(await w.writesSeen(), ['create', 'remove']);
+      assert.equal(code, 1, stderr);
+      const original = `Save this handle in FILE and run gozar close --handle-file FILE in the same home.\n${JSON.stringify(handle)}`;
+      let record, command;
+      if (flags.length) {
+        const body = envelope({ stdout });
+        assertShape('GozarError', body);
+        assert.equal(body.error.code, 'cleanup_debt');
+        assert.deepEqual(body.route.handle, handle);
+        assert.equal(body.route.published, null);
+        assert.equal(body.error.nextAction.instructions, original);
+        record = body.error.nextAction.record;
+        command = body.error.nextAction.instructions.match(/gozar close --handle-file FILE/)?.[0];
+      } else {
+        assert.equal(stdout, '');
+        if (!customHome) assert.ok(stderr.includes(original), stderr);
+        else {
+          const lines = stderr.split('\n');
+          record = JSON.parse(lines.find(line => line.startsWith('{')));
+          command = lines.find(line => line.startsWith('gozar close '));
+        }
+      }
+      if (customHome) {
+        assert.deepEqual(record, { home, handle });
+        assert.ok(command);
+        await privateFile(join(w.root, 'FILE'), record);
+        await privateFile(join(w.root, 'registry.json'), w.manifest);
+        await rm(damage);
+        // Run the printed command unchanged with the test registry and a different default home.
+        const { stdout } = await exec('/bin/sh', ['-c', `gozar() { "$CLI" "$@" --registry-file registry.json --registry-root "$PWD"; }\n${command}`],
+          { cwd: w.root, env: { ...w.env, CLI: cli, GOZAR_HOME: w.home }, timeout: 10000 });
+        const closed = JSON.parse(stdout);
+        assert.deepEqual(closed.handle, handle);
+        assert.equal(closed.cleanup.state, 'confirmed');
+      } else assert.equal(record, undefined);
+    } finally {
+      await rm(damage, { force: true });
+      await api.closeRoute({ home, handle, mode: 'remove' });
+    }
+  });
+}
+
+for (const state of ['confirmed', 'unconfirmed']) {
+  test(`attached expose never advertises a route if stdin ends during startup (cleanup ${state})`, async t => {
+    const w = await fakeRegistry(world, t);
+    const query = await privateFile(join(w.root, 'query.json'), w.attached());
+    const approval = await privateFile(join(w.root, 'approval.json'), { kind: 'route' });
+    const stdin = new PassThrough();
+    const handle = { kind: 'attached', id: 'fixture', generation: 1 };
+    const closes = [];
+    const api = {
+      expose: async () => {
+        stdin.end();
+        await new Promise(resolve => setImmediate(resolve));
+        return { handle };
+      },
+      closeRoute: async request => { closes.push(request); return { handle, cleanup: { state } }; },
+    };
+    let stdout = '';
+    const code = await heldCode(routeMain(['expose', '--query-file', query, '--approval-file', approval, '--json'], {
+      api, stdin, stdout: { write: line => { stdout += line; } }, stderr: { write() {} },
+    }));
+    assert.equal(code, 1);
+    const body = envelope({ stdout });
+    assert.equal(body.error.code, state === 'confirmed' ? 'invalid_input' : 'cleanup_debt');
+    assert.deepEqual(body.route.handle, handle);
+    assert.deepEqual(closes, [{ home: w.home, handle, mode: 'remove' }]);
+  });
+}
+
+// The process itself must end, not only the command in it: what it held for the route would keep it alive. Its input stays open.
+test('the process that holds a route ends after the route was closed elsewhere', async t => {
+  const { w, api, child } = await spawnAttached(t, 'pipe', ['--json']);
   let errors = ''; child.stderr.on('data', chunk => { errors += chunk; });
   const ended = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
   const envelope = await new Promise((resolve, reject) => {
