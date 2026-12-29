@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {pathToFileURL, fileURLToPath} from 'node:url';
 
 // The README example is extracted verbatim and run against a recording stand-in for the package.
 // It checks the example's own control flow (recovery order), not the real route runtime.
@@ -119,11 +119,11 @@ async function seedHome(t) {
   return home;
 }
 // Runs the extracted example once in `home`; the app intent file under home persists between runs.
-async function exec(home, env, operationId = '', approval = 'y') {
+async function exec(home, env, operationId = '', approval = 'y', deadlineMs = 8_000) {
   const log = join(home, 'calls.jsonl');
   await writeFile(log, '');
   const child = spawn(process.execPath, [join(home, 'route-example.mjs')], {
-    cwd: home, stdio: ['pipe', 'pipe', 'pipe'], timeout: 8_000,
+    cwd: home, stdio: ['pipe', 'pipe', 'pipe'],
     env: {PATH: process.env.PATH, HOME: home, GOZAR_HOME: join(home, 'state'), FAKE_LOG: log, FAKE_OPERATION_ID: operationId, ...env},
   });
   let out = '', err = '';
@@ -142,8 +142,15 @@ async function exec(home, env, operationId = '', approval = 'y') {
   });
   child.stderr.on('data', d => { err += d; });
   const code = await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', resolve);
+    const finish = callback => value => { clearTimeout(timer); callback(value); };
+    const timer = setTimeout(() => {
+      // The ChildProcess belongs to this capture, never a process found by name.
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      reject(new Error('README example timed out after ' + deadlineMs + 'ms'));
+    }, deadlineMs);
+    child.once('error', finish(reject));
+    child.once('close', finish(resolve));
   });
   const calls = (await readFile(log, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line));
   return {code, out, err, calls, names: calls.map(c => c.name)};
@@ -294,4 +301,45 @@ test('embedding guide durably journals exact intent and closes only its retained
   retained = { ...retained, handle };
   assert.equal((await recoverAndClose(args)).cleanup.state, 'confirmed');
   assert.deepEqual(calls, ['catalog', 'intent', 'expose', 'ack', 'handle', 'list', 'list', 'handle', 'close']);
+});
+
+
+test('package README links to the repository for unpackaged guides', () => {
+  for (const path of ['docs/library-ux.md','docs/design/provider-setup.md']) {
+    assert.ok(readme.includes('https://github.com/tnunamak/gozar/blob/main/'+path));
+    assert.ok(!readme.includes(']('+path));
+  }
+});
+
+test('a captured README example which does not settle fails at the deadline', async t => {
+  const home = await seedHome(t);
+  // This child is our own test fixture. It would close itself well after
+  // the deadline even if the capturing helper has no deadline yet.
+  await writeFile(join(home,'route-example.mjs'), "process.on('SIGTERM',()=>{});setTimeout(()=>{},900);");
+  await assert.rejects(exec(home, {}, '', 'y', 150), /README example timed out/);
+});
+
+
+test('obsolete live harness commands refuse before lock or workspace creation', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'legacy-harness-refusal-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  // A fixture-owned lock makes the OLD harness stop before any provider
+  // helper, route, or network operation. Keep and compare its exact contents.
+  const lock=join(dir,'gozar-drop1a-live.lock'), work=join(dir,'work');
+  await writeFile(lock,'fixture lock');
+  const env={...process.env,GOZAR_TEST_TMPDIR:dir};
+  for(const [file,args] of [
+    ['run.mjs',['--live','--localhost-run','--adapter-id','localhost-run']],
+    ['drop1a.mjs',['--route','localhost-run','--work-directory',work]]
+  ]) {
+    const result=spawnSync(process.execPath,[fileURLToPath(new URL('../../harness/'+file,import.meta.url)),...args],{env,encoding:'utf8',timeout:5000});
+    assert.ifError(result.error);
+    assert.notEqual(result.status,0);
+    const report=JSON.parse(result.stdout);
+    assert.match(report.missingPrecondition??report.error,/route-contract migration required/);
+    assert.equal(report.realRoute,false);
+    assert.equal(report.zeroOwnedResidue,undefined);
+    assert.equal(await readFile(lock,'utf8'),'fixture lock');
+    await assert.rejects(readFile(work),{code:'ENOENT'});
+  }
 });

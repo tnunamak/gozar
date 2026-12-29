@@ -44,7 +44,6 @@ try {
   let probeDirectory;
   if (relayMode) {
     assert.equal(extra.length, 0, 'bridge options require remote-executor mode');
-    await import('./public-relay-service.mjs');
   } else {
     const options = {
       'probe-directory': { type: 'string' },
@@ -66,6 +65,7 @@ try {
     probeDirectory = resolve(bridge.values['probe-directory']);
     assert.equal(probeDirectory, join(resolve(values['work-directory']), 'private-probes'), 'watch only this run’s owned private probe channel');
   }
+  throw new Error('Live route-contract migration required: the removed port-form expose/health cannot be used; a current approved query and retained route handle are required. No live helper started.');
   await mkdir((process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests')), { recursive: true });
   directory = values['work-directory'] ? resolve(values['work-directory']) : await mkdtemp(join(process.env.GOZAR_TEST_TMPDIR ?? join(homedir(), '.cache', 'gozar', 'tests'), 'gz-drop1a-'));
   await mkdir(directory, { recursive: true }); report.directory = directory;
@@ -197,7 +197,7 @@ finally {
         report.independentIngress.serviceAfterStop = await probe({ origin: ingress.origin, nonce: dummy.nonce, request: createPinnedPublicRequest({ origin: ingress.origin, resolvedIp: report.publicRelay.resolvedIp, timeoutMs: 10000 }) });
       }
     }
-    report.zeroOwnedResidue = true; clean = true;
+    if (releaseLock) { report.zeroOwnedResidue = true; clean = true; }
   } catch (error) { report.result = 'failed'; report.cleanupError = error.stack; }
   finally {
     try {

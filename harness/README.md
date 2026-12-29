@@ -30,7 +30,7 @@ The harness uses the same pinned transport for `tools/list`, a `tools/call` that
 
 ## Live route checks
 
-**Known gap (0.5.2):** `harness/run.mjs` and `harness/drop1a.mjs` still drive the removed `expose --port`, `health` and `detect` commands for their live paths, so those live paths cannot run until they are ported to the route-contract commands. Their offline checks (`--fake-effects`, `--inspect`, and the refusal checks in `test/e2e/drop1-modes.test.mjs`) do not call those commands. No live evidence in this repository was produced by the unified session runtime.
+**Known gap (0.5.2):** `harness/run.mjs` and `harness/drop1a.mjs` still drive the removed `expose --port`, `health` and `detect` commands for their live paths, so those live paths cannot run until they are ported to the route-contract commands. The live entry points now refuse before taking the lock or starting a helper, without claiming a route or cleanup proof. Their offline checks (`--fake-effects`, `--inspect`, and the refusal checks in `test/e2e/drop1-modes.test.mjs`) do not call those commands. No live evidence in this repository was produced by the unified session runtime.
 
 The following commands are historical examples, not a runnable live runbook until the harness is ported:
 
