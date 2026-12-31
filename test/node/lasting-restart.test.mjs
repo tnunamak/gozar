@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { createForward } from '../../packages/gozar-node/forward.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
+import { managedDurableStatus } from '../../packages/gozar-node/route-api.mjs';
 import { until } from './helpers.mjs';
 import { world } from './tailscale-world.mjs';
 
@@ -115,4 +116,17 @@ test('restart at each save before the first write preserves a first opening unti
     await next.stop();
     assert.equal(open(w), 0);
   }
+});
+
+test('a confirmed stop supersedes an unknown status reading', async t => {
+  const w = await world(t, running);
+  const route = w.start(lasting);
+  await start(route);
+  await route.release();
+  const api = { ...w.gozar, [managedDurableStatus]: async () => ({ state: 'unknown' }) };
+  const next = w.keep(createForward(api, { home: w.home }).start(w.request(lasting)));
+  await wait(next, now => now.status === 'down');
+  assert.equal(open(w), 1);
+  const off = await next.stop();
+  assert.deepEqual([off.status, off.cleanup.state, open(w), off.exposure], ['off', 'confirmed', 0, 'none']);
 });

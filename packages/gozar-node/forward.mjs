@@ -2642,6 +2642,7 @@ export class ManagedRun {
     // The cause that came first is shown, as for any outage.
     const targetGone = this.targetGone && !(this.downSince && this.downSince < this.targetGone) ? this.targetGone : null;
     const debt = record?.cleanup?.certainty === 'unconfirmed' || this.unsavedDebt;
+    const confirmed = !debt && this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled';
     const status = address ? 'on'
       : debt ? 'cleanup-unconfirmed'
       : this.closing && !this.released && !this.stopped ? 'stopping'
@@ -2654,7 +2655,8 @@ export class ManagedRun {
     const view = {
       intent: this.offIntent ? 'off' : 'on',
       status,
-      exposure: debt || this.removing || this.paused === null ? 'unknown'
+      exposure: confirmed ? 'none'
+        : debt || this.removing || this.paused === null ? 'unknown'
         : this.paused && !this.released ? 'none' : exposureOf(record, !!this.releaseManager && !this.released),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
@@ -2666,7 +2668,7 @@ export class ManagedRun {
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
           words: this.removalWords ?? 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
-        : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none',
+        : { state: debt ? 'unconfirmed' : confirmed ? 'confirmed' : 'none',
           next: debt && (this.settleExpired || this.unsavedDebt || this.removalWords) ? { retrying: false,
             words: this.removalWords && !this.unsavedDebt ? this.removalWords : this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
               : 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
