@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createForward } from '../../packages/gozar-node/forward.mjs';
+import { managedDurableStatus } from '../../packages/gozar-node/route-api.mjs';
 import { world } from './tailscale-world.mjs';
 
 const lasting = { way: 'tailscale-funnel:durable' };
@@ -71,3 +73,39 @@ test('a matching public rule put back by hand ends the claim that nothing is exp
   w.daemon.config = {};
   w.daemon.version++;
 });
+
+for (const when of ['while asking', 'after yes']) {
+  test(`one failed status read ${when} neither hides the question nor loses the answer`, { timeout: 35_000 }, async t => {
+    const { w, route } = await running(t);
+    await route.release({ deadlineMs: 2000 });
+    const observed = Promise.withResolvers();
+    let fail = false, failed = false;
+    const api = { ...w.gozar, [managedDurableStatus]: async request => {
+      const view = await w.gozar[managedDurableStatus](request);
+      if (fail) {
+        fail = false;
+        failed = true;
+        return { ...view, state: 'unknown' };
+      }
+      if (failed) observed.resolve();
+      return view;
+    } };
+    const port = await w.another();
+    const next = w.keep(createForward(api, { home: w.home }).start(w.request({ ...lasting, port })));
+    const { step } = await until(next, now => now.step);
+    const missing = [];
+    const off = next.on('snapshot', now => { if (!now.step) missing.push(now.status); });
+    fail = true;
+    if (when === 'while asking') {
+      await observed.promise;
+      assert.deepEqual(missing, []);
+      assert.equal(next.snapshot().step?.revision, step.revision);
+    }
+    off();
+    await next.answer(step, { approve: true });
+    const result = await until(next, now => on(now) || now.step || now.error);
+    assert.equal(failed, true);
+    assert.equal(result.status, 'on');
+    assert.equal(Object.values(w.daemon.config.Web)[0].Handlers['/'].Proxy, 'http://127.0.0.1:' + port);
+  });
+}

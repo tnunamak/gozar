@@ -1776,16 +1776,32 @@ export class ManagedRun {
     return this.effect(() => this.api.approveRouteConsent({ ...ref, approvalToken: review.approvalToken, consentFactsDigest: review.consentFactsDigest }));
   }
 
-  // The guard only observes. A yes and the guard never race to write approval or close a rule.
-  async guardLasting(signal, action) {
-    while (!signal.aborted) {
-      await this.nap(1000, signal);
-      if (signal.aborted) return;
+  // The guard only observes. An answer aborts it and starts a fresh check.
+  // Confirm a change immediately, including an unreadable provider. Two different
+  // problems are not confirmation of each other.
+  async checkLastingQuestion(action, listener, signal) {
+    let previous = null;
+    for (;;) {
+      if (signal && !previous) await this.nap(1000, signal);
+      if (signal?.aborted) return;
+      this.checkFenced();
+      let view, change = null;
       try {
-        const view = await this.readLasting();
-        if (lastingAction(view) !== action || view.state === 'suspended' ||
-            await this.listener(view) === 'another program is listening') return;
-      } catch (error) { if (error.code === 'route_not_found') return; }
+        view = await this.readLasting();
+        if (lastingAction(view) !== action || view.state === 'suspended') change = view.state;
+        else {
+          const current = await this.listener(view);
+          if (current === 'another program is listening' || (!signal && current !== listener)) change = current;
+        }
+      } catch (error) {
+        change = error.code === 'route_not_found' ? 'missing' : 'unknown';
+        if (change === previous && !signal) throw error;
+      }
+      if (signal?.aborted) return;
+      if (!change && !signal) return { view, changed: false };
+      if (change && change === previous) return { view, changed: true };
+      if (previous && change) await this.nap(REFRESH_FLOOR_MS, signal);
+      previous = change;
     }
   }
 
@@ -1865,14 +1881,17 @@ export class ManagedRun {
           const help = !this.paused ? 'Your current address stays open while you decide.'
             : wrong ? 'The address is closed because another program is listening on the old port.' : 'The address is closed while you decide.';
           const fresh = await this.askApproval('durable', candidate, identity, approvalReason(saved, identity),
-            { help, moved: this.paused ? null : signal => this.guardLasting(signal, action) });
+            { help, moved: this.paused ? null : signal => this.checkLastingQuestion(action, listener, signal) });
           if (!fresh) continue;
           // A stop at the provider during the question wins, even if the yes arrived first.
           if (!this.paused) {
-            view = await this.readLasting();
-            const after = lastingAction(view);
-            if (after === 'settle') return null;
-            if (after !== action || view.state === 'suspended' || await this.listener(view) !== listener) continue;
+            const checked = await this.checkLastingQuestion(action, listener);
+            view = checked.view;
+            if (checked.changed) {
+              if (view.state === 'address_changed') await this.rememberRename(view);
+              if (lastingAction(view) === 'settle') return null;
+              continue;
+            }
           }
           this.checkFenced();
           await this.save(content => ({ ...content, approval: savedApproval(identity), step: null }));
