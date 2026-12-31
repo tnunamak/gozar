@@ -263,7 +263,7 @@ export function createRouteApi(deps = {}) {
   // detail out of the public RouteView, and check the handle before acting on it.
   const managedStatus = request => guard(() => verified(async () => {
     const { handle, home } = request;
-    const status = await (await engine()).statusRoutes({ home, routeId: handle.id }, { adapters: await adapters() });
+    const status = await (await engine()).statusRoutes({ home, routeId: handle.id }, { adapters: await adapters(), managed: request });
     const reply = status.routes[0];
     if (reply && (reply.generation !== handle.generation || reply.owner !== request.owner || reply.adapterId !== request.providerId))
       throw gozarError('route_conflict', 'The lasting address now belongs to a different route');
@@ -291,7 +291,7 @@ export function createRouteApi(deps = {}) {
       return withRouteGuidance(request,await tracked(request,async()=>withRouteOperation(request,{
         ...await shared(request),status:routeStatus,progress:attachedReplayProgress,
         prevalidate:async ({external})=>external?validateOwnerKeptEnsure(request):(await engine()).prevalidateDurableEnsure(request),
-        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters(), managed: request[managedTargetCheck] === true })).route),request)
+        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters(), managed: request[managedTargetCheck] })).route),request)
       })));
     }),
     adoptRoute: request => guard(async () => {

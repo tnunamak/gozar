@@ -1483,6 +1483,9 @@ export class ManagedRun {
    */
   async startup() {
     let record = await this.readRecord();
+    // Only the first allocation of a new app can be known to be a first
+    // opening. Cleanup may already have cleared both the handle and the URL.
+    this.firstOpening = !record && !this.adopt;
     if (record) this.runIdentity = { id: record.run.id, generation: record.run.generation };
     // An active route, or an outage that was still being retried: a run that never had its address has neither. Known before
     // anything is asked of a provider, so that whatever fails below is an outage of an address that the app had.
@@ -1701,9 +1704,20 @@ export class ManagedRun {
       record.cleanup.certainty === 'settled' && !record.run.setup && !record.journal;
   }
 
-  readLasting() {
+  async readLasting(signal) {
     const { handle, provider } = this.record.run;
-    return this.api[managedDurableStatus]({ home: this.home, owner: this.owner, handle, providerId: provider });
+    let view;
+    try {
+      view = await this.api[managedDurableStatus]({ home: this.home, owner: this.owner, handle, providerId: provider });
+      return view;
+    } finally {
+      // A failed reading cannot confirm a previous pause. An answer cancels
+      // the question's pending reading and starts its own.
+      if (!signal?.aborted) {
+        const paused = !view || view.state === 'unknown' ? null : view.state === 'suspended';
+        if (paused !== this.paused) { this.paused = paused; this.touch(); }
+      }
+    }
   }
 
   // A failure at the gateway says nothing about the local listener. Confirm a wrong
@@ -1779,13 +1793,9 @@ export class ManagedRun {
       this.checkFenced();
       let view, change = null;
       try {
-        view = await this.readLasting();
+        view = await this.readLasting(signal);
         if (signal?.aborted) return;
         if (paused) {
-          // Withdraw "none" on the very first sign of a rule, even though
-          // ending the question still requires a second matching observation.
-          this.paused = view.state === 'suspended';
-          this.touch();
           if (!this.paused || lastingAction(view) === 'settle') change = view.state;
         } else if (lastingAction(view) !== action || view.state === 'suspended') change = view.state;
         else {
@@ -1826,7 +1836,6 @@ export class ManagedRun {
         let view = await this.readLasting();
         this.checkFenced();
         const action = lastingAction(view);
-        this.paused = view.state === 'suspended';
         if (action === 'settle') return null;
         const saved = this.record.approval;
         if (action === 'inspect' || action === 'handover' || action === 'retry') {
@@ -1911,9 +1920,11 @@ export class ManagedRun {
         const fault = normalizeError(error);
         if (this.stopped || fault.code === 'stopped_by_user') {
           if (!this.stopped) {
+            this.paused = null;
             await this.endApproval();
             // A stop may still need the manager's provider to finish removal.
             if (this.record.run.handle) await this.settleLost();
+            this.paused = false;
           }
           throw fault;
         }
@@ -2376,7 +2387,9 @@ export class ManagedRun {
     // lease. A durable route and an address the person runs themselves reach the app without the gate: no mark, no lease.
     const gated = this.managed && throughGate(kind, candidate);
     const mark = gated ? randomBytes(32).toString('base64url') : null;
-    if (kind === 'durable' && this.managed && this.api[managedDurableStatus]) request[managedTargetCheck] = true;
+    if (kind === 'durable' && this.managed && this.api[managedDurableStatus])
+      request[managedTargetCheck] = this.firstOpening ? 'first' : true;
+    this.firstOpening = false;
     if (mark) request.ingress = { mark };
     if (gated) request.ownerLease = true;
     this.pendingMark = mark;
@@ -2640,7 +2653,8 @@ export class ManagedRun {
     const view = {
       intent: this.offIntent ? 'off' : 'on',
       status,
-      exposure: debt ? 'unknown' : this.paused && !this.released ? 'none' : exposureOf(record, !!this.releaseManager && !this.released),
+      exposure: debt || this.removing || this.paused === null ? 'unknown'
+        : this.paused && !this.released ? 'none' : exposureOf(record, !!this.releaseManager && !this.released),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
         words: this.pub.words, provider: this.pub.provider } : null,
