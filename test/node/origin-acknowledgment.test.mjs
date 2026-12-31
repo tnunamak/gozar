@@ -369,7 +369,11 @@ async function durableWorld(t, { ack, over = {} } = {}) {
     readContext: fakeReadContext({ home }),
     ...(ack ? { acknowledgeOrigin: async request => { acks.push(structuredClone(request)); return ack(request); } } : {}),
     ...(over.originAckTimeoutMs ? { originAckTimeoutMs: over.originAckTimeoutMs } : {}),
-    verify: request => { verifies.count++; return { status: 'verified', checkedAt: new Date().toISOString() }; },
+    verify: request => {
+      verifies.count++;
+      if (over.failFirstProof && verifies.count === 1) throw new Error('interrupted proof');
+      return { status: 'verified', checkedAt: new Date().toISOString() };
+    },
   });
   const q = { schemaVersion: 1, owner: 'fixture-owner', target: '127.0.0.1:8799', home, operationId: 'durable-ack-op',
     usage: { kind: 'durable', routeId: 'ack-route' },
@@ -394,6 +398,17 @@ test('durable: a correct acknowledgment permits publication verification', async
   assert.equal(world.acks[0].home, world.home);
   assert.equal(world.acks[0].origin, view.origin);
   await world.api.closeRoute({ home: world.home, handle: view.handle, mode: 'remove' });
+});
+
+test('one durable start reuses its host acknowledgment when error recovery checks status', async t => {
+  const world = await durableWorld(t, { ack: request => ({ ...request, acknowledged: true }), over: { failFirstProof: true } });
+  await assert.rejects(world.api.ensureRoute(world.request));
+  assert.equal(world.verifies.count, 2);
+  assert.equal(world.acks.length, 1);
+  const { handle } = world.acks[0];
+  await world.api.routeStatus({ home: world.home, handle });
+  assert.equal(world.acks.length, 2, 'a separate call needs a fresh acknowledgment');
+  await world.api.closeRoute({ home: world.home, handle, mode: 'remove' });
 });
 
 test('red: durable foreign-origin or held acknowledgments never publish', async t => {

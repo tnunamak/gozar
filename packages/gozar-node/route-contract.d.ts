@@ -606,9 +606,11 @@ export type {Adapter,AdapterDefinition,AdapterRequest,AdapterPlan,AdapterProofSe
 
 /**
  * The awaited exact-origin host boundary (0.5.2). Declare `acknowledgeOrigin` on the factory to receive
- * one typed, authenticated request per route start attempt, naming the exact validated origin the provider
- * allocated for this route, handle/generation and proof attempt, plus the owner, provider, operation and
- * local target scope. Bind your own service verifier's Host allowance to exactly `request.origin` and
+ * a typed, authenticated request naming the exact validated origin, handle, generation and proof attempt,
+ * plus the owner, provider, operation and local target scope. After an attempt that may have reached the
+ * provider, Gozar can ask before the forwarding rule is in place, including after a restart. Retries in
+ * one `ensureRoute` call reuse the acknowledgment for the same origin, handle and generation.
+ * Bind your own service verifier's Host allowance to exactly `request.origin` and
  * answer only when that is done: publication verification (and therefore the published address) waits for
  * your well-formed acknowledgment, bounded by `originAckTimeoutMs` (default 10s). Anything else — no reply,
  * `acknowledged` not true, a thrown or refused handler, an aborted or timed-out call, or a stale echo

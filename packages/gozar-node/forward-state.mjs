@@ -121,19 +121,36 @@ const scopeKeyOf = app => createHash('sha256').update(`${KIND}\0${app}`).digest(
 // record readable by 0.10.0. At startup its operation ID may be the only
 // evidence left. During allocation the current ID is only a reservation
 // until the engine is about to send the put.
-export async function priorProviderWrite({ home, app, adopt }, record, { sending, previousRoute } = {}) {
+export async function priorProviderWrite({ home, app, adopt }, record, { sending, previousRoute, routeId, generation } = {}) {
   const operationId = record?.run.operationId;
-  const previous = previousRoute || adopt || record?.origin || record?.run.handle || (operationId && operationId !== sending);
   const path = join(await forwardDirectory(home, true), scopeKeyOf(app) + '.write');
+  let mark;
   try {
-    const mark = await readRecord(path);
+    mark = await readRecord(path);
     if (mark.app !== app) throw gozarError('internal_error', 'Invalid forward write history');
-    return true;
+    if (mark.notWritten !== true) return { replacement: true };
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (previous || sending) await atomicWrite(path, { app, operationId: operationId ?? sending ?? null });
-  return !!previous;
+  // A refused write can still leave a retired generation or a cleanup handle.
+  const refused = (id, number) => mark && mark.routeId === id && mark.generation === number;
+  const handle = record?.run.handle;
+  if (adopt || record?.origin || (handle && !refused(handle.id, handle.generation)) ||
+      (operationId && operationId !== sending && operationId !== mark?.operationId) ||
+      (previousRoute && !refused(previousRoute.routeId, previousRoute.generation))) {
+    await atomicWrite(path, { app, operationId: operationId ?? null });
+    return { replacement: true };
+  }
+  if (!sending) return { replacement: false };
+  const attempt = { app, operationId: sending, routeId, generation };
+  await atomicWrite(path, attempt);
+  // Only the call that made this mark can retract it. The manager lease
+  // and the route reservation cover both the put and this answer.
+  return { replacement: false, notWritten: async () => {
+    const current = await readRecord(path);
+    if (current.app === app && current.operationId === sending && current.routeId === routeId && current.generation === generation)
+      await atomicWrite(path, { ...attempt, notWritten: true });
+  } };
 }
 
 function validateScope({ home, app } = {}) {

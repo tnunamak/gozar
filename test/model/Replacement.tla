@@ -37,8 +37,12 @@ Tell == /\ phase = "intent" /\ phase' = "check"
 Check == /\ phase = "check" /\ checked' = (known /\ ~(lost /\ Fault = "id"))
          /\ phase' = IF checked' \/ (lost /\ Fault = "id") THEN "put" ELSE "blocked"
          /\ UNCHANGED <<inputs,disk,known,answer,rule,none>>
-Conflict == /\ phase = "put" /\ phase' = "intent" /\ checked' = FALSE
-            /\ UNCHANGED <<inputs,disk,known,answer,rule,none>>
+\* A conflict retracts only the first put's mark. A replacement retains the
+\* earlier write and the host binding but must challenge the listener again.
+Conflict == /\ phase \in {"first","put"} /\ checked' = FALSE
+            /\ phase' = IF phase = "first" THEN "approved" ELSE "check"
+            /\ disk' = IF phase = "first" THEN "approved" ELSE disk
+            /\ UNCHANGED <<inputs,known,answer,rule,none>>
 Put == /\ phase = "put" /\ phase' = "written" /\ rule' = "ours"
        /\ answer' \in {"app","404","silent","wrong"}
        /\ UNCHANGED <<inputs,disk,known,checked,none>>

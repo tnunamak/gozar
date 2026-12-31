@@ -2387,7 +2387,7 @@ export class ManagedRun {
     const gated = this.managed && throughGate(kind, candidate);
     const mark = gated ? randomBytes(32).toString('base64url') : null;
     if (kind === 'durable' && this.managed && this.api[managedDurableStatus])
-      request[managedTargetCheck] = previousRoute => priorProviderWrite(this, this.record, { sending: operationId, previousRoute });
+      request[managedTargetCheck] = attempt => priorProviderWrite(this, this.record, { ...attempt, sending: operationId });
     if (mark) request.ingress = { mark };
     if (gated) request.ownerLease = true;
     this.pendingMark = mark;

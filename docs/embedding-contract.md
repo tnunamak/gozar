@@ -122,15 +122,23 @@ exact fixture handlers. Without an explicitly supplied handler it returns
 
 ## Exact-origin host acknowledgment (0.5.2)
 
-Declare `acknowledgeOrigin` on the factory to hold the awaited exact-origin
-boundary between a provider allocation and publication verification. The
+Declare `acknowledgeOrigin` on the factory to let your app accept the exact
+origin before Gozar verifies the address for publication. The
 callback stays in the host process: a detached route controller reaches it over
 the authenticated, boot-bound broker (a new `acknowledgeOrigin` method with the
 host's home injected server-side) and awaits a JSON reply; nothing callable is
 ever serialized into the bootstrap.
 
-After the provider allocates and Gozar validates the exact credential-free
-origin, the controller sends one typed request per start attempt, scoped with
+On the first opening, the provider allocates the address before Gozar asks
+the host to acknowledge it. After an attempt that may have reached the
+provider, Gozar can ask **before the forwarding rule is in place**. This
+includes a restart after Gozar recorded the attempt and before it could
+record the result. Bind the verifier to `request.origin` when asked, even
+if the address is still closed. Within one `ensureRoute` call, retries reuse
+the acknowledgment for the same origin, handle and generation. Gozar still
+checks that the app answers before each replacement write.
+
+Gozar validates the exact credential-free origin and sends a typed request scoped with
 `owner`, `providerId`, `handle {kind,id,generation}`, `operationId`, `target`,
 the exact `origin` and the proof `attemptId`. Publication verification (and
 therefore the published address) runs only after the reply echoes the exact
@@ -142,8 +150,7 @@ state and the retained cleanup receipt are preserved, nothing publishes, a lost
 owner is not revived and a foreign Host is never approved. Durable starts await
 the same typed request in-process before publication verification.
 
-Scope. The boundary covers origins a provider assigns after allocation, which a
-host cannot know in advance. An owner-kept route (`ownership: external-owned`, for
+Scope. The boundary covers origins a provider assigns. An owner-kept route (`ownership: external-owned`, for
 example `own-address`) has no allocation: its origin is the exact credential-free
 https origin the owner supplied before the call. Gozar asks no acknowledgment for
 it; every proof request names exactly that origin, so the host allows that one

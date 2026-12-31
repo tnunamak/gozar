@@ -120,7 +120,10 @@ export function createRouteApi(deps = {}) {
     }};
   };
   // A `verify` option ({ origin, target }) replaces the challenge verifier for the durable calls below. It is for tests.
-  const verified=async(action,request={})=>{const module=await engine(),context={...await shared(request),...(deps.verify?{verify:deps.verify}:{})};return withServiceContext(context,()=>module.withRuntimeContext(context,()=>deps.verify?module.withVerifier(deps.verify,action):action()));};
+  const verified = async (action, request = {}, acknowledgments = new Map()) => {
+    const module = await engine(), context = { ...await shared(request), acknowledgments, ...(deps.verify ? { verify: deps.verify } : {}) };
+    return withServiceContext(context, () => module.withRuntimeContext(context, () => deps.verify ? module.withVerifier(deps.verify, action) : action()));
+  };
 
   /** A durable engine reply is a record view; its RouteView needs the adapter's declared properties. */
   async function durableView(reply) {
@@ -232,7 +235,7 @@ export function createRouteApi(deps = {}) {
 
   // Observation replaces proof only for a host that declared the acknowledgment handler; without one, the earlier polling watch keeps proving.
   const observing = () => typeof deps.acknowledgeOrigin === 'function';
-  const statusOf = (request, observe) => verified(async () => {
+  const statusOf = (request, observe, acknowledgments) => verified(async () => {
     const retained=await cleanupReferenceRecord(request,await services());
     if(retained){
       if(retained.phase!=='prepared')return retained.view;
@@ -248,10 +251,10 @@ export function createRouteApi(deps = {}) {
       return observed;
     }
     return viewStatus(request,{adapters:await adapters(),...deps.view,...(observe&&observing()?{observe}:{})});
-  },request);
+  },request,acknowledgments);
   const ended = view => view.state === 'released' && view.cleanup.state === 'confirmed' && ['attached','session'].includes(view.handle.kind);
-  const look = async (request, observe) => {
-    const view = await statusOf(request, observe);
+  const look = async (request, observe, acknowledgments) => {
+    const view = await statusOf(request, observe, acknowledgments);
     if (ended(view)) await freeRouteHost(request).catch(() => {}); // A look still answers; closeRoute frees it again and reports a failure.
     return observed(request, view, { defer: true });
   };
@@ -288,10 +291,12 @@ export function createRouteApi(deps = {}) {
     // The loaded adapters go to every durable engine call as an optional second argument; an engine that does not use it ignores it.
     ensureRoute: request => guard(async()=>{
       rejectIngress(request, 'A durable or owner-run route reaches the app without the gate, so it cannot carry ingress');
+      // Replay and error recovery can also ask for status inside this call.
+      const acknowledgments = new Map();
       return withRouteGuidance(request,await tracked(request,async()=>withRouteOperation(request,{
-        ...await shared(request),status:routeStatus,progress:attachedReplayProgress,
+        ...await shared(request),status:ref => look(ref, false, acknowledgments),progress:attachedReplayProgress,
         prevalidate:async ({external})=>external?validateOwnerKeptEnsure(request):(await engine()).prevalidateDurableEnsure(request),
-        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters(), managed: request[managedTargetCheck] })).route),request)
+        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters(), managed: request[managedTargetCheck] })).route),request,acknowledgments)
       })));
     }),
     adoptRoute: request => guard(async () => {
