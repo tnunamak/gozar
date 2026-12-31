@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServiceVerifier } from '@tnunamak/gozar/service';
 import { stopRoute } from '../../packages/gozar-node/durable-route.mjs';
+import { createForward } from '../../packages/gozar-node/forward.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
 import { until } from './helpers.mjs';
 import { world } from './tailscale-world.mjs';
@@ -158,4 +159,26 @@ test('a restored rule is visible while the paused address asks about a change', 
     const seen = await wait(next, now => /check the forwarding rule/i.test(now.down?.words));
     assert.notEqual(seen.exposure, 'none');
   } finally { w.daemon.config = {}; w.daemon.version++; }
+});
+
+for (const fault of ['missing', 'thrown']) test('a yes survives one ' + fault + ' catalog result', async t => {
+  const w = await active(t);
+  let fail = false, failed = false;
+  const api = { ...w.gozar, catalogRoutes: async request => {
+    if (fail) {
+      fail = false;
+      failed = true;
+      if (fault === 'thrown') throw Object.assign(new Error('brief outage'), { code: 'provider_unavailable' });
+      return { candidates: [] };
+    }
+    return w.gozar.catalogRoutes(request);
+  } };
+  const port = await w.another();
+  const next = w.keep(createForward(api, { home: w.home }).start(w.request({ ...lasting, port })));
+  const { step } = await wait(next, now => now.step);
+  fail = true;
+  await next.answer(step, { approve: true });
+  const result = await wait(next, now => failed && (now.status === 'on' || now.step || now.error));
+  assert.equal(result.status, 'on');
+  assert.equal(Object.values(w.daemon.config.Web)[0].Handlers['/'].Proxy, 'http://127.0.0.1:' + port);
 });

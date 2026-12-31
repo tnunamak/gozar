@@ -2302,9 +2302,19 @@ export class ManagedRun {
     if (answer === GONE) return null;
     if (answer.approve !== true) return this.stopRun('The user declined this forward step');
     this.checkFenced();
-    const fresh = await this.pinnedCandidate(kind, candidate.providerId);
-    if (!fresh || !usableNow(fresh, this.at()) || !assentMatches(identity, approvalIdentity(fresh, this.protection))) return null;
-    return fresh;
+    // A single unreadable offer cannot withdraw an answer. A fresh,
+    // usable offer must still match everything the person approved.
+    for (let attempt = 0; ; attempt++) {
+      let fresh;
+      try { fresh = await this.pinnedCandidate(kind, candidate.providerId); }
+      catch (error) {
+        if (attempt || kind !== 'durable' || !this.managed) throw error;
+      }
+      this.checkFenced();
+      if (fresh && usableNow(fresh, this.at()))
+        return assentMatches(identity, approvalIdentity(fresh, this.protection)) ? fresh : null;
+      if (attempt || kind !== 'durable' || !this.managed) return null;
+    }
   }
 
   async publishFlow({ kind, candidate }) {
