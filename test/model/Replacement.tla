@@ -1,25 +1,38 @@
 ------------------------------ MODULE Replacement ------------------------------
 (*
-  A managed opening after cleanup. The app may need its new name before it
+  A first opening or a replacement. The app may need its new name before it
   can answer. A provider write can outlive the process that sent it. Crash
   discards the local check, including between the put and its receipt.
   After a pause, another program can put the rule back.
   The provider is available for cleanup. While the process is dead nothing
   can inspect or withdraw a rule. We check the decision at recovery.
   Run from test/model with nice -n 19 npx --offline -y everystate@0.4.2
-  -config Replacement.cfg Replacement.tla. Other configs replay 71b9e5a.
+  -config Replacement.cfg Replacement.tla. Other configs replay past faults.
 *)
 CONSTANT Fault
 VARIABLES phase, disk, lost, late, known, checked, answer, rule, none
 vars == <<phase,disk,lost,late,known,checked,answer,rule,none>>
 inputs == <<lost,late>>
-Init == /\ phase = "intent" /\ disk = "intent" /\ lost \in BOOLEAN /\ late \in BOOLEAN
+Init == /\ phase \in {"start","intent"} /\ disk = phase /\ lost \in BOOLEAN /\ late \in BOOLEAN
         /\ known = ~late /\ checked = FALSE /\ answer = "app" /\ rule = "absent"
         /\ none = FALSE
-Crash == /\ phase # "done" /\ phase' = IF rule = "ours" /\ disk \in {"intent","receipt"} THEN "recover" ELSE disk
+Crash == /\ phase # "done"
+         /\ phase' = IF rule = "ours" /\ disk \in {"intent","receipt"} THEN "recover"
+                     ELSE IF disk = "approved" /\ Fault = "approval" THEN "intent" ELSE disk
          /\ known' = ~late /\ checked' = FALSE /\ none' = FALSE
          /\ UNCHANGED <<inputs,disk,answer,rule>>
-Tell == /\ phase = "intent" /\ phase' = "check" /\ known' = (known \/ Fault # "host")
+Approve == /\ phase = "start" /\ phase' = "approved" /\ disk' = "approved"
+           /\ UNCHANGED <<inputs,known,checked,answer,rule,none>>
+Stale == /\ phase = "approved" /\ phase' = IF Fault = "stale" THEN "intent" ELSE "approved"
+         /\ UNCHANGED <<inputs,disk,known,checked,answer,rule,none>>
+\* Only the uninterrupted first allocation can proceed without a bound host.
+\* A crash after the mark recovers at intent, before any new provider write.
+Mark == /\ phase = "approved" /\ disk' = "intent" /\ phase' = "first"
+        /\ UNCHANGED <<inputs,known,checked,answer,rule,none>>
+First == /\ phase = "first" /\ phase' = "kept" /\ disk' = "kept" /\ rule' = "ours"
+         /\ known' = TRUE /\ UNCHANGED <<inputs,checked,answer,none>>
+Tell == /\ phase = "intent" /\ phase' = "check"
+        /\ known' = (known \/ (disk # "approved" /\ Fault # "host"))
         /\ UNCHANGED <<inputs,disk,checked,answer,rule,none>>
 Check == /\ phase = "check" /\ checked' = (known /\ ~(lost /\ Fault = "id"))
          /\ phase' = IF checked' \/ (lost /\ Fault = "id") THEN "put" ELSE "blocked"
@@ -45,7 +58,8 @@ Restore == /\ phase = "paused" /\ rule = "absent" /\ rule' = "foreign"
 Observe == /\ phase = "paused" /\ phase' = "done"
            /\ none' = IF Fault = "exposure" THEN none ELSE rule = "absent"
            /\ UNCHANGED <<inputs,disk,known,checked,answer,rule>>
-Next == Crash \/ Tell \/ Check \/ Conflict \/ Put \/ Receipt \/ After \/ Pause \/ Restore \/ Observe
+Next == Crash \/ Approve \/ Stale \/ Mark \/ First \/ Tell \/ Check \/ Conflict \/ Put
+        \/ Receipt \/ After \/ Pause \/ Restore \/ Observe
 Spec == Init /\ [][Next]_vars
 Checked == phase = "written" => checked
 Host == phase # "blocked"

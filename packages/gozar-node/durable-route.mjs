@@ -770,9 +770,6 @@ async function replacementReady(record, acknowledged = false) {
 // receipt, verify the pinned origin and only then publish it.
 async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false, managed = false }) {
   const { facet, capability } = entry;
-  // Older homes start with high generation numbers even for a new address.
-  // Only a retired record for this ID shows an earlier allocation here.
-  const replacement = managed && (managed !== 'first' || !firstAllocation || !!await retired(dir, record.routeId));
   const intendedRule = facet.expand(record.target);
   let saved = null;
   const settle = async ({ dropFirst = true, pause = reopening } = {}) => {
@@ -809,9 +806,12 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     await holdConfiguration(record, ctx);
     // Intent is durable before the provider write.
     if (!isDeepStrictEqual(saved, record)) { await save(dir, record); saved = record; }
-    // Check the exact new hostname after the last save, on every CAS attempt.
+    // A stale offer above never reached the write. Record the attempt now,
+    // before sending it, and consult that history again on a CAS retry.
+    const replacement = typeof managed === 'function'
+      ? await managed(!firstAllocation || !!await retired(dir, record.routeId)) : managed;
     if (replacement && !await replacementReady(record)) return { result: 'pause' };
-    return { write: { op: 'put', slot: admitted.slot, rule: admitted.listener } };
+    return { replacement, write: { op: 'put', slot: admitted.slot, rule: admitted.listener } };
   }).catch(async error => {
     if(error.code==='provider_conflict')await settle();
     // Refused, or never sent: our rule doesn't stand, and nobody closed it. The approval still counts for the next start.
@@ -851,7 +851,7 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     await save(dir, { ...record, state: 'uncertain', cleanupDebt: { reason: 'readback-mismatch', port } });
     throw refuse('uncertain', 'Provider readback differs from the intended rule and was left in place; nothing was published');
   }
-  return finishListener(dir, record, entry, ctx, readback, { replacement, acknowledged: replacement });
+  return finishListener(dir, record, entry, ctx, readback, { replacement: decision.replacement, acknowledged: decision.replacement });
 }
 
 // The provider can apply a write and outlive our process. A receipt identifies

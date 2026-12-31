@@ -116,6 +116,26 @@ async function forwardDirectory(home, create) {
 
 const scopeKeyOf = app => createHash('sha256').update(`${KIND}\0${app}`).digest('hex');
 
+// Under the app's manager lease, remember the first possible provider write.
+// A separate file survives retirement of the handle and keeps the forward
+// record readable by 0.10.0. At startup its operation ID may be the only
+// evidence left. During allocation the current ID is only a reservation
+// until the engine is about to send the put.
+export async function priorProviderWrite({ home, app, adopt }, record, { sending, previousRoute } = {}) {
+  const operationId = record?.run.operationId;
+  const previous = previousRoute || adopt || record?.origin || record?.run.handle || (operationId && operationId !== sending);
+  const path = join(await forwardDirectory(home, true), scopeKeyOf(app) + '.write');
+  try {
+    const mark = await readRecord(path);
+    if (mark.app !== app) throw gozarError('internal_error', 'Invalid forward write history');
+    return true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (previous || sending) await atomicWrite(path, { app, operationId: operationId ?? sending ?? null });
+  return !!previous;
+}
+
 function validateScope({ home, app } = {}) {
   if (typeof home !== 'string' || !isAbsolute(home))
     throw gozarError('invalid_input', 'a forward scope needs an absolute home directory');
