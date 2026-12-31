@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadCore } from '../../packages/gozar-node/core.mjs';
@@ -8,7 +8,7 @@ import { SessionAllocation } from '../../packages/gozar-node/session-allocation.
 import { prepareHost } from '../../packages/gozar-node/host.mjs';
 import { createGate } from '../../packages/gozar-node/gate.mjs';
 import http from 'node:http';
-import { fixture } from './helpers.mjs';
+import { fixture, until } from './helpers.mjs';
 
 // A free localhost.run tunnel keeps ssh up and quietly gets a new name; the old name then answers 502. The allocation must hear the new
 // name on the process's later output and end the route like a provider exit. The URL parser is the shipped localhost-run create recipe's
@@ -40,16 +40,22 @@ async function world(t, { provider = 'localhost-run', first = 'ready at https://
   controller.driver.host.features.push('client-vantage-probe'); // the core asks for a public-vantage proof; this test never runs it
   t.after(() => controller.shutdown());
   const started = await controller.command({ type: 'start', adapterId: adapter.id, consent: true });
-  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-  // The line appears whole (the fixture process could otherwise read the file before it is written), and it has left the file before the
-  // next one is written, so the process prints every line, in order.
-  const print = async line => {
-    await writeFile(say + '.next', line + '\n'); await rename(say + '.next', say);
-    for (const end = Date.now() + 20_000; existsSync(say);) { assert.ok(Date.now() < end, 'the fixture process took the line'); await pause(20); }
-    await pause(400);
+  // File consumption is earlier than the driver's line callback. Wait for the actual
+  // parser to see this line before checking that an ignored name changed nothing.
+  const observe = controller.driver.onProcessOutput;
+  let last;
+  controller.driver.onProcessOutput = row => {
+    observe(row);
+    if (row.completeLine) last = row.completeLine;
   };
-  // For a line that must end the route: wait for the loss, not for a fixed time.
-  const lostOnce = async () => { for (const end = Date.now() + 20_000; !lost.length && Date.now() < end;) await pause(20); };
+  const print = async line => {
+    last = null;
+    await writeFile(say + '.next', line + '\n'); await rename(say + '.next', say);
+    await until(() => last === line, 'the driver to process the complete line', { limitMs: 20_000 });
+    // providerLost delivers on the next turn, after observeRouteOutput.
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const lostOnce = () => until(() => lost.length, 'the controller to receive the loss', { limitMs: 20_000 });
   return { controller, started, lost, print, lostOnce, journal };
 }
 
