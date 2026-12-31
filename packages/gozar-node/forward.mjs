@@ -150,6 +150,7 @@ const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one remova
 const SETTLE_MARGIN_MS = 1_000;       // after its deadline, settle answers within this, whether or not the owed cleanup was saved
 const REFRESH_FLOOR_MS = 250;
 const SILENT_LISTENER_MS = 5 * 60_000;
+const CHECK_RULE = 'Check the forwarding rule with the provider. Gozar cannot tell who put it there. If it is no longer needed, remove it there. Gozar will check again.';
 const OTHER_LISTENER = 'Closed for now. Another program is listening on the app’s port.';
 const SILENT_LISTENER = 'Closed for now. The app did not answer. Check whether another program is listening on its port.';
 // While the network is missing the looks get rarer, up to this.
@@ -1063,7 +1064,9 @@ export class ManagedRun {
    */
   async removeRoute(handle) {
     const removed = await this.sendRemoval(handle);
-    this.removalWords = removed?.cleanup?.message === OTHER_ACCOUNT_REMOVAL ? OTHER_ACCOUNT_REMOVAL : null;
+    const cleanup = removed?.cleanup;
+    this.removalWords = cleanup?.message === OTHER_ACCOUNT_REMOVAL ? OTHER_ACCOUNT_REMOVAL
+      : handle.kind === 'durable' && cleanup?.state === 'unconfirmed' && cleanup.message === 'rule-changed' ? CHECK_RULE : null;
     return removed;
   }
 
@@ -1813,7 +1816,7 @@ export class ManagedRun {
         const saved = this.record.approval;
         if (action === 'inspect' || action === 'handover' || action === 'retry') {
           this.waitWords = action === 'inspect'
-            ? 'Check the forwarding rule with the provider. Gozar cannot tell who put it there. If it is no longer needed, remove it there. Gozar will check again.'
+            ? CHECK_RULE
             : action === 'handover' ? 'Confirm or cancel the hand-back of this address before using it again.'
             : this.notReadyYet(view, saved)?.waitWords ?? 'Check that the provider is running and allows Gozar to read its forwarding rules. Gozar will check again.';
           await this.markDown('provider');
@@ -3036,7 +3039,7 @@ export class ManagedRun {
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           const removed = await this.removeRoute(handle);
-          this.waitWords = personWords(removed?.fault, attempt);
+          this.waitWords = this.removalWords ?? personWords(removed?.fault, attempt);
           if (!await this.removalOwed(removed, record)) break;
           if (this.managed ? this.resumes && removed.refused : attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
           if (!this.removing) this.removing = true;

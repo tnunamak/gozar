@@ -46,3 +46,14 @@ test('renaming a paused address cannot expose the other program, even briefly', 
   const back = await until(next, now => on(now) || now.step);
   assert.equal(new URL(back.address.url).hostname, w.daemon.host);
 });
+
+test('a redirected tailnet rule explains where to check the unconfirmed removal', async t => {
+  const { w, route } = await running(t, { way: 'tailscale-private:durable', needs: { reach: 'tailnet' } });
+  Object.values(w.daemon.config.Web)[0].Handlers['/'].Proxy = 'http://127.0.0.1:9';
+  w.daemon.version++;
+  const changed = structuredClone(w.daemon.config);
+  const blocked = await until(route, now => now.cleanup.state === 'unconfirmed' || now.error || now.step);
+  assert.match(blocked.down?.words ?? '', /check the forwarding rule with the provider/i);
+  assert.match(blocked.cleanup.next.words, /check the forwarding rule with the provider/i);
+  assert.deepEqual(w.daemon.config, changed);
+});
