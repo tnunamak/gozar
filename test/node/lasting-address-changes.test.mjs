@@ -57,3 +57,17 @@ test('a redirected tailnet rule explains where to check the unconfirmed removal'
   assert.match(blocked.cleanup.next.words, /check the forwarding rule with the provider/i);
   assert.deepEqual(w.daemon.config, changed);
 });
+
+test('a matching public rule put back by hand ends the claim that nothing is exposed', async t => {
+  const { w, route } = await running(t);
+  const old = structuredClone(w.daemon.config);
+  await w.atPort('other');
+  await until(route, paused);
+  w.daemon.config = structuredClone(old);
+  w.daemon.version++;
+  const blocked = await until(route, now => /check the forwarding rule/i.test(now.down?.words));
+  assert.notEqual(blocked.exposure, 'none');
+  assert.deepEqual(w.daemon.config, old);
+  w.daemon.config = {};
+  w.daemon.version++;
+});

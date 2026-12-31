@@ -1811,6 +1811,7 @@ export class ManagedRun {
         let view = await this.readLasting();
         this.checkFenced();
         const action = lastingAction(view);
+        this.paused = view.state === 'suspended';
         if (view.state === 'address_changed') await this.rememberRename(view);
         if (action === 'settle') return null;
         const saved = this.record.approval;
@@ -1839,7 +1840,6 @@ export class ManagedRun {
         silentSince = silent ? silentSince ?? began : null;
         const unanswered = silent && this.at() - silentSince >= SILENT_LISTENER_MS;
         const warning = wrong ? OTHER_LISTENER : unanswered ? SILENT_LISTENER : null;
-        this.paused = view.state === 'suspended';
         if (!this.paused && (warning || protectionChanged)) {
           this.waitWords = 'The address may still be open. Gozar is trying to pause it.';
           // An outage write must not prevent closing a rule that leads to another program.
