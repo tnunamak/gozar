@@ -1719,6 +1719,14 @@ export class ManagedRun {
     }
   }
 
+  // Keep the reason for the local check across a restart, even if the old
+  // handle has already been retired. Other outages do not imply a rename.
+  async rememberRename(view) {
+    this.renamedOrigin = view.origin;
+    await this.save(content => content.origin && !content.origin.renamed
+      ? { ...content, origin: { ...content.origin, renamed: true } } : null);
+  }
+
   async pauseLasting(words) {
     const handle = this.record.run.handle;
     const view = await this.effect(() => this.api.suspendRoute({ home: this.home, handle }));
@@ -1800,6 +1808,7 @@ export class ManagedRun {
         let view = await this.readLasting();
         this.checkFenced();
         const action = lastingAction(view);
+        if (view.state === 'address_changed') await this.rememberRename(view);
         if (action === 'settle') return null;
         const saved = this.record.approval;
         if (action === 'inspect' || action === 'handover' || action === 'retry') {
@@ -2287,10 +2296,25 @@ export class ManagedRun {
       if (!fresh) return null;
       candidate = fresh;
     }
+    // A rename retires the old rule even if its port changed hands. Check the
+    // local app again before writing a replacement.
+    const previous = this.renamedOrigin ?? (this.record?.origin?.renamed && this.record.origin.url);
+    if (kind === 'durable' && this.managed && this.api[managedDurableStatus] && previous) {
+      for (;;) {
+        const listener = await this.listener({ origin: previous, target: this.target });
+        this.checkFenced();
+        if (listener === 'app answering') break;
+        const why = listener === 'another program is listening' ? OTHER_LISTENER : 'The app has not answered its check yet.';
+        this.waitWords = 'The address changed. ' + why;
+        await this.markDown('provider');
+        await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.pollMs)));
+      }
+    }
     // Saved user assent bound to the CURRENT exact candidate — identities only, persisted before effects.
     await this.save(content => ({ ...content, step: null, approval: savedApproval(identity) }));
     this.forcedReason = null;
     const view = await this.allocate(kind, candidate, identity);
+    if (view) this.renamedOrigin = null;
     return view ? { view, kind, candidate } : null;
   }
 
@@ -2878,7 +2902,7 @@ export class ManagedRun {
     const outage = this.downSince;
     if (!force && !changed && !outage && this.currentUrl === url) return;
     try {
-      await this.save(content => ({ ...content, origin: !force && content.origin?.url === url ? content.origin : { url, observedAt: at }, downSince: null }));
+      await this.save(content => ({ ...content, origin: !force && content.origin?.url === url && !content.origin.renamed ? content.origin : { url, observedAt: at }, downSince: null }));
     } catch (error) {
       // Keep an existing lasting rule under observation until the return can
       // be saved. A first publication still has to settle its failed start.

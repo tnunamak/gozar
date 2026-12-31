@@ -33,7 +33,7 @@
 //   approval: null | { fingerprint: 'sha256:<64 hex>', provider, disclosureRevision,
 //                      factsDigest: 'consent-v1:<64 hex>',      // saved identities, never authority bearers
 //                      registryId?, content?: 'sha256:<64 hex>', protection?, endedAt? },
-//   origin: null | { url: https origin (or a local network http origin), observedAt: UTC ISO-8601 },  // last verified origin
+//   origin: null | { url: https origin (or a local network http origin), observedAt: UTC ISO-8601, renamed?: true },  // last verified origin
 //   downSince: null | UTC ISO-8601,                                  // retained outage start
 //   cleanup: { certainty: 'settled'|'unconfirmed',
 //              debt: null | { runId: uuid, generation, since: UTC ISO-8601 } },
@@ -286,8 +286,13 @@ function validateContent(value) {
   requireFields(value, [...CONTENT_FIELDS, ...present], 'the next forward record');
   if (value.owner !== undefined && value.owner !== null && (typeof value.owner !== 'string' || !OWNER.test(value.owner)))
     throw gozarError('invalid_input', 'owner must be an owner id or null');
-  const origin = value.origin === null ? null : (requireFields(value.origin, ORIGIN_FIELDS, 'origin'),
-    { url: originValue(value.origin.url), observedAt: isoString(value.origin.observedAt, 'origin.observedAt') });
+  let origin = null;
+  if (value.origin !== null) {
+    const renamed = value.origin?.renamed === true;
+    requireFields(value.origin, renamed ? [...ORIGIN_FIELDS, 'renamed'] : ORIGIN_FIELDS, 'origin');
+    origin = { url: originValue(value.origin.url), observedAt: isoString(value.origin.observedAt, 'origin.observedAt') };
+    if (renamed) origin.renamed = true;
+  }
   const cleanup = (() => {
     requireFields(value.cleanup, CLEANUP_FIELDS, 'cleanup');
     if (value.cleanup.certainty === 'settled') {

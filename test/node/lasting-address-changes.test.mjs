@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { world } from './tailscale-world.mjs';
+
+const lasting = { way: 'tailscale-funnel:durable' };
+const on = now => now.status === 'on';
+const paused = now => now.status === 'down' && now.exposure === 'none';
+function until(route, wanted) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error('Last status: ' + JSON.stringify(route.snapshot().down)));
+    }, 25_000);
+    const off = route.on('snapshot', now => {
+      if (wanted(now)) { clearTimeout(timer); off(); resolve(now); }
+    });
+  });
+}
+
+async function running(t, request = lasting) {
+  const w = await world(t, { state: 'Running', https: true,
+    caps: ['https', 'funnel', 'https://tailscale.com/cap/funnel-ports?ports=443,8443,10000'] });
+  const route = w.start(request);
+  await route.answer((await until(route, now => now.step)).step, { approve: true });
+  await until(route, on);
+  return { w, route };
+}
+
+test('renaming a paused address cannot expose the other program, even briefly', async t => {
+  const { w, route } = await running(t);
+  await w.atPort('other');
+  await until(route, paused);
+  const writes = w.daemon.writes();
+  w.daemon.host = 'renamed.example-tailnet.ts.net';
+  w.daemon.version++;
+  const waiting = await until(route, now => w.daemon.writes() > writes || /changed|renamed/i.test(now.down?.words));
+  assert.equal(w.daemon.writes(), writes, 'no rule was written under the new name');
+  assert.match(waiting.down.words, /another program/i);
+  assert.deepEqual(Object.keys(w.daemon.config.AllowFunnel ?? {}), []);
+  await route.release({ deadlineMs: 2000 });
+  const next = w.start(lasting);
+  const again = await until(next, now => w.daemon.writes() > writes || /another program/i.test(now.down?.words));
+  assert.equal(w.daemon.writes(), writes, 'a restart cannot open the renamed address for the other program');
+  assert.match(again.down.words, /changed|renamed/i);
+  await w.atPort('app');
+  const back = await until(next, now => on(now) || now.step);
+  assert.equal(new URL(back.address.url).hostname, w.daemon.host);
+});
