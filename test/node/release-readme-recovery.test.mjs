@@ -320,10 +320,10 @@ test('a captured README example which does not settle fails at the deadline', as
 });
 
 
-test('obsolete live harness commands refuse before lock or workspace creation', async t => {
+test('live checks without the reviewed files refuse before lock or workspace creation', async t => {
   const dir = await mkdtemp(join(tmpdir(),'legacy-harness-refusal-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
-  // A fixture-owned lock makes the OLD harness stop before any provider
+  // A fixture-owned lock makes a regression stop before any provider
   // helper, route, or network operation. Keep and compare its exact contents.
   const lock=join(dir,'gozar-drop1a-live.lock'), work=join(dir,'work');
   await writeFile(lock,'fixture lock');
@@ -336,7 +336,7 @@ test('obsolete live harness commands refuse before lock or workspace creation', 
     assert.ifError(result.error);
     assert.notEqual(result.status,0);
     const report=JSON.parse(result.stdout);
-    assert.match(report.missingPrecondition??report.error,/route-contract migration required/);
+    assert.match(report.missingPrecondition??report.error,/--query-file and --approval-file/);
     assert.equal(report.realRoute,false);
     assert.equal(report.zeroOwnedResidue,undefined);
     assert.equal(await readFile(lock,'utf8'),'fixture lock');

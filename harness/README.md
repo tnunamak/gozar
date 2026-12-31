@@ -30,36 +30,28 @@ The harness uses the same pinned transport for `tools/list`, a `tools/call` that
 
 ## Live route checks
 
-**Known gap (0.5.2):** `harness/run.mjs` and `harness/drop1a.mjs` still drive the removed `expose --port`, `health` and `detect` commands for their live paths, so those live paths cannot run until they are ported to the route-contract commands. The live entry points now refuse before taking the lock or starting a helper, without claiming a route or cleanup proof. Their offline checks (`--fake-effects`, `--inspect`, and the refusal checks in `test/e2e/drop1-modes.test.mjs`) do not call those commands. No live evidence in this repository was produced by the unified session runtime.
+These commands open a real public HTTPS address. Use a disposable private home and an unused loopback port. The harness runs its own echo service there. The CLI supports public relay checks for `localhost-run` and `tailscale-funnel`. A check from this computer cannot prove access from another network.
 
-The following commands are historical examples, not a runnable live runbook until the harness is ported:
+**Known gap for private routes.** Tailnet and LAN checks require a host with a trusted peer executor. The current session CLI cannot accept the old probe bridge. Both entry points refuse unsupported modes before starting helpers or taking the live lock. An owner-managed address uses a [service route](../docs/service-routes.md).
+
+Prepare a [route query and private approval](../docs/live-provider-walk.md#prepare-a-query). For this check set `usage` to `{"kind":"session","lifetimeMs":300000}`, set `target` to the unused port (for example `127.0.0.1:18765`), and request internet HTTPS with `protocols: ["sse"]`. Leave the port free. Build the WASM first. Ask for the exact provider you intend to test.
 
 ```sh
-node harness/drop1a.mjs --route localhost-run --proof-class public-relay --report ./localhost-run-report.json
-node harness/drop1a.mjs --route tailscale-funnel --proof-class public-relay --report ./funnel-report.json
-node harness/drop1a.mjs --route own-address --independent-ingress --proof-class public-relay --report ./own-address-report.json
+node bin/gozar.mjs catalog --query-file query.json --provider-id localhost-run --json
 ```
 
-The historical harness checked publication, the accepted receipt, pinned-path MCP/SSE, status and stop. Cleanup checks the owned resource ledger and process identities, preserves unrelated routes, and checks that an unrelated child survives stop. Every live entry point shares an exclusive lock. Each run takes a fresh full Tailscale baseline under that lock and compares it after cleanup, including failure paths. Funnel uses the first unused port from 443, 8443 and 10000. Private Serve uses the first unused port from 9444 and 9445; existing configuration is never reset or restored wholesale.
+Keep the catalog output private. Review the disclosure and consent facts, then save the [approved offer](../docs/live-provider-walk.md#approve-and-start) in a file with mode 0600. Run one of the following commands with a fresh approval for each run.
 
-The own-address check creates a disposable ingress independently of Gozar using the trial recipe. Gozar receives only its HTTPS origin. After `expose` returns the explicit external action, the harness acts as the ingress owner: it points the fixture at the exact gate target and calls `health`. (An owner-managed address is now registered as a [service route](../docs/service-routes.md); the temporary external-origin session was removed.) Validation and stop must preserve the independent process, target, known-hosts file and origin. After stop, the fixture owner reconnects its service and verifies another pinned MCP call and stream before removing its own fixture. No account or DNS provisioning occurs.
+```sh
+node harness/drop1a.mjs --route localhost-run --query-file query.json --approval-file approval.json --report ./relay-report.json
+node harness/run.mjs --live --localhost-run --adapter-id localhost-run --query-file query.json --approval-file approval.json
+```
 
-The first-run terminal walk (`cli-walk.mjs`) was removed with the `gozar expose --port N` command it recorded.
+For Funnel select `tailscale-funnel` in the catalog and use `--route tailscale-funnel` or `--firstdrop-funnel --adapter-id tailscale-funnel`. The check compares Tailscale rules under the shared lock before opening and after cleanup. It never resets the configuration.
 
-## Genuine private and LAN peers
+The CLI verifies the session. The harness checks the returned handle with `route-status`, then probes the published service through a separate public DNS pin. It closes that exact session with `close`. The report lists command names and omits approval and catalog data. Exit 0 requires confirmed cleanup. Interrupt, hangup and termination signals let the current command finish so the harness can recover and close its handle before releasing the lock. A forced kill or power loss can still require manual recovery.
 
-The historical live harness also accepted `tailscale-private` and `lan` with `--proof-class remote-executor`, `--executor-id ID`, a retained `--work-directory`, and `--cli-options FILE`. The JSON options file must select that run's exact `private-probes` directory with `--probe-directory` and the trusted executor identity with `--probe-executor-id`. LAN additionally needs `--bind-address IP --firewall-ack IP`; this is an explicit scoped approval, never a firewall mutation. LAN uses HTTP; HTTPS-required clients remain blocked.
-
-On `outside-challenge-ready`, execute the sanitized `outside-probe.mjs` on the actual appropriate peer. The coordinator must authenticate the machine, its tailnet/LAN membership and actual execution provenance, wrap the real observations with its job identity and measured receipt, then use `sign-outside-receipt.mjs` locally. Local requests, namespaces and requests to the host's interface IP are not remote peer evidence. Public and tailnet observations require trusted TLS. Only explicit LAN HTTP requirements permit a receipt with `tls:false`.
-
-Without an appropriate peer, leave private and LAN live gates blocked. The minimal next action is to identify a reachable machine on the intended network and arrange trusted execution there. Public-relay proofs cannot substitute for either gate.
-
-Temporary files use `GOZAR_TEST_TMPDIR`, or `~/.cache/gozar/tests` by default. Use `--work-directory PATH` to retain run artifacts. An auto-allocated directory is also retained when the run fails or cleanup is unconfirmed; inspect the report before deciding whether to keep it. Reports include raw CLI arguments and results; keep them private if they contain information about your environment.
-
-Exit `0` means the selected checks and cleanup passed; `1` means failure. The inspection command can return `2` when a route needs validation. A failed route remains failed when cleanup succeeds.
-
-When a failed or degraded CLI result has a candidate URL, the harness records a read-only diagnostic through the pinned public transport before cleanup. Diagnostic responses do not approve publication.
-
+Temporary files use `GOZAR_TEST_TMPDIR` or `~/.cache/gozar/tests`. Use `--work-directory PATH` to retain the run. An auto-allocated folder is retained after a failed opening or unconfirmed cleanup. Check the report and use the [recovery commands](../docs/live-provider-walk.md#cleanup-and-ownership) in the query's home.
 ## External verifier helpers
 
 `make-outside-probe.mjs` bundles a restricted observer request using Node built-ins. `sign-outside-receipt.mjs` reads the exact adjacent private key locally and checks file ownership, mode and symlinks. Private keys, key paths and private request IDs stay outside the observer payload. These helpers support explicit external verification; the default public relay command uses the host transport described above.

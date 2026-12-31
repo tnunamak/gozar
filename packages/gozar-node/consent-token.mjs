@@ -97,10 +97,11 @@ export async function issueConsentToken({ home = defaultHome(), binding, grant, 
 }
 
 /** The grant a live token carries, without spending it; null when the token is unknown or expired. The bearer already holds the token. */
-export async function peekConsentGrant({ home = defaultHome(), token }) {
+export async function peekConsentGrant({ home = defaultHome(), token, binding }) {
   if (typeof token !== 'string' || !token || token.length > 256) return null;
   try {
     const stored = JSON.parse(await readFile(join(await consentDirectory(home, false), `${sha256(token)}.json`), 'utf8'));
+    if (binding && !same(stored.bindingDigest, bindingDigest(checkBinding(binding)))) return null;
     return Date.parse(stored.expiresAt) > Date.now() ? checkGrant(stored.grant) : null;
   } catch { return null; }
 }
