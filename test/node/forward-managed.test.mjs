@@ -530,7 +530,8 @@ test('a restart that cannot tell whether a setup effect ran shows a wait step an
   assert.equal(waiting.step.outcome, 'unknown');
   assert.notEqual(waiting.status, 'needs-you');
   await rejects(second.answer(answerOf(waiting.step)), 'invalid_input');
-  await sleep(1500);
+  const reads = s.count('readSetupOperation');
+  assert.ok(await waitFor(() => s.count('readSetupOperation') > reads), 'the unknown effect was read again');
   assert.equal(confirmed, 0, 'no retry while the outcome is unknown');
   observed = 'complete'; s.w.offer = null;
   const consent = await until(second, x => x.step?.kind === 'approve', 8000);
@@ -614,9 +615,9 @@ test('the manager keeps the proof current, and re-establishes a route that stays
   invariant(route, s.clock);
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   await until(route, x => x.status === 'on');
-  await sleep(2000);
-  assert.equal(route.snapshot().status, 'on', 'fresh checks kept a 600 ms proof current for 2 s');
-  assert.ok(s.count('routeStatus') >= 3);
+  const firstUntil = Date.parse(route.snapshot().address.validUntil);
+  assert.ok(await until(route, x => x.status === 'on' && s.count('routeStatus') >= 3 &&
+    Date.parse(x.address.validUntil) > firstUntil + 2 * s.w.validMs), 'fresh checks kept the proof current across renewals');
   assert.equal(s.count('expose'), 1);
   // The route stops proving: after FAST.attempts unproven checks it is rebuilt through a fresh operation.
   const firstId = [...s.w.routes.keys()][0];
@@ -681,6 +682,7 @@ test('after a restart the managed route offers the same setup step, runs each st
   assert.equal(await child.parked(), 'PARKED stepped-confirm', child.err());
   const before = await openForwardState({ home: w.home, app: 'faravan' }).read();
   assert.equal(before.step.purpose, 'setup', 'the offered step was persisted before it was shown');
+  assert.deepEqual([before.run.phase, before.approval], ['awaiting', null], 'setup still precedes the first route approval');
   await killAndWait(child.child);
   const route = createForward(w.api(), { home: w.home }).start({ app: 'faravan', port: w.port });
   const seen = invariant(route, { get at() { return Date.now(); } });
@@ -845,7 +847,8 @@ async function engineRoute(api, { home, owner, port, routeId }) {
 async function durableWorld(t, id) {
   const home = await scratch(t);
   const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry') });
-  const port = await loopbackApp(t);
+  // A replacement checks the local service itself, even when the provider proof is simulated.
+  const port = await loopbackApp(t, createServiceVerifier());
   const previous = process.env.GOZAR_HOME;
   process.env.GOZAR_HOME = home;
   t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
@@ -977,8 +980,11 @@ test('settle with intent off turns off a route the app left on, without starting
 /** A real detached session controller with fixture transport effects; optionally a host's acknowledgment. */
 async function sessionWorld(t, { acknowledge = false, lineage, facts = [], port: given } = {}) {
   // Registered first, so it runs first: a route still running would write into the scratch home being removed.
-  const routes = [];
-  t.after(async () => { for (const route of routes) await route.stop().catch(() => {}); });
+  const routes = [], stuck = new Set(); // origins whose transport cannot be confirmed closed
+  t.after(async () => {
+    stuck.clear(); // an early assertion must still let the fixture controller retire its broker
+    for (const route of routes) await route.stop().catch(() => {});
+  });
   const home = await scratch(t);
   const port = given ?? await loopbackApp(t);
   // Another registry of the same provider: other provider files (so another registry id) and, with other facts, another approval.
@@ -993,13 +999,13 @@ async function sessionWorld(t, { acknowledge = false, lineage, facts = [], port:
   t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });
   const transports = new Map(); let serial = 0;
   const dropped = new Set();   // origins the relay dropped: the process stays up, the address answers 502
-  const stuck = new Set();     // origins whose transport cannot be confirmed closed
+  let refusedCloses = 0;
   const handlers = new Map(Object.entries({
     '["recipe","probe"]': async () => ({ ok: true }),
     '["process-runtime","open"]': async ({ origin, target }) => { const handle = `owned-${++serial}`; transports.set(handle, { url: origin, target }); return { handle, origin }; },
     '["process-runtime","read"]': async ({ handle }) => transports.has(handle) ? { present: true } : { present: false },
     '["process-runtime","close"]': async ({ handle }) => {
-      if (stuck.has(transports.get(handle)?.url)) return { closed: false };
+      if (stuck.has(transports.get(handle)?.url)) { refusedCloses++; return { closed: false }; }
       transports.delete(handle); return { closed: true };
     },
     '["network","fetch"]': async request => {
@@ -1029,7 +1035,7 @@ async function sessionWorld(t, { acknowledge = false, lineage, facts = [], port:
     const control = JSON.parse(await readFile(join(home, `port-${port}`, 'control.json'), 'utf8').catch(() => 'null'));
     if (control) await stopController(control);
   });
-  return { home, port, api, acks, dropped, stuck, transports, routes, registryWith, apiFor };
+  return { home, port, api, acks, dropped, stuck, refusedCloses: () => refusedCloses, transports, routes, registryWith, apiFor };
 }
 
 for (const acknowledge of [false, true]) test(`a published route stays on past its proof validity${acknowledge ? ' under a host acknowledgment' : ''}`, async t => {
@@ -1045,8 +1051,8 @@ for (const acknowledge of [false, true]) test(`a published route stays on past i
   assert.ok(on, 'published');
   const firstUntil = Date.parse(on.address.validUntil);
   // The controller's proof lasts 15 s; stay past two validity windows.
-  await sleep(Math.max(0, firstUntil - Date.now()) + 16_000);
-  const later = route.snapshot();
+  const later = await until(route, x => x.status === 'on' && Date.parse(x.address.verifiedAt) > firstUntil + 15_000, 60000);
+  assert.ok(later, 'a proof completed beyond both windows');
   assert.equal(later.status, 'on', `still on after its first proof lapsed: ${JSON.stringify(later.down)}`);
   assert.ok(Date.parse(later.address.validUntil) > firstUntil, 'a fresher proof');
   assert.equal(later.address.url, on.address.url);
@@ -1061,9 +1067,13 @@ for (const acknowledge of [false, true]) test(`a published route stays on past i
   await route.stop();
 });
 
+// A host interface change is a separate reason to take a route down. Keep the
+// network fixed while these fixtures drop only the provider's relay.
+const steadyNetwork = () => ({ eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] });
+
 test('an address the relay drops while the provider stays up is down at the first failed check, then replaced under the same approval', async t => {
   const w = await sessionWorld(t);
-  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  const route = createForward(w.api, { home: w.home, networkInterfaces: steadyNetwork }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
   w.routes.push(route);
   const seen = invariant(route, { get at() { return Date.now(); } });
   const changes = [];
@@ -1078,7 +1088,7 @@ test('an address the relay drops while the provider stays up is down at the firs
   // The relay drops the address; the provider's process is still present.
   const droppedAt = Date.now();
   w.dropped.add(new URL(first).origin);
-  const down = await until(route, x => x.status === 'down', 30000);
+  const down = await until(route, x => x.status === 'down' && x.down.cause !== 'unknown', 30000);
   const downAt = Date.now();
   assert.equal(down.down.cause, 'provider', JSON.stringify(down.down));
   assert.equal(down.down.retrying, true);
@@ -1421,7 +1431,7 @@ test('an address the owner runs: chosen as a way, its HTTPS origin checked by Go
 
 test('an address the relay drops whose removal cannot be confirmed blocks a new route until removal is confirmed, then the route comes back', async t => {
   const w = await sessionWorld(t);
-  const route = createForward(w.api, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
+  const route = createForward(w.api, { home: w.home, networkInterfaces: steadyNetwork }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
   w.routes.push(route);
   const seen = invariant(route, { get at() { return Date.now(); } });
   const asked = await until(route, x => x.status === 'needs-you', 30000);
@@ -1433,16 +1443,17 @@ test('an address the relay drops whose removal cannot be confirmed blocks a new 
   const droppedAt = Date.now();
   w.dropped.add(first);
   w.stuck.add(first);
-  const down = await until(route, x => x.status === 'down', 30000);
+  const down = await until(route, x => x.status === 'down' && x.down.cause !== 'unknown', 30000);
   assert.equal(down.down.cause, 'provider');
-  const removing = await until(route, x => x.cleanup.state === 'unconfirmed', 30000);
+  const removing = await until(route, x => x.status === 'down' && x.cleanup.state === 'unconfirmed' && x.cleanup.next?.retrying, 30000);
   assert.ok(removing, 'the outage does not wait silently');
   assert.equal(removing.cleanup.next.retrying, true, JSON.stringify(removing.cleanup));
   assert.match(removing.cleanup.next.words, /earlier address/);
   assert.notEqual(removing.exposure, 'none', 'the earlier route may still exist');
   assert.equal(removing.down.retrying, true);
   // A route that may still be live blocks a new one: nothing opens while its removal is unconfirmed.
-  await sleep(3000);
+  const refused = w.refusedCloses();
+  assert.ok(await waitFor(() => w.refusedCloses() > refused, 30000), 'the earlier removal was retried');
   assert.deepEqual((await openForwardState({ home: w.home, app: 'faravan' }).read()).run.handle, firstHandle, 'still the one route');
   assert.ok(!seen.some(x => x.status === 'on' && x.revision > down.revision), 'no second route while the first may be live');
   const settledAt = Date.now();
@@ -1689,14 +1700,15 @@ test('a route that is still held on its older proof while the network is missing
 });
 
 test('after the computer sleeps the earlier proof is dropped and the route is proven again at once', async t => {
-  const mono = { at: 0 };
-  const s = await scripted(t, { validMs: 60_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
+  const mono = { at: 0, reads: 0 };
+  const s = await scripted(t, { validMs: 60_000, options: { monotonicNow: () => { mono.reads++; return mono.at; }, pollMs: 20 } });
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
   invariant(route, s.clock);
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   await until(route, x => x.status === 'on');
-  await sleep(100);
+  const reads = mono.reads;
+  assert.ok(await waitFor(() => mono.reads > reads), 'the monitor sampled both clocks');
   const checks = s.count('routeStatus');
   const causes = [];
   route.on('snapshot', x => { if (x.status === 'down') causes.push(x.down.cause); });
@@ -1709,14 +1721,15 @@ test('after the computer sleeps the earlier proof is dropped and the route is pr
 });
 
 test('a long gap between monitor ticks with both clocks moved together (a sleep on macOS) also proves the route again', async t => {
-  const mono = { at: 0 };
-  const s = await scripted(t, { validMs: 7_200_000, options: { monotonicNow: () => mono.at, pollMs: 20 } });
+  const mono = { at: 0, reads: 0 };
+  const s = await scripted(t, { validMs: 7_200_000, options: { monotonicNow: () => { mono.reads++; return mono.at; }, pollMs: 20 } });
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
   invariant(route, s.clock);
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   await until(route, x => x.status === 'on');
-  await sleep(100);
+  const reads = mono.reads;
+  assert.ok(await waitFor(() => mono.reads > reads), 'the monitor sampled both clocks');
   const checks = s.count('routeStatus');
   const causes = [];
   route.on('snapshot', x => { if (x.status === 'down') causes.push(x.down.cause); });
@@ -1730,16 +1743,18 @@ test('a long gap between monitor ticks with both clocks moved together (a sleep 
 
 test('a change of network interfaces proves the route again at once; a failed check then says network', async t => {
   let interfaces = { eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] };
-  const s = await scripted(t, { validMs: 3_600_000, options: { networkInterfaces: () => interfaces, pollMs: 20 } });
+  let samples = 0;
+  const s = await scripted(t, { validMs: 3_600_000, options: { networkInterfaces: () => { samples++; return interfaces; }, pollMs: 20 } });
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
   invariant(route, s.clock);
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   await until(route, x => x.status === 'on');
-  await sleep(100);
+  const before = samples;
+  assert.ok(await waitFor(() => samples > before), 'the monitor sampled the original network');
   let checks = s.count('routeStatus');
   interfaces = { wlan0: [{ address: '198.51.100.7', family: 'IPv4', internal: false }] };
-  assert.ok(await waitFor(() => s.count('routeStatus') > checks, 2000), 'checked at once, not at half the proof validity');
+  assert.ok(await until(route, x => s.count('routeStatus') > checks && x.status === 'on', 2000), 'checked at once, not at half the proof validity');
   assert.equal(route.snapshot().status, 'on');
   const firstId = [...s.w.routes.keys()][0];
   s.w.statusScript = request => request.handle.id === firstId ? routeView({ handle: request.handle, state: 'unverified', target: `127.0.0.1:${s.port}` }) : null;
@@ -2259,11 +2274,16 @@ test('while the network is missing the looks get rarer, and the address is back 
   await route.answer(answerOf((await until(route, x => x.status === 'needs-you')).step));
   await until(route, x => x.status === 'on');
   let offline = true;
-  s.w.statusScript = async () => { if (offline) throw Object.assign(new Error('offline'), { code: 'provider_unavailable', reason: 'network' }); return null; };
+  const looks = [];
+  s.w.statusScript = async () => {
+    if (!offline) return null;
+    looks.push(performance.now());
+    throw Object.assign(new Error('offline'), { code: 'provider_unavailable', reason: 'network' });
+  };
   await until(route, x => x.status === 'down');
-  const looked = s.count('routeStatus');
-  await sleep(3000);
-  assert.ok(s.count('routeStatus') - looked <= 6, `${s.count('routeStatus') - looked} looks in 3 s`);
+  assert.ok(await waitFor(() => looks.at(-1) - looks[0] >= 3000), 'the manager kept checking through the backoff');
+  const retries = looks.slice(1).filter(at => at - looks[0] < 3000);
+  assert.ok(retries.length <= 6, `${retries.length} looks in 3 s`);
   offline = false;
   assert.ok(await until(route, x => x.status === 'on', 8000), JSON.stringify(route.snapshot()));
   assert.deepEqual([s.count('expose'), s.count('closeRoute')], [1, 0]);
@@ -2381,8 +2401,8 @@ for (const [label, answer] of [
     s.w.api.closeRoute = async request => { if (!offline) return close(request); asked++; return answer(request); };
   });
   const handle = (await s.state()).run.handle;
-  await waitFor(() => asked >= FAST.attempts + 2 || route.snapshot().error, 5000);
-  const waiting = route.snapshot();
+  const waiting = await until(route, x => x.error || (asked >= FAST.attempts + 2 && x.status === 'down' && x.cleanup.state === 'unconfirmed'), 5000);
+  assert.ok(waiting, 'the retry and its cleanup state were both visible');
   assert.deepEqual([waiting.status, waiting.intent, waiting.down?.retrying, waiting.error, waiting.cleanup.state], ['down', 'on', true, null, 'unconfirmed'], JSON.stringify(waiting));
   assert.equal(s.count('expose'), 1, 'nothing opens beside it');
   assert.deepEqual((await s.state()).run.handle, handle, 'the exact address is kept for the removal');
@@ -2421,8 +2441,8 @@ for (const [label, lostWrite] of ONE_LOST_WRITE) test(`await forward(): one fail
   s.w.url = 'https://two.fixture.example';
   fault.when = next => s.count('expose') === 2 && fault.hits < 1 && lostWrite(next);
   s.w.routes.clear();
-  assert.ok(await waitFor(() => s.count('expose') >= 3, 15000), 'opened again');
-  await sleep(300);
+  assert.ok(await waitFor(async () => s.count('expose') >= 3 && (await s.state()).run.phase === 'active' &&
+    resource.url === s.w.url, 15000), 'the replacement was recorded and published');
   assert.equal(fault.hits, 1, 'the write failed');
   assert.equal(s.w.routes.size, 1, 'the route whose write failed is removed');
 });
@@ -2477,7 +2497,8 @@ for (const [label, answer] of [
 test('offline: with no usable network the route is down for the network, nothing is removed or opened, and it is proven again when the network is back', async t => {
   const wired = { eth0: [{ address: '192.0.2.10', family: 'IPv4', internal: false }] };
   let interfaces = wired;
-  const s = await scripted(t, { validMs: 2000, options: { networkInterfaces: () => interfaces, pollMs: 20 } });
+  let samples = 0;
+  const s = await scripted(t, { validMs: 2000, options: { networkInterfaces: () => { samples++; return interfaces; }, pollMs: 20 } });
   const route = s.start();
   t.after(() => route.stop().catch(() => {}));
   invariant(route, s.clock);
@@ -2487,7 +2508,8 @@ test('offline: with no usable network the route is down for the network, nothing
   interfaces = { lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }] };
   const down = await until(route, x => x.status === 'down', 3000);
   assert.equal(down.down.cause, 'network');
-  await sleep(2500);
+  const before = samples;
+  assert.ok(await waitFor(() => samples >= before + 5), 'the manager kept checking the offline interfaces');
   assert.equal(route.snapshot().status, 'down');
   assert.deepEqual([s.count('expose'), s.count('closeRoute')], [exposes, closes], 'nothing torn down or opened while offline');
   interfaces = wired;
@@ -2600,7 +2622,7 @@ test('after an upgrade in the same boot, a route the earlier release left on is 
   const next = w.apiFor(await w.registryWith({ facts: [regionFact('b')] }), { lineage: LINEAGE });
   const second = createForward(next, { home: w.home }).start({ app: 'faravan', port: w.port, policy: { lifetime: 'session' } });
   w.routes.push(second);
-  const asked = await until(second, x => ['needs-you', 'cleanup-unconfirmed', 'off'].includes(x.status), 60000);
+  const asked = await until(second, x => ['needs-you', 'off'].includes(x.status) || (x.status === 'cleanup-unconfirmed' && x.error), 60000);
   assert.equal(asked?.status, 'needs-you', `the earlier route was removed, not kept as debt: ${JSON.stringify(asked?.error)}`);
   assert.equal(asked.step.reason, 'changed', 'the changed facts are asked once');
   assert.equal(asked.cleanup.state, 'none');
@@ -2821,11 +2843,11 @@ test('a manager started while a released manager is still recording its address 
   s.w.api.expose = async request => { if (first) { first = false; await gate; } return expose(request); };
   const a = s.start();
   await a.answer(answerOf((await until(a, x => x.status === 'needs-you')).step));
-  await waitFor(() => s.count('expose') === 1 || null);
+  assert.ok(await waitFor(() => !first), 'the first allocation is in flight');
   await a.release({ deadlineMs: 10 });  // the address request is still on the wire
   const b = s.start();
-  assert.equal(await until(b, x => x.status === 'on', 800), null);
-  assert.equal(b.snapshot().error?.code, 'busy');
+  const busy = await until(b, x => x.error || x.status === 'on', 800);
+  assert.equal(busy?.error?.code, 'busy');
   open();
   await waitFor(async () => (await s.state()).run.handle || null);
   await b.stop();
@@ -2901,7 +2923,9 @@ test('stop during the retained durable startup wait ends the retries', async t =
   const stopped=await second.stop();
   assert.equal(stopped.status,'off');
   const calls=s.count('routeStatus');
-  await sleep(100);
+  // A new manager can take the lease only once the old run has finished.
+  const settled=await s.engine().settle({app:'faravan'});
+  assert.equal(settled.status,'off');
   assert.equal(s.count('routeStatus'),calls);
   assert.equal(s.count('expose'),1);
 });

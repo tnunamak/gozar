@@ -9,6 +9,7 @@ import test from 'node:test';
 import { Journal } from '../../packages/gozar-node/journal.mjs';
 import { sessionRecipeEffects } from '../../packages/gozar-node/session-recipe.mjs';
 import { providerWorld } from './session-provider-fixtures.mjs';
+import { until } from './helpers.mjs';
 import { scratch } from './route-schema-check.mjs';
 
 const controllerModule = fileURLToPath(new URL('./throw-after-start-controller.mjs', import.meta.url));
@@ -35,10 +36,13 @@ for (const providerId of ['localhost-run', 'tailscale-funnel']) {
     assert.ok(failure, 'the cut session must fail');
     const [siblingHandle, cutHandle] = handles(w, 'allocate');
     assert.equal(count(w, 'allocate'), 2, 'the cut session did create its owned effect');
+    // The driver can confirm a dead process before Node delivers its exit event.
+    await until(() => handles(w, 'remove').includes(cutHandle), 'the cut provider process to exit');
     assert.deepEqual(handles(w, 'remove'), [cutHandle], `that effect was removed exactly once, and the sibling (${siblingHandle}) was not removed`);
     assert.equal(w.ownedNow(), 1, 'only the sibling remains');
     assert.equal(failure.route?.cleanup?.state, 'confirmed', 'removal came from the carried receipt, so cleanup is confirmed');
     assert.equal((await w.host.close(w.api, sibling.handle)).cleanup.state, 'confirmed', 'the untouched sibling still closes on its own handle');
+    await until(() => handles(w, 'remove').includes(siblingHandle), 'the sibling to exit after its own close');
     assert.deepEqual(handles(w, 'remove'), [cutHandle, siblingHandle]);
   });
 }

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.1
+
+- **After the computer gets a new name, an app that uses `forward` opens its address again only if that app still answers.** Before, a crash at the wrong moment or a lost record could open the new address for another program on the same port. Gozar now asks the app before it opens the address, checks again afterwards, and closes the address if the answer is wrong or missing.
+- **Gozar says that nothing is open only when it has seen that.** If somebody restores a closed address while Gozar waits for an answer, it reports the address as open. While a cleanup is not confirmed, it says that it does not know.
+- **Your yes is kept when the list of ways to reach your app can't be read for a moment.** Before, Gozar asked again.
+- An app that is told its address through `acknowledgeOrigin` is asked once per opening. After an attempt that may have reached the provider, the request can come before the rule stands. See `docs/embedding-contract.md`.
+- 0.10.0 can read and manage the addresses that this version saves.
+- For people who work on Gozar: the live route checks in `harness/` use today's commands, refuse before they take the lock, and clean up after an interruption.
+
+Known limits: an address whose record had already lost its name and ID under 0.10.0 is still treated as in 0.10.0. If somebody puts back exactly the same rule while Gozar is removing it, a retry can remove it. If Gozar stops right after it opened an address, nothing checks that address until Gozar runs again.
+
 ## 0.10.0
 
 - An app that uses `forward` keeps its lasting address when the app restarts, stops answering for a while, asks for approval, or when a check fails for a moment. Before, the person could get a new address, and the one they had shared stopped working. If another program answers on the app's port, Gozar pauses forwarding and reserves the address. If Gozar stops after closing a public address but before saving the pause, it cannot tell who closed it. It asks again, and the address may change.

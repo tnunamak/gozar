@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createGozar} from '@tnunamak/gozar';
 import {fakeRegistry} from '@tnunamak/gozar/testing';
+import {until} from './helpers.mjs';
 import {proofObservedDuring, proofSubjectAfterObservation} from '../../packages/gozar-node/attached-route.mjs';
 
 test('verification history binds only successful observations', () => {
@@ -123,7 +124,14 @@ async function subjectWorld(t, kind, fault) {
       socket.once('error', error => { clearTimeout(timer); reject(error); });
       socket.once('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks)); });
     }),
-    events: async () => (await readFile(join(folder, 'events.jsonl'), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line).event),
+    events: expectedLast => until(async () => {
+      const log = await readFile(join(folder, 'events.jsonl'), 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return '';
+      });
+      const events = log.split('\n').filter(Boolean).map(line => JSON.parse(line).event);
+      return events.includes(expectedLast) && events;
+    }, 'the fixture to record ' + expectedLast),
   };
 }
 
@@ -147,7 +155,7 @@ for (const kind of ['attached', 'session']) {
       assert.equal(route.published, route.origin);
       assert.deepEqual(route.verification.subject, {origin: route.origin, target: f.target, ...f.identity, handleGeneration: 1});
       assert.deepEqual(await f.exchange(route.origin, payload), payload, 'the published route forwards real bytes');
-      assert.deepEqual(await f.events(), ['start', 'proof'], 'exactly one allocation and one proof observation');
+      assert.deepEqual(await f.events('proof'), ['start', 'proof'], 'exactly one allocation and one proof observation');
       const sameRequest = structuredClone(f.request);
       if (kind === 'session') {
         assert.equal(route.expiresAt?.known, true, 'a successful session has a real expiry');
@@ -162,7 +170,7 @@ for (const kind of ['attached', 'session']) {
         assert.deepEqual(replay.expiresAt, route.expiresAt, 'a replay does not extend the lease');
         const current = await f.api.routeStatus({home: f.home, owner: sameRequest.owner, handle: route.handle});
         assert.deepEqual(current.expiresAt, route.expiresAt, 'status reports the originally issued lease');
-        assert.deepEqual(await f.events(), ['start', 'proof'], 'a replay starts no new allocation or proof');
+        assert.deepEqual(await f.events('proof'), ['start', 'proof'], 'a replay starts no new allocation or proof');
 
         const otherApp = net.createServer();
         t.after(() => otherApp.listening ? new Promise(resolve => otherApp.close(resolve)) : undefined);
@@ -170,7 +178,7 @@ for (const kind of ['attached', 'session']) {
         const changedTarget = '127.0.0.1:' + otherApp.address().port;
         assert.notEqual(changedTarget, f.target);
         await assert.rejects(f.api.expose({...sameRequest, target: changedTarget}), {code: 'operation_conflict'});
-        assert.deepEqual(await f.events(), ['start', 'proof'], 'a conflicting intent starts nothing');
+        assert.deepEqual(await f.events('proof'), ['start', 'proof'], 'a conflicting intent starts nothing');
         const retained = await f.api.routeStatus({home: f.home, owner: sameRequest.owner, handle: route.handle});
         assert.deepEqual(retained.handle, route.handle);
         assert.deepEqual(retained.expiresAt, route.expiresAt);
@@ -179,14 +187,14 @@ for (const kind of ['attached', 'session']) {
       }
       const closed = await f.api.closeRoute({home: f.home, handle: route.handle, mode: 'remove'});
       assert.equal(closed.cleanup.state, 'confirmed');
-      assert.deepEqual(await f.events(), ['start', 'proof', 'stop', 'cleanup'], 'owned cleanup ran exactly once');
+      assert.deepEqual(await f.events('cleanup'), ['start', 'proof', 'stop', 'cleanup'], 'owned cleanup ran exactly once');
       if (kind === 'session') {
         const terminal = await f.api.expose(sameRequest);
         assert.deepEqual(terminal.handle, route.handle);
         assert.equal(terminal.state, 'released');
         assert.equal(terminal.published, null);
         assert.equal(terminal.cleanup.state, 'confirmed');
-        assert.deepEqual(await f.events(), ['start', 'proof', 'stop', 'cleanup'], 'terminal replay neither reallocates nor cleans up again');
+        assert.deepEqual(await f.events('cleanup'), ['start', 'proof', 'stop', 'cleanup'], 'terminal replay neither reallocates nor cleans up again');
       }
       assert.deepEqual(await f.exchange('tcp://' + f.target, payload), payload, 'the foreign app survives owned cleanup');
     } finally {
@@ -207,10 +215,10 @@ for (const kind of ['attached', 'session']) {
       assert.equal(route.verification.subject, null, 'a rejected proof never binds a publication subject');
       assert.ok(Number.isFinite(Date.parse(route.verification.checkedAt)), 'the real nonce check answered and failed');
       assert.equal(route.cleanup.state, 'confirmed', 'the withdrawn route already confirmed its owned cleanup');
-      assert.deepEqual(await f.events(), ['start', 'proof', 'stop', 'cleanup'], 'one allocation, one failed proof, one withdrawal');
+      assert.deepEqual(await f.events('cleanup'), ['start', 'proof', 'stop', 'cleanup'], 'one allocation, one failed proof, one withdrawal');
       const closed = await f.api.closeRoute({home: f.home, handle: route.handle, mode: 'remove'});
       assert.equal(closed.cleanup.state, 'confirmed', 'the retained handle still closes idempotently');
-      assert.deepEqual(await f.events(), ['start', 'proof', 'stop', 'cleanup'], 'closing the retained handle starts nothing');
+      assert.deepEqual(await f.events('cleanup'), ['start', 'proof', 'stop', 'cleanup'], 'closing the retained handle starts nothing');
       assert.deepEqual(await f.exchange('tcp://' + f.target, payload), payload, 'the foreign app survives owned cleanup');
     } finally {
       await f.api.closeRoute({home: f.home, handle: route?.handle, mode: 'remove'}).catch(() => {});
@@ -232,10 +240,10 @@ for (const [fault, claim] of [['wrong-endpoint', 'naming another endpoint'], ['s
       assert.equal(route.verification.subject, null, 'a rejected proof never binds a publication subject');
       assert.equal(route.verification.checkedAt, null, 'the mutated observation was discarded before any staging');
       assert.equal(route.cleanup.state, 'confirmed', 'the withdrawn route already confirmed its owned cleanup');
-      assert.deepEqual(await f.events(), ['start', 'proof', 'stop', 'cleanup'], 'one allocation, one rejected observation, one withdrawal');
+      assert.deepEqual(await f.events('cleanup'), ['start', 'proof', 'stop', 'cleanup'], 'one allocation, one rejected observation, one withdrawal');
       const closed = await f.api.closeRoute({home: f.home, handle: route.handle, mode: 'remove'});
       assert.equal(closed.cleanup.state, 'confirmed', 'the retained handle still closes idempotently');
-      assert.deepEqual(await f.events(), ['start', 'proof', 'stop', 'cleanup'], 'closing the retained handle starts nothing');
+      assert.deepEqual(await f.events('cleanup'), ['start', 'proof', 'stop', 'cleanup'], 'closing the retained handle starts nothing');
       assert.deepEqual(await f.exchange('tcp://' + f.target, payload), payload, 'the foreign app survives owned cleanup');
     } finally {
       await f.api.closeRoute({home: f.home, handle: route?.handle, mode: 'remove'}).catch(() => {});

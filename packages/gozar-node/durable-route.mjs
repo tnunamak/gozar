@@ -736,9 +736,14 @@ async function compareAndSet(facet, ctx, decide) {
     const { op, slot, rule, identity } = decision.write;
     let outcome;
     try { outcome = await facet[op === 'put' ? 'put' : 'delete'](ctx, { snapshot: observed.snapshot, slot, rule, identity, version: observed.version }); }
-    catch (error) { throw error.applied === false ? error : Object.assign(error, { outcomeUnknown: true }); }
+    catch (error) {
+      if (error.applied !== false) throw Object.assign(error, { outcomeUnknown: true });
+      await decision.notWritten?.();
+      throw error;
+    }
     if (outcome === 'written') return { observed, decision, written: true };
     if (outcome !== 'conflict') throw refuse('provider_failed', 'The provider returned an unknown write outcome; nothing else was changed', { provider: facet.family ?? null, outcomeUnknown: true });
+    await decision.notWritten?.();
   }
   throw providerConflict(facet);
 }
@@ -760,19 +765,24 @@ async function holdConfiguration(record, ctx) {
   await runtime.embeddingServices.registerConfigurationUse({home:ctx.home,owner:record.owner,providerId:record.adapterId,revision:record.configurationRevision,handle:{kind:'durable',id:record.routeId,generation:1}});
 }
 
+// The host binds the name once per call. The listener can change between puts.
+async function replacementReady(record) {
+  return await acknowledgePinnedOrigin(record) && await targetCheck(record) === 'app answering';
+}
+
 // Create (or restore) the listener the record pins, by compare-and-set, then read back, write the
 // receipt, verify the pinned origin and only then publish it.
-async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false }) {
+async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false, managed = false, previousRoute }) {
   const { facet, capability } = entry;
   const intendedRule = facet.expand(record.target);
   let saved = null;
-  const settle = async ({ dropFirst = true } = {}) => {
+  const settle = async ({ dropFirst = true, pause = reopening } = {}) => {
     // A refused reopen never established a rule that somebody could have
     // ended. Retain the new generation and the original paused reservation.
     if (saved && firstAllocation && dropFirst) await drop(dir, record);
-    else if (saved) await save(dir, { ...record, state: reopening ? 'suspended' : 'lost' });
+    else if (saved) await save(dir, { ...record, state: pause ? 'suspended' : 'lost' });
     const runtime = scopedRuntime.getStore();
-    if (((firstAllocation && dropFirst) || (saved && reopening)) && runtime?.embeddingServices && record.configurationRevision)
+    if (((firstAllocation && dropFirst) || (saved && pause)) && runtime?.embeddingServices && record.configurationRevision)
       await releaseRecordedConfigurationUse({ registryId: record.consentReview?.canonicalInput.scope.registryId,
         home: ctx.home, owner: record.owner, providerId: record.adapterId, handle: { kind: 'durable', id: record.routeId, generation: 1 } }, runtime);
   };
@@ -800,15 +810,28 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     await holdConfiguration(record, ctx);
     // Intent is durable before the provider write.
     if (!isDeepStrictEqual(saved, record)) { await save(dir, record); saved = record; }
-    return { write: { op: 'put', slot: admitted.slot, rule: admitted.listener } };
+    // A stale offer above never reached the write. Record the attempt now,
+    // before sending it, and consult that history again on a CAS retry.
+    const { replacement, notWritten } = typeof managed === 'function'
+      ? await managed({ routeId: record.routeId, generation: record.generation,
+        previousRoute: firstAllocation ? await retired(dir, record.routeId) : previousRoute })
+      : { replacement: managed };
+    if (replacement && !await replacementReady(record)) return { result: 'pause' };
+    return { replacement, notWritten, write: { op: 'put', slot: admitted.slot, rule: admitted.listener } };
   }).catch(async error => {
-    if(error.code==='provider_conflict')await settle();
+    // Keep a managed refusal discoverable until its operation can confirm
+    // cleanup. Dropping the only record here strands the journal on retry.
+    if (error.code === 'provider_conflict') await settle({ dropFirst: !managed });
     // Refused, or never sent: our rule doesn't stand, and nobody closed it. The approval still counts for the next start.
     else if (saved && !error.outcomeUnknown) await settle({ dropFirst: false });
     else if(error.code==='provider_failed'&&saved)await save(dir,{...record,state:'uncertain',cleanupDebt:{reason:'write-outcome-unconfirmed',port:record.intent.port}});
     throw error;
   });
   if (!written) {
+    if (decision.result === 'pause') {
+      await settle({ dropFirst: false, pause: true });
+      return { record: { ...record, state: 'suspended' } };
+    }
     await settle();
     if (decision.result === 'other-account') throw otherAccountRefusal();
     if (decision.result === 'address_changed') throw refuse('address_changed', 'Provider would publish a different origin; nothing was changed');
@@ -836,11 +859,32 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     await save(dir, { ...record, state: 'uncertain', cleanupDebt: { reason: 'readback-mismatch', port } });
     throw refuse('uncertain', 'Provider readback differs from the intended rule and was left in place; nothing was published');
   }
-  // Receipt before publication: the exact listener plus the readback that confirmed it.
-  record = { ...record, receipt: { ...inAccount({}, record.intent), operationId:record.operationId??null, dnsName, port, mode: record.intent.mode, origin: record.intent.origin, rule: current, observedAt: new Date().toISOString() } };
-  await save(dir, record);
-  return publish(dir, record);
+  return finishListener(dir, record, entry, ctx, readback, { replacement: decision.replacement });
 }
+
+// The provider can apply a write and outlive our process. A receipt identifies
+// the rule we can withdraw. It says nothing about who answers on the port.
+async function finishListener(dir, record, entry, ctx, observed, { replacement }) {
+  if (!record.receipt) {
+    const pin = inAccount(record.intent, observed);
+    record = { ...record, state: 'creating', cleanupDebt: null, intent: pin,
+      receipt: { ...inAccount({}, pin), operationId: record.operationId ?? null, dnsName: pin.dnsName, port: pin.port,
+        mode: pin.mode, origin: pin.origin, rule: ownAt(entry.facet, observed.snapshot, pin.port), observedAt: new Date().toISOString() } };
+    await save(dir, record);
+  }
+  if (!replacement) return publish(dir, record);
+  if (await replacementReady(record)) {
+    const result = await publish(dir, record);
+    if (result.record.state === 'usable') return result;
+    record = result.record;
+  }
+  await removeListener(dir, record, [entry.adapter], ctx, { suspend: true });
+  return { record: await load(dir, record.routeId) };
+}
+
+const unfinished = record => record.state === 'creating' ||
+  (record.state === 'uncertain' && record.cleanupDebt?.reason === 'write-outcome-unconfirmed') ||
+  (['usable', 'unverified'].includes(record.state) && !record.consentChange && record.verification?.status !== 'verified');
 
 // The same awaited exact-origin host boundary for durable starts (0.5.2): when the host's factory declared
 // `acknowledgeOrigin`, the pinned origin is acknowledged in-process, scoped to this route and a fresh
@@ -851,6 +895,17 @@ async function acknowledgePinnedOrigin(record) {
   if (typeof runtime?.acknowledgeOrigin !== 'function') return true;
   const origin = record.origin ?? record.intent?.origin;
   if (typeof origin !== 'string' || !origin) return false;
+  // Reuse the exact host decision inside one ensureRoute, never the app's
+  // answer. A different origin or generation needs its own attempt.
+  const scope = JSON.stringify([record.routeId, record.generation, origin, record.owner, record.adapterId, record.target]);
+  const calls = runtime.acknowledgments;
+  if (calls?.has(scope)) return calls.get(scope);
+  const decision = askOriginHost(runtime, record, origin);
+  calls?.set(scope, decision);
+  return decision;
+}
+
+async function askOriginHost(runtime, record, origin) {
   const request = { owner: record.owner, providerId: record.adapterId,
     handle: { kind: 'durable', id: record.routeId, generation: record.generation },
     operationId: record.operationId ?? null, target: record.target, origin, attemptId: randomUUID() };
@@ -879,7 +934,7 @@ async function publish(dir, record, checked) {
   };
   await fence();
   if (!await consentCurrent(record)) return unverified();
-  checked ??= await verifyRecord(record); // the proof passes the host acknowledgment first
+  checked ??= await verifyRecord(record);
   await fence();
   const state = checked.status === 'verified'&&await consentCurrent(record) ? 'usable' : 'unverified';
   await fence();
@@ -1002,7 +1057,8 @@ export async function ensureRoute(request, deps) {
       }
       const observed = await lookFor(record, entry.facet, ctx);
       record = accountNoted(record, entry.facet, observed);
-      let current = await reconcile(record, entry.facet, observed);
+      const recovering = deps?.managed && unfinished(record);
+      let current = await reconcile(record, entry.facet, observed, { verify: !recovering });
       if (standsForeign(record, entry.facet, observed)) {
         // Somebody put a rule like ours back after ours was gone. Only a new approval for exactly this address takes over exactly this rule.
         const occupied = () => refuse('port_occupied', 'A rule that Gozar did not write stands at this address; it was left untouched. Remove it, or approve this address again.');
@@ -1017,14 +1073,8 @@ export async function ensureRoute(request, deps) {
         record = { ...record, generation: await nextGeneration(dir, record.routeId, record.generation), operationId: request.operationId ?? record.operationId ?? null };
         current = { state: 'creating' };
       }
-      if (current.state === 'creating' && !record.receipt) {
-        const pin = inAccount(record.intent, observed);
-        // The exact rule was just read at this identity and slot. Finish the interrupted create, or take the rule over.
-        record = { ...record, state: 'creating', cleanupDebt: null, intent: pin,
-          receipt: { ...inAccount({}, pin), operationId:record.operationId??null, dnsName: pin.dnsName, port: pin.port, mode: pin.mode, origin: pin.origin,
-            rule: ownAt(entry.facet, observed.snapshot, pin.port), observedAt: new Date().toISOString() } };
-        await save(dir, record);
-        const published = await publish(dir, record);
+      if (current.state === 'creating' || (recovering && ['usable', 'unverified'].includes(current.state))) {
+        const published = await finishListener(dir, record, entry, ctx, observed, { replacement: deps?.managed });
         return finish(published.record, published.verification);
       }
       if (current.state === 'usable' || current.state === 'unverified') {
@@ -1054,10 +1104,10 @@ export async function ensureRoute(request, deps) {
       // An explicit operation takes ownership of this restoration. An omitted
       // operation ID resumes the retained operation; keep its association so a
       // stale operation journal can discover the committed generation.
-      const reopening = record.state === 'suspended';
-      record = { ...record, state: 'creating', receipt: null, cleanupDebt: null,
+      const reopening = record.state === 'suspended', previousRoute = record;
+      record = { ...record, state: 'creating', receipt: null, verification: null, cleanupDebt: null,
         generation: await nextGeneration(dir, record.routeId, record.generation), operationId: request.operationId ?? record.operationId ?? null };
-      const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx, reopening });
+      const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx, reopening, previousRoute, managed: deps?.managed });
       return finish(created.record, created.verification);
     }
     // First creation: the grant names the adapter, and what the user approved must still be true.
@@ -1071,7 +1121,7 @@ export async function ensureRoute(request, deps) {
       providerResource: capability.providerResource, consent: { adapterId: grant.adapterId, target, origin, durable: true },
       generation: await nextGeneration(dir, routeId), state: 'creating', intent: null, receipt: null, cleanupDebt: null };
     fresh=await authorizeRecord(fresh,request,entry.adapter,grant);
-    const created = await createListener(dir, fresh, entry, { table, firstAllocation: true, expectedOrigin: facts.origin, ctx });
+    const created = await createListener(dir, fresh, entry, { table, firstAllocation: true, expectedOrigin: facts.origin, ctx, managed: deps?.managed });
     return finish(created.record, created.verification);
   });
 }
@@ -1438,8 +1488,29 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
   };
   const routes = [];
   for (let record of records) {
+    const manager = deps?.managed;
+    const managed = manager && manager.handle.generation === record.generation && manager.owner === record.owner &&
+      manager.providerId === record.adapterId;
+    // A restart may first discover the provider write through status rather
+    // than ensureRoute. Finish only this manager's exact, still-live intent.
+    if (managed && unfinished(record)) {
+      const recovered = await whileEligible(home, record, async () => {
+        const fresh = await load(dir, record.routeId);
+        if (!isDeepStrictEqual(record, fresh)) return null;
+        const entry = durableEntry(adapters, record.adapterId), ctx = durableContext(home, record.owner);
+        const observed = await lookFor(record, entry.facet, ctx);
+        if (renamed(record, observed) || !matchesEmptyIntent(record, entry.facet, observed,
+            ownAt(entry.facet, observed.snapshot, record.intent.port))) return null;
+        return finishListener(dir, record, entry, ctx, observed, { replacement: true });
+      });
+      if (recovered) {
+        routes.push(view(recovered.record, { verification: recovered.verification }));
+        continue;
+      }
+    }
     // An observation reads recorded state only and sends no challenge request to the target. Its one write is the defensive consent withdrawal (consentCurrent).
-    const check = observing ? null : await targetCheck(record);
+    const check = observing ? null : managed && record.state === 'suspended' && !await acknowledgePinnedOrigin(record)
+      ? unchecked : await targetCheck(record);
     const extra = observing ? {} : { targetCheck: check === unexpectedReply ? unchecked : check };
     if (record.state === 'suspended' && stoppedRoutes.some(stop => stop.routeId === record.routeId && stop.reason === 'ended-outside')) extra.reason = 'ended-outside';
     if (check === unexpectedReply && record.state !== 'suspended') Object.assign(extra, {
@@ -1466,7 +1537,7 @@ export async function statusRoutes({ routeId, home = defaultHome(), canonical = 
       current.state=fresh?.state??'unknown';if(current.verification)current.verification={...current.verification,status:'unverified'};
       routes.push(view(record,current,extra));continue;
     }
-    if (current.state === 'usable' && record.origin === null && !observing) {
+    if (current.state === 'usable' && record.origin === null && !observing && (record.state !== 'creating' || check === 'app answering')) {
       // First successful verification after a crash or a failed check: publish it durably.
       try {
         const published = await reserved(home, async locked => {

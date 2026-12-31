@@ -57,9 +57,9 @@ import { adoptRouteLease } from './attached-route.mjs';
 import { observeRouteView, refreshInventory, savedRouteMark } from './ingress-registry.mjs';
 import { awakeClock, currentBoot } from './lease-clock.mjs';
 import { canonicalHome, canonicalAuthority, challengePath, readChallenge } from './service-state.mjs';
-import { managedDurableStatus, managedResumeOperation } from './route-api.mjs';
+import { managedDurableStatus, managedResumeOperation, managedTargetCheck } from './route-api.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
-import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
+import { openForwardState, forwardManagerLock, forwardManagerPath, priorProviderWrite } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
 import { selectForwardCandidate, forwardNeeds, forwardWays, parseWay, wayId } from './forward-policy.mjs';
 import { consentReview, safeSetupAction } from './consent-facts.mjs';
@@ -150,6 +150,7 @@ const SETTLE_DEADLINE_MS = 60_000;    // settle's default time limit: one remova
 const SETTLE_MARGIN_MS = 1_000;       // after its deadline, settle answers within this, whether or not the owed cleanup was saved
 const REFRESH_FLOOR_MS = 250;
 const SILENT_LISTENER_MS = 5 * 60_000;
+const CHECK_RULE = 'Check the forwarding rule with the provider. Gozar cannot tell who put it there. If it is no longer needed, remove it there. Gozar will check again.';
 const OTHER_LISTENER = 'Closed for now. Another program is listening on the app’s port.';
 const SILENT_LISTENER = 'Closed for now. The app did not answer. Check whether another program is listening on its port.';
 // While the network is missing the looks get rarer, up to this.
@@ -1063,7 +1064,9 @@ export class ManagedRun {
    */
   async removeRoute(handle) {
     const removed = await this.sendRemoval(handle);
-    this.removalWords = removed?.cleanup?.message === OTHER_ACCOUNT_REMOVAL ? OTHER_ACCOUNT_REMOVAL : null;
+    const cleanup = removed?.cleanup;
+    this.removalWords = cleanup?.message === OTHER_ACCOUNT_REMOVAL ? OTHER_ACCOUNT_REMOVAL
+      : handle.kind === 'durable' && cleanup?.state === 'unconfirmed' && cleanup.message === 'rule-changed' ? CHECK_RULE : null;
     return removed;
   }
 
@@ -1480,6 +1483,8 @@ export class ManagedRun {
    */
   async startup() {
     let record = await this.readRecord();
+    // Reconciliation may retire the last reference to a previous write.
+    if (this.managed && this.api[managedDurableStatus]) await priorProviderWrite(this, record);
     if (record) this.runIdentity = { id: record.run.id, generation: record.run.generation };
     // An active route, or an outage that was still being retried: a run that never had its address has neither. Known before
     // anything is asked of a provider, so that whatever fails below is an outage of an address that the app had.
@@ -1698,9 +1703,20 @@ export class ManagedRun {
       record.cleanup.certainty === 'settled' && !record.run.setup && !record.journal;
   }
 
-  readLasting() {
+  async readLasting(signal) {
     const { handle, provider } = this.record.run;
-    return this.api[managedDurableStatus]({ home: this.home, owner: this.owner, handle, providerId: provider });
+    let view;
+    try {
+      view = await this.api[managedDurableStatus]({ home: this.home, owner: this.owner, handle, providerId: provider });
+      return view;
+    } finally {
+      // A failed reading cannot confirm a previous pause. An answer cancels
+      // the question's pending reading and starts its own.
+      if (!signal?.aborted) {
+        const paused = !view || view.state === 'unknown' ? null : view.state === 'suspended';
+        if (paused !== this.paused) { this.paused = paused; this.touch(); }
+      }
+    }
   }
 
   // A failure at the gateway says nothing about the local listener. Confirm a wrong
@@ -1743,7 +1759,7 @@ export class ManagedRun {
       this.paused = false;
       this.touch();
       try {
-        const view = await this.api.ensureRoute({ ...queryFor('durable', this), providerId: identity.provider });
+        const view = await this.api.ensureRoute({ ...queryFor('durable', this), providerId: identity.provider, [managedTargetCheck]: true });
         await this.recordHandle(view.handle, identity.provider, 'active');
         return view;
       } catch (error) {
@@ -1765,16 +1781,35 @@ export class ManagedRun {
     return this.effect(() => this.api.approveRouteConsent({ ...ref, approvalToken: review.approvalToken, consentFactsDigest: review.consentFactsDigest }));
   }
 
-  // The guard only observes. A yes and the guard never race to write approval or close a rule.
-  async guardLasting(signal, action) {
-    while (!signal.aborted) {
-      await this.nap(1000, signal);
-      if (signal.aborted) return;
+  // The guard only observes. An answer aborts it and starts a fresh check.
+  // Confirm a change immediately, including an unreadable provider. Two different
+  // problems are not confirmation of each other.
+  async checkLastingQuestion(action, listener, paused, signal) {
+    let previous = null;
+    for (;;) {
+      if (signal && !previous) await this.nap(1000, signal);
+      if (signal?.aborted) return;
+      this.checkFenced();
+      let view, change = null;
       try {
-        const view = await this.readLasting();
-        if (lastingAction(view) !== action || view.state === 'suspended' ||
-            await this.listener(view) === 'another program is listening') return;
-      } catch (error) { if (error.code === 'route_not_found') return; }
+        view = await this.readLasting(signal);
+        if (signal?.aborted) return;
+        if (paused) {
+          if (!this.paused || lastingAction(view) === 'settle') change = view.state;
+        } else if (lastingAction(view) !== action || view.state === 'suspended') change = view.state;
+        else {
+          const current = await this.listener(view);
+          if (current === 'another program is listening' || (!signal && current !== listener)) change = current;
+        }
+      } catch (error) {
+        change = error.code === 'route_not_found' ? 'missing' : error.code === 'stopped_by_user' ? 'stopped' : 'unknown';
+        if (change === previous && !signal) throw error;
+      }
+      if (signal?.aborted) return;
+      if (!change && !signal) return { view, changed: false };
+      if (change && change === previous) return { view, changed: true };
+      if (previous && change) await this.nap(REFRESH_FLOOR_MS, signal);
+      previous = change;
     }
   }
 
@@ -1804,7 +1839,7 @@ export class ManagedRun {
         const saved = this.record.approval;
         if (action === 'inspect' || action === 'handover' || action === 'retry') {
           this.waitWords = action === 'inspect'
-            ? 'Check the forwarding rule with the provider. Gozar cannot tell who put it there. If it is no longer needed, remove it there. Gozar will check again.'
+            ? CHECK_RULE
             : action === 'handover' ? 'Confirm or cancel the hand-back of this address before using it again.'
             : this.notReadyYet(view, saved)?.waitWords ?? 'Check that the provider is running and allows Gozar to read its forwarding rules. Gozar will check again.';
           await this.markDown('provider');
@@ -1827,7 +1862,6 @@ export class ManagedRun {
         silentSince = silent ? silentSince ?? began : null;
         const unanswered = silent && this.at() - silentSince >= SILENT_LISTENER_MS;
         const warning = wrong ? OTHER_LISTENER : unanswered ? SILENT_LISTENER : null;
-        this.paused = view.state === 'suspended';
         if (!this.paused && (warning || protectionChanged)) {
           this.waitWords = 'The address may still be open. Gozar is trying to pause it.';
           // An outage write must not prevent closing a rule that leads to another program.
@@ -1838,8 +1872,9 @@ export class ManagedRun {
             view.consentFactsDigest === saved.factsDigest && listener === 'app answering' && this.viewQualifies(view))
           return { view };
         if (samePort && listener !== 'app answering') {
-          this.waitWords = warning ?? (listener === 'nothing listening'
-            ? 'The app is not listening on its port yet.' : 'The app does not answer its check yet.');
+          const changed = this.paused && this.lastOrigin && view.origin !== this.lastOrigin;
+          this.waitWords = (changed ? 'The address changed. ' : '') + (warning ?? (listener === 'nothing listening'
+            ? 'The app is not listening on its port yet.' : 'The app does not answer its check yet.'));
           await this.markDown('provider');
           await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.pollMs)));
           continue;
@@ -1852,15 +1887,16 @@ export class ManagedRun {
         if (!assentMatches(saved, identity)) {
           const help = !this.paused ? 'Your current address stays open while you decide.'
             : wrong ? 'The address is closed because another program is listening on the old port.' : 'The address is closed while you decide.';
+          const paused = this.paused;
           const fresh = await this.askApproval('durable', candidate, identity, approvalReason(saved, identity),
-            { help, moved: this.paused ? null : signal => this.guardLasting(signal, action) });
+            { help, moved: signal => this.checkLastingQuestion(action, listener, paused, signal) });
           if (!fresh) continue;
           // A stop at the provider during the question wins, even if the yes arrived first.
-          if (!this.paused) {
-            view = await this.readLasting();
-            const after = lastingAction(view);
-            if (after === 'settle') return null;
-            if (after !== action || view.state === 'suspended' || await this.listener(view) !== listener) continue;
+          const checked = await this.checkLastingQuestion(action, listener, paused);
+          view = checked.view;
+          if (checked.changed) {
+            if (lastingAction(view) === 'settle') return null;
+            continue;
           }
           this.checkFenced();
           await this.save(content => ({ ...content, approval: savedApproval(identity), step: null }));
@@ -1882,7 +1918,13 @@ export class ManagedRun {
         silentSince = null;
         const fault = normalizeError(error);
         if (this.stopped || fault.code === 'stopped_by_user') {
-          if (!this.stopped) await this.endApproval();
+          if (!this.stopped) {
+            this.paused = null;
+            await this.endApproval();
+            // A stop may still need the manager's provider to finish removal.
+            if (this.record.run.handle) await this.settleLost();
+            this.paused = false;
+          }
           throw fault;
         }
         if (fault.code === 'route_not_found') return null;
@@ -2270,9 +2312,19 @@ export class ManagedRun {
     if (answer === GONE) return null;
     if (answer.approve !== true) return this.stopRun('The user declined this forward step');
     this.checkFenced();
-    const fresh = await this.pinnedCandidate(kind, candidate.providerId);
-    if (!fresh || !usableNow(fresh, this.at()) || !assentMatches(identity, approvalIdentity(fresh, this.protection))) return null;
-    return fresh;
+    // A single unreadable offer cannot withdraw an answer. A fresh,
+    // usable offer must still match everything the person approved.
+    for (let attempt = 0; ; attempt++) {
+      let fresh;
+      try { fresh = await this.pinnedCandidate(kind, candidate.providerId); }
+      catch (error) {
+        if (attempt || kind !== 'durable' || !this.managed) throw error;
+      }
+      this.checkFenced();
+      if (fresh && usableNow(fresh, this.at()))
+        return assentMatches(identity, approvalIdentity(fresh, this.protection)) ? fresh : null;
+      if (attempt || kind !== 'durable' || !this.managed) return null;
+    }
   }
 
   async publishFlow({ kind, candidate }) {
@@ -2291,6 +2343,12 @@ export class ManagedRun {
     await this.save(content => ({ ...content, step: null, approval: savedApproval(identity) }));
     this.forcedReason = null;
     const view = await this.allocate(kind, candidate, identity);
+    if (view?.state === 'suspended') {
+      // The engine kept the slot without writing a rule for a different app.
+      const retained = await this.keepLasting();
+      if (!retained) await this.settleLost();
+      return retained;
+    }
     return view ? { view, kind, candidate } : null;
   }
 
@@ -2328,6 +2386,8 @@ export class ManagedRun {
     // lease. A durable route and an address the person runs themselves reach the app without the gate: no mark, no lease.
     const gated = this.managed && throughGate(kind, candidate);
     const mark = gated ? randomBytes(32).toString('base64url') : null;
+    if (kind === 'durable' && this.managed && this.api[managedDurableStatus])
+      request[managedTargetCheck] = attempt => priorProviderWrite(this, this.record, { ...attempt, sending: operationId });
     if (mark) request.ingress = { mark };
     if (gated) request.ownerLease = true;
     this.pendingMark = mark;
@@ -2360,6 +2420,10 @@ export class ManagedRun {
       // Somebody ended this address, before this start or during its first check. It is settled now, so ask again.
       if ([normalized.reason, removed?.reason].includes('ended-outside')) return null;
       throw normalized;
+    }
+    if (request[managedTargetCheck] && view?.state === 'suspended') {
+      await this.recordHandle(view.handle, candidate.providerId, 'active');
+      return view;
     }
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
       const refused = gozarError('provider_unavailable', 'The route was allocated but its publication was not verified. ' + proofAdvice(view?.verification?.failure));
@@ -2575,6 +2639,7 @@ export class ManagedRun {
     // The cause that came first is shown, as for any outage.
     const targetGone = this.targetGone && !(this.downSince && this.downSince < this.targetGone) ? this.targetGone : null;
     const debt = record?.cleanup?.certainty === 'unconfirmed' || this.unsavedDebt;
+    const confirmed = !debt && this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled';
     const status = address ? 'on'
       : debt ? 'cleanup-unconfirmed'
       : this.closing && !this.released && !this.stopped ? 'stopping'
@@ -2587,7 +2652,9 @@ export class ManagedRun {
     const view = {
       intent: this.offIntent ? 'off' : 'on',
       status,
-      exposure: debt ? 'unknown' : this.paused && !this.released ? 'none' : exposureOf(record, !!this.releaseManager && !this.released),
+      exposure: confirmed ? 'none'
+        : debt || this.removing || this.paused === null ? 'unknown'
+        : this.paused && !this.released ? 'none' : exposureOf(record, !!this.releaseManager && !this.released),
       address,
       way: this.pub ? { id: wayId(this.pub.provider.id, this.pub.kind), kind: this.pub.kind, lifetime: this.pub.kind === 'durable' ? 'lasting' : 'session',
         words: this.pub.words, provider: this.pub.provider } : null,
@@ -2598,7 +2665,7 @@ export class ManagedRun {
       cleanup: this.removing && !debt && !fenced
         ? { state: 'unconfirmed', next: { retrying: true,
           words: this.removalWords ?? 'Removal of the earlier address is not confirmed yet. Gozar keeps trying, and opens a new address only once it is.' } }
-        : { state: debt ? 'unconfirmed' : this.stopped && this.offIntent && record?.cleanup?.certainty === 'settled' ? 'confirmed' : 'none',
+        : { state: debt ? 'unconfirmed' : confirmed ? 'confirmed' : 'none',
           next: debt && (this.settleExpired || this.unsavedDebt || this.removalWords) ? { retrying: false,
             words: this.removalWords && !this.unsavedDebt ? this.removalWords : this.unsavedDebt ? 'The stop could not be saved. Settle again to retry the removal.'
               : 'The provider did not answer in time, so removal of the route is not confirmed. Settle again, or start the route, to retry it.' } : null },
@@ -3012,7 +3079,7 @@ export class ManagedRun {
         for (let attempt = 0; ; attempt++) {
           this.checkFenced();
           const removed = await this.removeRoute(handle);
-          this.waitWords = personWords(removed?.fault, attempt);
+          this.waitWords = this.removalWords ?? personWords(removed?.fault, attempt);
           if (!await this.removalOwed(removed, record)) break;
           if (this.managed ? this.resumes && removed.refused : attempt + 1 >= this.retry.attempts) throw await this.persistDebt('The lost route could not be removed');
           if (!this.removing) this.removing = true;

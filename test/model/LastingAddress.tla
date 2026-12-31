@@ -45,7 +45,7 @@ Down == /\ phase = "watch" /\ phase' = "pause"
 SaveFails == /\ phase \in {"watch","pause","recover","paused"}
              /\ phase' = IF KeepWatching THEN phase ELSE "abandoned"
              /\ UNCHANGED <<route,auth,refused>>
-\* While an open rule awaits a decision, guardLasting still watches the port.
+\* While an open rule awaits a decision, checkLastingQuestion still watches the port. See LastingQuestion.tla.
 AskOpen == /\ phase = "watch" /\ rule = "8443" /\ change \in {"facts","move"}
            /\ phase' = "guard" /\ UNCHANGED <<route,auth,refused>>
 Guard == /\ phase = "guard" /\ phase' = "pause" /\ UNCHANGED <<route,auth,refused>>
