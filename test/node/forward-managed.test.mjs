@@ -682,6 +682,7 @@ test('after a restart the managed route offers the same setup step, runs each st
   assert.equal(await child.parked(), 'PARKED stepped-confirm', child.err());
   const before = await openForwardState({ home: w.home, app: 'faravan' }).read();
   assert.equal(before.step.purpose, 'setup', 'the offered step was persisted before it was shown');
+  assert.deepEqual([before.run.phase, before.approval], ['awaiting', null], 'setup still precedes the first route approval');
   await killAndWait(child.child);
   const route = createForward(w.api(), { home: w.home }).start({ app: 'faravan', port: w.port });
   const seen = invariant(route, { get at() { return Date.now(); } });

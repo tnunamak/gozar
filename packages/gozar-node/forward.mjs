@@ -1486,7 +1486,7 @@ export class ManagedRun {
     // The first setup or consent question can survive a restart. Every
     // allocation saves approval before calling the provider. Cleanup keeps
     // that approval even when it clears the handle and the URL.
-    const beforeApproval = record?.run.phase === 'starting' && !record.approval && !record.origin &&
+    const beforeApproval = ['starting', 'awaiting'].includes(record?.run.phase) && !record.approval && !record.origin &&
       !record.run.handle && !record.run.operationId && !record.downSince &&
       (record.step?.purpose === 'setup' || record.step?.reason === 'first-time');
     this.firstOpening = !this.adopt && (!record || beforeApproval);
