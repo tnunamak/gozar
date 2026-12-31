@@ -157,28 +157,3 @@ test('a stop with unconfirmed cleanup withdraws the closed indication', async t 
     assert.equal(now.exposure, 'unknown');
   } finally { w.daemon.config = {}; w.daemon.version++; }
 });
-
-for (const crash of [false, true]) test('cleanup leaves a restored rule alone ' + (crash ? 'after a crash' : 'on retry'), async t => {
-  const { w, remove, file } = await active(t);
-  const original = structuredClone(w.daemon.config);
-  const send = w.daemon.request;
-  let restored = false, saved;
-  w.daemon.request = async request => {
-    if (request.method === 'POST') saved = await readFile(file, 'utf8');
-    const result = send(request);
-    if (!restored && request.method === 'POST' && !open(w)) {
-      restored = true;
-      w.daemon.config = original;
-      w.daemon.version++;
-    }
-    return result;
-  };
-  try {
-    await remove();
-    assert.ok(restored);
-    if (crash) await writeFile(file, saved);
-    const writes = w.daemon.writes();
-    assert.equal((await remove()).cleanup.state, 'unconfirmed');
-    assert.deepEqual([w.daemon.writes(), open(w)], [writes, 1]);
-  } finally { w.daemon.config = {}; w.daemon.version++; }
-});

@@ -651,7 +651,6 @@ const dismissRefusal = () => refuse('stopped_by_user', 'Somebody changed this ad
 //   - nothing stands any more where another rule was, and the route is not public: it can be restored;
 //   - anything else stays as it is.
 async function settled(dir, record, facet, observed) {
-  if (record.ruleAlreadyGone) return record;
   if (!record.receipt || !(record.state === 'uncertain' || (record.state === 'suspending' && record.cleanupDebt))) return record;
   const { dnsName, port, rule } = record.receipt;
   const current = observed.identity === dnsName ? ownAt(facet, observed.snapshot, port) : undefined;
@@ -1158,17 +1157,12 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
     // somebody changed around it, for example make an address public again.
     // An address that somebody else ended: another program's rule there means that nothing of ours is left.
     if (!same(current, pin.rule)) return { result: ended ? 'absent' : 'rule-changed' };
-    // A final removal consumes our authority before sending the delete.
-    // After a crash an identical rule may belong to somebody else. A CAS
-    // conflict is the provider's guarantee that this attempt changed nothing.
-    if (!suspend) await save(dir, { ...record, ruleAlreadyGone: true });
     sent = true;
     return { write: { op: 'delete', slot: pin.port, rule: pin.rule, identity: pin.dnsName } };
   }).catch(async error => {
     // The removal was sent and its answer got lost. One look right away can tell that it was applied.
     const after = sent && error.code !== 'provider_conflict' ? await facet.observe(ctx).catch(() => null) : null;
     if (after?.identity === pin.dnsName && ownAt(facet, after.snapshot, pin.port) === null && !await elsewhere(record, facet, ctx, after)) return { written: true };
-    if (sent && !suspend && !error.outcomeUnknown) await save(dir, record);
     throw error;
   });
   if (decision?.result === 'ended') {
@@ -1182,8 +1176,6 @@ async function removeListener(dir, record, adapters, ctx, { suspend = false, end
     if (suspend && decision.result === 'other-account') { await save(dir, before); throw otherAccountRefusal(); }
     return keep(decision.result);
   }
-  record.ruleAlreadyGone = true;
-  if (suspend) await save(dir, record);
   const after = await facet.observe(ctx).catch(() => facet.observe(ctx));
   // The write was accepted for exactly the rules that held ours, so ours is gone, whichever account is signed in by now.
   if (ownAt(facet, after.snapshot, pin.port, pin.dnsName) !== null) return keep('post-removal-mismatch', true);
