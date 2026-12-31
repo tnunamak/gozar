@@ -115,6 +115,9 @@ test('the previous release can read the record while a replacement waits for the
   rename(w);
   const route = w.start(lasting);
   await wait(route, now => /another program/i.test(now.down?.words));
+  // Stop the manager before both readers open the record. The warning can
+  // arrive while the outage timestamp is still being saved.
+  await route.release({ deadlineMs: 2000 });
   const ref = { home: w.home, app: 'demo' };
   const state = await openForwardState(ref).read();
   // A release check can supply the reader from the v0.10.0 tag alongside
