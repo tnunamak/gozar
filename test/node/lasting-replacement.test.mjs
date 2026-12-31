@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServiceVerifier } from '@tnunamak/gozar/service';
+import { stopRoute } from '../../packages/gozar-node/durable-route.mjs';
 import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
 import { until } from './helpers.mjs';
 import { world } from './tailscale-world.mjs';
@@ -123,4 +124,35 @@ test('the previous release can read the record while a replacement waits for the
     assert.deepEqual(await old.openForwardState(ref).read(), state);
   }
   assert.deepEqual(Object.keys(state.origin).sort(), ['observedAt', 'url']);
+});
+
+test('a stop outside the app ends a paused question without waiting for an answer', async t => {
+  const w = await active(t);
+  const next = w.start({ ...lasting, protection: 'sign-in-required' });
+  const asked = await wait(next, now => now.step);
+  assert.equal(asked.exposure, 'none');
+  const writes = w.daemon.writes();
+  await stopRoute({ home: w.home, routeId: 'forward-demo' }, { adapters: [] });
+  const stopped = await wait(next, now => now.error || now.status === 'on' || (now.step && now.step.revision !== asked.step.revision));
+  assert.equal(stopped.error?.code, 'stopped_by_user');
+  assert.equal(stopped.status, 'off');
+  assert.equal(stopped.step, null);
+  assert.equal(w.daemon.writes(), writes);
+  const { routes } = await w.gozar.listRoutes({ home: w.home });
+  assert.deepEqual(routes.map(route => [route.state, route.cleanup.state]), [['released', 'confirmed']]);
+});
+
+test('a restored rule is visible while the paused address asks about a change', async t => {
+  const w = await active(t);
+  const original = structuredClone(w.daemon.config);
+  const next = w.start({ ...lasting, protection: 'sign-in-required' });
+  const asked = await wait(next, now => now.step);
+  assert.equal(asked.exposure, 'none');
+  w.daemon.config = original;
+  w.daemon.version++;
+  try {
+    await until(() => next.snapshot().exposure !== 'none', 'the restored rule to be reported', { limitMs: 6000 });
+    const seen = await wait(next, now => /check the forwarding rule/i.test(now.down?.words));
+    assert.notEqual(seen.exposure, 'none');
+  } finally { w.daemon.config = {}; w.daemon.version++; }
 });

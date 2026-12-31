@@ -307,20 +307,16 @@ test('a yes to a new port takes one question and moves the rule to that app', as
 test('an outside stop while the question stands wins over a late yes', { timeout: 30_000 }, async t => {
   const { w, route } = await onAt8443(t, { protection: 'sign-in-required' });
   await route.release({ deadlineMs: 2000 });
-  const refused = Promise.withResolvers();
-  const api = { ...w.gozar, ensureRoute: async request => {
-    try { return await w.gozar.ensureRoute(request); }
-    catch (error) { refused.resolve(error.code); throw error; }
-  } };
-  const next = w.keep(createForward(api, { home: w.home }).start(w.request({ ...LASTING, protection: 'open' })));
+  const next = w.start({ ...LASTING, protection: 'open' });
   const asked = await until(next, asks);
-  // On main the provider rule is already gone. The CLI can still revoke approval while the question is up.
+  // The CLI can revoke approval even after the rule has been paused.
   assert.deepEqual(open(w), []);
   const writes = w.daemon.writes();
   await stopRoute({ home: w.home, routeId: 'forward-demo' }, { adapters: [] });
   await next.answer(asked.step, { approve: true });
-  assert.equal(await refused.promise, 'stopped_by_user');
-  assert.notEqual(next.snapshot().status, 'on');
+  const stopped = await until(next, now => now.error || asks(now) || isOn(now));
+  assert.equal(stopped.error?.code, 'stopped_by_user');
+  assert.equal(stopped.status, 'off');
   assert.deepEqual(open(w), []);
   assert.equal(w.daemon.writes(), writes);
 });

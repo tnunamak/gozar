@@ -263,10 +263,14 @@ export function createRouteApi(deps = {}) {
   // detail out of the public RouteView, and check the handle before acting on it.
   const managedStatus = request => guard(() => verified(async () => {
     const { handle, home } = request;
-    const reply = (await (await engine()).statusRoutes({ home, routeId: handle.id }, { adapters: await adapters() })).routes[0];
-    if (!reply) throw gozarError('route_not_found', 'The lasting route was not found');
-    if (reply.generation !== handle.generation || reply.owner !== request.owner || reply.adapterId !== request.providerId)
+    const status = await (await engine()).statusRoutes({ home, routeId: handle.id }, { adapters: await adapters() });
+    const reply = status.routes[0];
+    if (reply && (reply.generation !== handle.generation || reply.owner !== request.owner || reply.adapterId !== request.providerId))
       throw gozarError('route_conflict', 'The lasting address now belongs to a different route');
+    // The CLI records a stop before cleanup. It can outlive the route itself.
+    if (status.stoppedRoutes?.some(stop => stop.routeId === handle.id && (stop.reason ?? 'user') === 'user'))
+      throw gozarError('stopped_by_user', 'The user stopped this route');
+    if (!reply) throw gozarError('route_not_found', 'The lasting route was not found');
     const view = await observed(request, await durableView(reply));
     // A message is for display. Only the engine's reason distinguishes
     // a changed receipted rule from one that cannot be attributed.

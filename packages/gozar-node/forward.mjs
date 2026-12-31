@@ -1771,7 +1771,7 @@ export class ManagedRun {
   // The guard only observes. An answer aborts it and starts a fresh check.
   // Confirm a change immediately, including an unreadable provider. Two different
   // problems are not confirmation of each other.
-  async checkLastingQuestion(action, listener, signal) {
+  async checkLastingQuestion(action, listener, paused, signal) {
     let previous = null;
     for (;;) {
       if (signal && !previous) await this.nap(1000, signal);
@@ -1780,13 +1780,20 @@ export class ManagedRun {
       let view, change = null;
       try {
         view = await this.readLasting();
-        if (lastingAction(view) !== action || view.state === 'suspended') change = view.state;
+        if (signal?.aborted) return;
+        if (paused) {
+          // Withdraw "none" on the very first sign of a rule, even though
+          // ending the question still requires a second matching observation.
+          this.paused = view.state === 'suspended';
+          this.touch();
+          if (!this.paused || lastingAction(view) === 'settle') change = view.state;
+        } else if (lastingAction(view) !== action || view.state === 'suspended') change = view.state;
         else {
           const current = await this.listener(view);
           if (current === 'another program is listening' || (!signal && current !== listener)) change = current;
         }
       } catch (error) {
-        change = error.code === 'route_not_found' ? 'missing' : 'unknown';
+        change = error.code === 'route_not_found' ? 'missing' : error.code === 'stopped_by_user' ? 'stopped' : 'unknown';
         if (change === previous && !signal) throw error;
       }
       if (signal?.aborted) return;
@@ -1872,17 +1879,16 @@ export class ManagedRun {
         if (!assentMatches(saved, identity)) {
           const help = !this.paused ? 'Your current address stays open while you decide.'
             : wrong ? 'The address is closed because another program is listening on the old port.' : 'The address is closed while you decide.';
+          const paused = this.paused;
           const fresh = await this.askApproval('durable', candidate, identity, approvalReason(saved, identity),
-            { help, moved: this.paused ? null : signal => this.checkLastingQuestion(action, listener, signal) });
+            { help, moved: signal => this.checkLastingQuestion(action, listener, paused, signal) });
           if (!fresh) continue;
           // A stop at the provider during the question wins, even if the yes arrived first.
-          if (!this.paused) {
-            const checked = await this.checkLastingQuestion(action, listener);
-            view = checked.view;
-            if (checked.changed) {
-              if (lastingAction(view) === 'settle') return null;
-              continue;
-            }
+          const checked = await this.checkLastingQuestion(action, listener, paused);
+          view = checked.view;
+          if (checked.changed) {
+            if (lastingAction(view) === 'settle') return null;
+            continue;
           }
           this.checkFenced();
           await this.save(content => ({ ...content, approval: savedApproval(identity), step: null }));
@@ -1904,7 +1910,11 @@ export class ManagedRun {
         silentSince = null;
         const fault = normalizeError(error);
         if (this.stopped || fault.code === 'stopped_by_user') {
-          if (!this.stopped) await this.endApproval();
+          if (!this.stopped) {
+            await this.endApproval();
+            // A stop may still need the manager's provider to finish removal.
+            if (this.record.run.handle) await this.settleLost();
+          }
           throw fault;
         }
         if (fault.code === 'route_not_found') return null;
