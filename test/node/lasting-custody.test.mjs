@@ -18,13 +18,18 @@ const open = w => Object.keys(w.daemon.config.AllowFunnel ?? {}).length;
 const running = { state: 'Running', https: true,
   caps: ['https', 'funnel', 'https://tailscale.com/cap/funnel-ports?ports=443,8443,10000'] };
 
-test('the first opening still allocates the name before asking the app to bind it', async t => {
+for (const restart of [false, true]) test('first opening allocates before acknowledgment' + (restart ? ' after a restart at consent' : ''), async t => {
   const calls = [];
   const w = await world(t, { ...running, acknowledgeOrigin: async request => {
     calls.push(open(w));
     return { ...request, acknowledged: true };
   } });
-  const first = w.start(lasting);
+  let first = w.start(lasting);
+  if (restart) {
+    assert.equal((await wait(first, now => now.step)).step.reason, 'first-time');
+    await first.release({ deadlineMs: 2000 });
+    first = w.start(lasting);
+  }
   await first.answer((await wait(first, now => now.step)).step, { approve: true });
   await wait(first, now => now.status === 'on');
   assert.deepEqual(calls, [1]);

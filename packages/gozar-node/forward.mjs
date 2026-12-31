@@ -1483,9 +1483,13 @@ export class ManagedRun {
    */
   async startup() {
     let record = await this.readRecord();
-    // Only the first allocation of a new app can be known to be a first
-    // opening. Cleanup may already have cleared both the handle and the URL.
-    this.firstOpening = !record && !this.adopt;
+    // The first setup or consent question can survive a restart. Every
+    // allocation saves approval before calling the provider. Cleanup keeps
+    // that approval even when it clears the handle and the URL.
+    const beforeApproval = record?.run.phase === 'starting' && !record.approval && !record.origin &&
+      !record.run.handle && !record.run.operationId && !record.downSince &&
+      (record.step?.purpose === 'setup' || record.step?.reason === 'first-time');
+    this.firstOpening = !this.adopt && (!record || beforeApproval);
     if (record) this.runIdentity = { id: record.run.id, generation: record.run.generation };
     // An active route, or an outage that was still being retried: a run that never had its address has neither. Known before
     // anything is asked of a provider, so that whatever fails below is an outage of an address that the app had.
