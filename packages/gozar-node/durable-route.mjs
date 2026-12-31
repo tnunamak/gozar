@@ -770,7 +770,9 @@ async function replacementReady(record, acknowledged = false) {
 // receipt, verify the pinned origin and only then publish it.
 async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false, managed = false }) {
   const { facet, capability } = entry;
-  const replacement = managed && !(managed === 'first' && firstAllocation && record.generation === 1);
+  // Older homes start with high generation numbers even for a new address.
+  // Only a retired record for this ID shows an earlier allocation here.
+  const replacement = managed && (managed !== 'first' || !firstAllocation || !!await retired(dir, record.routeId));
   const intendedRule = facet.expand(record.target);
   let saved = null;
   const settle = async ({ dropFirst = true, pause = reopening } = {}) => {
