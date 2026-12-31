@@ -762,17 +762,20 @@ async function holdConfiguration(record, ctx) {
 
 // Create (or restore) the listener the record pins, by compare-and-set, then read back, write the
 // receipt, verify the pinned origin and only then publish it.
-async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false }) {
+async function createListener(dir, record, entry, { table, firstAllocation, expectedOrigin, ctx, reopening = false, managed = false }) {
   const { facet, capability } = entry;
+  // The generation survives a crash before either the handle or the URL was
+  // recorded by the manager. A retired route ID never starts again at one.
+  const replacement = managed && record.generation > 1;
   const intendedRule = facet.expand(record.target);
   let saved = null;
-  const settle = async ({ dropFirst = true } = {}) => {
+  const settle = async ({ dropFirst = true, pause = reopening } = {}) => {
     // A refused reopen never established a rule that somebody could have
     // ended. Retain the new generation and the original paused reservation.
     if (saved && firstAllocation && dropFirst) await drop(dir, record);
-    else if (saved) await save(dir, { ...record, state: reopening ? 'suspended' : 'lost' });
+    else if (saved) await save(dir, { ...record, state: pause ? 'suspended' : 'lost' });
     const runtime = scopedRuntime.getStore();
-    if (((firstAllocation && dropFirst) || (saved && reopening)) && runtime?.embeddingServices && record.configurationRevision)
+    if (((firstAllocation && dropFirst) || (saved && pause)) && runtime?.embeddingServices && record.configurationRevision)
       await releaseRecordedConfigurationUse({ registryId: record.consentReview?.canonicalInput.scope.registryId,
         home: ctx.home, owner: record.owner, providerId: record.adapterId, handle: { kind: 'durable', id: record.routeId, generation: 1 } }, runtime);
   };
@@ -800,6 +803,8 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     await holdConfiguration(record, ctx);
     // Intent is durable before the provider write.
     if (!isDeepStrictEqual(saved, record)) { await save(dir, record); saved = record; }
+    // Check the exact new hostname after the last save, on every CAS attempt.
+    if (replacement && await targetCheck(record) !== 'app answering') return { result: 'pause' };
     return { write: { op: 'put', slot: admitted.slot, rule: admitted.listener } };
   }).catch(async error => {
     if(error.code==='provider_conflict')await settle();
@@ -809,6 +814,10 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
     throw error;
   });
   if (!written) {
+    if (decision.result === 'pause') {
+      await settle({ dropFirst: false, pause: true });
+      return { record: { ...record, state: 'suspended' } };
+    }
     await settle();
     if (decision.result === 'other-account') throw otherAccountRefusal();
     if (decision.result === 'address_changed') throw refuse('address_changed', 'Provider would publish a different origin; nothing was changed');
@@ -839,6 +848,12 @@ async function createListener(dir, record, entry, { table, firstAllocation, expe
   // Receipt before publication: the exact listener plus the readback that confirmed it.
   record = { ...record, receipt: { ...inAccount({}, record.intent), operationId:record.operationId??null, dnsName, port, mode: record.intent.mode, origin: record.intent.origin, rule: current, observedAt: new Date().toISOString() } };
   await save(dir, record);
+  // The port can still change hands during the write. Withdraw the exact
+  // receipted rule immediately, before the public proof or host callback.
+  if (replacement && await targetCheck(record) === unexpectedReply) {
+    await removeListener(dir, record, [entry.adapter], ctx, { suspend: true });
+    return { record: await load(dir, record.routeId) };
+  }
   return publish(dir, record);
 }
 
@@ -1057,7 +1072,7 @@ export async function ensureRoute(request, deps) {
       const reopening = record.state === 'suspended';
       record = { ...record, state: 'creating', receipt: null, cleanupDebt: null,
         generation: await nextGeneration(dir, record.routeId, record.generation), operationId: request.operationId ?? record.operationId ?? null };
-      const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx, reopening });
+      const created = await createListener(dir, record, entry, { table, firstAllocation: false, ctx, reopening, managed: deps?.managed });
       return finish(created.record, created.verification);
     }
     // First creation: the grant names the adapter, and what the user approved must still be true.
@@ -1071,7 +1086,7 @@ export async function ensureRoute(request, deps) {
       providerResource: capability.providerResource, consent: { adapterId: grant.adapterId, target, origin, durable: true },
       generation: await nextGeneration(dir, routeId), state: 'creating', intent: null, receipt: null, cleanupDebt: null };
     fresh=await authorizeRecord(fresh,request,entry.adapter,grant);
-    const created = await createListener(dir, fresh, entry, { table, firstAllocation: true, expectedOrigin: facts.origin, ctx });
+    const created = await createListener(dir, fresh, entry, { table, firstAllocation: true, expectedOrigin: facts.origin, ctx, managed: deps?.managed });
     return finish(created.record, created.verification);
   });
 }

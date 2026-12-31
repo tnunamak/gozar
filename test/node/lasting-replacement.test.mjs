@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServiceVerifier } from '@tnunamak/gozar/service';
+import { openForwardState } from '../../packages/gozar-node/forward-state.mjs';
+import { until } from './helpers.mjs';
+import { world } from './tailscale-world.mjs';
+
+const lasting = { way: 'tailscale-funnel:durable' };
+const wait = (route, wanted) => until(() => {
+  const now = route.snapshot();
+  return wanted(now) && now;
+}, () => JSON.stringify(route.snapshot().down ?? route.snapshot().error), { limitMs: 15_000 });
+
+async function active(t) {
+  const w = await world(t, { state: 'Running', https: true,
+    caps: ['https', 'funnel', 'https://tailscale.com/cap/funnel-ports?ports=443,8443,10000'] });
+  const first = w.start(lasting);
+  await first.answer((await wait(first, now => now.step)).step, { approve: true });
+  await wait(first, now => now.status === 'on');
+  await first.release({ deadlineMs: 2000 });
+  return w;
+}
+
+function rename(w) {
+  w.daemon.host = 'new.example-tailnet.ts.net';
+  w.daemon.version++;
+  const send = w.daemon.request;
+  const puts = [];
+  w.daemon.request = request => {
+    const result = send(request);
+    if (request.method === 'POST' && Object.keys(w.daemon.config.AllowFunnel ?? {}).length) puts.push(w.daemon.host);
+    return result;
+  };
+  return puts;
+}
+
+test('a crash after saving the handle but before saving the URL cannot open a replacement for a different listener', async t => {
+  const w = await active(t);
+  const state = openForwardState({ home: w.home, app: 'demo' });
+  const { schemaVersion, kind, app, revision, ...content } = await state.read();
+  assert.ok(content.run.handle);
+  await state.commit({ ...content, origin: null }, { expectedRevision: revision });
+  await w.atPort('other');
+  const puts = rename(w);
+  const route = w.start(lasting);
+  await wait(route, now => puts.length || /another program/i.test(now.down?.words));
+  assert.deepEqual(puts, [], 'nothing written for the other listener');
+  await route.release({ deadlineMs: 2000 });
+  const next = w.start(lasting);
+  await wait(next, now => puts.length || /another program/i.test(now.down?.words));
+  assert.deepEqual(puts, [], 'the retired handle and missing URL cannot bypass the check on restart');
+  await w.atPort('app');
+  await wait(next, now => now.status === 'on');
+  assert.deepEqual(puts, [w.daemon.host]);
+});
+
+test('the replacement challenge uses the new host before the provider opens it', async t => {
+  const w = await active(t);
+  const puts = rename(w);
+  const verify = createServiceVerifier(), before = [];
+  await w.atPort((req, res) => {
+    if (!puts.length) before.push(req.headers.host);
+    if (req.headers.host !== w.daemon.host || !verify(req, res)) res.end('unrecognized host');
+  });
+  const next = w.start(lasting);
+  const result = await wait(next, now => now.status === 'on' || /another program/i.test(now.down?.words));
+  assert.equal(result.status, 'on', result.down?.words);
+  assert.equal(before.at(-1), w.daemon.host);
+});
+
+test('a provider conflict repeats the check before the next write attempt', async t => {
+  const w = await active(t);
+  const puts = rename(w);
+  const send = w.daemon.request;
+  let conflicted = false;
+  w.daemon.request = async request => {
+    if (!conflicted && request.method === 'POST' && Object.keys(request.body?.AllowFunnel ?? {}).length) {
+      conflicted = true;
+      await w.atPort('other');
+      w.daemon.version++;
+    }
+    return send(request);
+  };
+  const next = w.start(lasting);
+  await wait(next, now => puts.length || /another program/i.test(now.down?.words));
+  assert.equal(conflicted, true);
+  assert.deepEqual(puts, []);
+});
+
+test('a listener that changes during the provider write is closed before publication', async t => {
+  const w = await active(t);
+  const puts = rename(w);
+  const send = w.daemon.request;
+  let switched = false;
+  w.daemon.request = async request => {
+    const reply = send(request);
+    if (!switched && puts.length) {
+      switched = true;
+      await w.atPort('other');
+    }
+    return reply;
+  };
+  const next = w.start(lasting);
+  const result = await wait(next, now => now.status === 'on' || /another program/i.test(now.down?.words));
+  assert.equal(result.status, 'down');
+  assert.equal(result.exposure, 'none');
+  assert.deepEqual(puts, [w.daemon.host]);
+  assert.deepEqual(Object.keys(w.daemon.config.AllowFunnel ?? {}), []);
+});
+
+test('the previous release can read the record while a replacement waits for the app', async t => {
+  const w = await active(t);
+  await w.atPort('other');
+  rename(w);
+  const route = w.start(lasting);
+  await wait(route, now => /another program/i.test(now.down?.words));
+  const ref = { home: w.home, app: 'demo' };
+  const state = await openForwardState(ref).read();
+  // A release check can supply the reader from the v0.10.0 tag alongside
+  // its relative imports. The shape assertion runs in shallow checkouts too.
+  if (process.env.GOZAR_010_READER) {
+    const old = await import(process.env.GOZAR_010_READER);
+    assert.deepEqual(await old.openForwardState(ref).read(), state);
+  }
+  assert.deepEqual(Object.keys(state.origin).sort(), ['observedAt', 'url']);
+});

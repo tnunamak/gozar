@@ -846,7 +846,8 @@ async function engineRoute(api, { home, owner, port, routeId }) {
 async function durableWorld(t, id) {
   const home = await scratch(t);
   const registry = await fakeRegistry({ id, kinds: ['durable'], reach: 'internet', dir: join(home, 'registry') });
-  const port = await loopbackApp(t);
+  // A replacement checks the local service itself, even when the provider proof is simulated.
+  const port = await loopbackApp(t, createServiceVerifier());
   const previous = process.env.GOZAR_HOME;
   process.env.GOZAR_HOME = home;
   t.after(() => { if (previous === undefined) delete process.env.GOZAR_HOME; else process.env.GOZAR_HOME = previous; });

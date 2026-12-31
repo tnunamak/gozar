@@ -39,6 +39,7 @@ import {canonicalHome} from './service-state.mjs';
 
 // Internal to the managed forwarder. A route status alone has no local service check.
 export const managedDurableStatus = Symbol('managedDurableStatus');
+export const managedTargetCheck = Symbol('managedTargetCheck');
 export const managedResumeOperation = Symbol('managedResumeOperation');
 
 const lazy = loader => { let loaded; return () => (loaded ??= loader()); };
@@ -286,7 +287,7 @@ export function createRouteApi(deps = {}) {
       return withRouteGuidance(request,await tracked(request,async()=>withRouteOperation(request,{
         ...await shared(request),status:routeStatus,progress:attachedReplayProgress,
         prevalidate:async ({external})=>external?validateOwnerKeptEnsure(request):(await engine()).prevalidateDurableEnsure(request),
-        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters() })).route),request)
+        run:()=>verified(async () => (await ownerKept(request)) ?? durableView((await (await engine()).ensureRoute(request, { adapters: await adapters(), managed: request[managedTargetCheck] === true })).route),request)
       })));
     }),
     adoptRoute: request => guard(async () => {

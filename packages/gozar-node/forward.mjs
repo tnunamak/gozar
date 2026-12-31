@@ -57,7 +57,7 @@ import { adoptRouteLease } from './attached-route.mjs';
 import { observeRouteView, refreshInventory, savedRouteMark } from './ingress-registry.mjs';
 import { awakeClock, currentBoot } from './lease-clock.mjs';
 import { canonicalHome, canonicalAuthority, challengePath, readChallenge } from './service-state.mjs';
-import { managedDurableStatus, managedResumeOperation } from './route-api.mjs';
+import { managedDurableStatus, managedResumeOperation, managedTargetCheck } from './route-api.mjs';
 import { acquireProcessLock, processLockHeld } from './process-lock.mjs';
 import { openForwardState, forwardManagerLock, forwardManagerPath } from './forward-state.mjs';
 import { checkValue } from './route-setup.mjs';
@@ -1722,14 +1722,6 @@ export class ManagedRun {
     }
   }
 
-  // Keep the reason for the local check across a restart, even if the old
-  // handle has already been retired. Other outages do not imply a rename.
-  async rememberRename(view) {
-    this.renamedOrigin = view.origin;
-    await this.save(content => content.origin && !content.origin.renamed
-      ? { ...content, origin: { ...content.origin, renamed: true } } : null);
-  }
-
   async pauseLasting(words) {
     const handle = this.record.run.handle;
     const view = await this.effect(() => this.api.suspendRoute({ home: this.home, handle }));
@@ -1754,7 +1746,7 @@ export class ManagedRun {
       this.paused = false;
       this.touch();
       try {
-        const view = await this.api.ensureRoute({ ...queryFor('durable', this), providerId: identity.provider });
+        const view = await this.api.ensureRoute({ ...queryFor('durable', this), providerId: identity.provider, [managedTargetCheck]: true });
         await this.recordHandle(view.handle, identity.provider, 'active');
         return view;
       } catch (error) {
@@ -1828,7 +1820,6 @@ export class ManagedRun {
         this.checkFenced();
         const action = lastingAction(view);
         this.paused = view.state === 'suspended';
-        if (view.state === 'address_changed') await this.rememberRename(view);
         if (action === 'settle') return null;
         const saved = this.record.approval;
         if (action === 'inspect' || action === 'handover' || action === 'retry') {
@@ -1866,8 +1857,9 @@ export class ManagedRun {
             view.consentFactsDigest === saved.factsDigest && listener === 'app answering' && this.viewQualifies(view))
           return { view };
         if (samePort && listener !== 'app answering') {
-          this.waitWords = warning ?? (listener === 'nothing listening'
-            ? 'The app is not listening on its port yet.' : 'The app does not answer its check yet.');
+          const changed = this.paused && this.lastOrigin && view.origin !== this.lastOrigin;
+          this.waitWords = (changed ? 'The address changed. ' : '') + (warning ?? (listener === 'nothing listening'
+            ? 'The app is not listening on its port yet.' : 'The app does not answer its check yet.'));
           await this.markDown('provider');
           await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.pollMs)));
           continue;
@@ -1888,7 +1880,6 @@ export class ManagedRun {
             const checked = await this.checkLastingQuestion(action, listener);
             view = checked.view;
             if (checked.changed) {
-              if (view.state === 'address_changed') await this.rememberRename(view);
               if (lastingAction(view) === 'settle') return null;
               continue;
             }
@@ -2318,25 +2309,16 @@ export class ManagedRun {
       if (!fresh) return null;
       candidate = fresh;
     }
-    // A rename retires the old rule even if its port changed hands. Check the
-    // local app again before writing a replacement.
-    const previous = this.renamedOrigin ?? (this.record?.origin?.renamed && this.record.origin.url);
-    if (kind === 'durable' && this.managed && this.api[managedDurableStatus] && previous) {
-      for (;;) {
-        const listener = await this.listener({ origin: previous, target: this.target });
-        this.checkFenced();
-        if (listener === 'app answering') break;
-        const why = listener === 'another program is listening' ? OTHER_LISTENER : 'The app has not answered its check yet.';
-        this.waitWords = 'The address changed. ' + why;
-        await this.markDown('provider');
-        await this.nap(Math.min(5000, Math.max(REFRESH_FLOOR_MS, this.pollMs)));
-      }
-    }
     // Saved user assent bound to the CURRENT exact candidate — identities only, persisted before effects.
     await this.save(content => ({ ...content, step: null, approval: savedApproval(identity) }));
     this.forcedReason = null;
     const view = await this.allocate(kind, candidate, identity);
-    if (view) this.renamedOrigin = null;
+    if (view?.state === 'suspended') {
+      // The engine kept the slot without writing a rule for a different app.
+      const retained = await this.keepLasting();
+      if (!retained) await this.settleLost();
+      return retained;
+    }
     return view ? { view, kind, candidate } : null;
   }
 
@@ -2374,6 +2356,7 @@ export class ManagedRun {
     // lease. A durable route and an address the person runs themselves reach the app without the gate: no mark, no lease.
     const gated = this.managed && throughGate(kind, candidate);
     const mark = gated ? randomBytes(32).toString('base64url') : null;
+    if (kind === 'durable' && this.managed && this.api[managedDurableStatus]) request[managedTargetCheck] = true;
     if (mark) request.ingress = { mark };
     if (gated) request.ownerLease = true;
     this.pendingMark = mark;
@@ -2406,6 +2389,10 @@ export class ManagedRun {
       // Somebody ended this address, before this start or during its first check. It is settled now, so ask again.
       if ([normalized.reason, removed?.reason].includes('ended-outside')) return null;
       throw normalized;
+    }
+    if (request[managedTargetCheck] && view?.state === 'suspended') {
+      await this.recordHandle(view.handle, candidate.providerId, 'active');
+      return view;
     }
     if (!(view && view.verification?.status === 'verified' && typeof view.published === 'string' && view.published)) {
       const refused = gozarError('provider_unavailable', 'The route was allocated but its publication was not verified. ' + proofAdvice(view?.verification?.failure));
@@ -2924,7 +2911,7 @@ export class ManagedRun {
     const outage = this.downSince;
     if (!force && !changed && !outage && this.currentUrl === url) return;
     try {
-      await this.save(content => ({ ...content, origin: !force && content.origin?.url === url && !content.origin.renamed ? content.origin : { url, observedAt: at }, downSince: null }));
+      await this.save(content => ({ ...content, origin: !force && content.origin?.url === url ? content.origin : { url, observedAt: at }, downSince: null }));
     } catch (error) {
       // Keep an existing lasting rule under observation until the return can
       // be saved. A first publication still has to settle its failed start.
